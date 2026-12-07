@@ -4,16 +4,19 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agentwatch"
-version = "0.1.0"
-description = "Observateur local passif pour Claude Code et Codex : collecte par hooks, detection de repetitions, boucles d'erreurs, appels regroupables et sequences automatisables."
+version = "1.0.0"
+description = "Observateur local passif pour Claude Code et Codex : ce que chaque agent et sous-agent a fait, ce que cela a coute en tokens et en temps, et ce qui peut etre economise (gains estimes, serveurs MCP, taches repetitives a outiller)."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 dependencies = []
 
 [project.optional-dependencies]
+# * Rollouts Codex compresses (.jsonl.zst) : natif a partir de Python 3.14 (compression.zstd), ce paquet avant.
+zstd = ["zstandard>=0.22; python_version < '3.14'"]
 # * Affichage terminal enrichi et exports HTML/SVG du rapport ; jamais charge par le hook.
 rich = ["rich>=13"]
+all = ["zstandard>=0.22; python_version < '3.14'", "rich>=13"]
 
 [project.scripts]
 agentwatch = "agentwatch.cli:main"

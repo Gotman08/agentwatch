@@ -1,10 +1,11 @@
 """Tests AgentWatch.
 
-# ! Isolation : les tests n'importent jamais les rollouts Codex reels de la machine. L'import automatique
-#   avant `sessions`, `report` et `trends` (actif par defaut en usage reel) est coupe ici ; les tests de
-#   l'importeur (test_rollouts.py) l'exercent sur des rollouts synthetiques et un dossier dedie.
+# ! Isolation : les tests n'importent jamais les rollouts Codex ni les transcripts Claude Code reels de la machine.
+#   Le rattrapage automatique avant `sessions`, `report`, `trends` et `compare` (actif par defaut en usage reel) est
+#   coupe ici ; les tests des importeurs l'exercent sur des journaux synthetiques et des dossiers dedies.
 """
 
 from agentwatch import config as _config
 
 _config.DEFAULTS["rollouts"]["auto_import"] = False
+_config.DEFAULTS["transcripts"]["auto_import"] = False

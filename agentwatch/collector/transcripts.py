@@ -757,6 +757,35 @@ class _Writer:
             self.stats[k] += res[k]
 
 
+def _imported_ids(store: EventStore, session_id: str) -> set[str] | None:
+    """Identifiants deja ecrits depuis les transcripts d'une session que l'index incremental ne connait pas encore
+    (`import-transcripts --session`, version precedente, arret avant l'enregistrement de l'index). None : aucun segment.
+    # * Sans ce filtre, la premiere lecture incrementale recopiait toute la session : analyse juste (dedoublonnage par
+    #   event_id) mais stockage double et compteurs d'evenements faux."""
+    seg_dir = os.path.join(store.segments_s, CLIENT_CLAUDE_CODE, session_key(session_id))
+    try:
+        with os.scandir(longpath(seg_dir)) as it:
+            names = [e.name for e in it if e.name.startswith("segment-") and e.name.endswith(SEGMENT_SUFFIX + ".jsonl")]
+    except OSError:
+        return None
+    if not names:
+        return None
+    ids: set[str] = set()
+    for name in names:
+        try:
+            with open(longpath(os.path.join(seg_dir, name)), "rb") as fh:
+                for line in fh:
+                    try:
+                        ev = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(ev, dict) and isinstance(ev.get("event_id"), str):
+                        ids.add(ev["event_id"])
+        except OSError:
+            continue
+    return ids
+
+
 def _over(budget: dict[str, Any] | None, out: dict[str, Any]) -> bool:
     """Passage borne (collecteur continu) : echeance `budget["deadline"]` (horloge `time.monotonic()`) passee, alors
     qu'un fichier au moins a deja ete ouvert (chaque passage avance)."""
@@ -787,7 +816,8 @@ def _session_pass(store: EventStore, cfg: dict[str, Any], key: bytes, index: dic
     metas = {r["key"]: (_read_sidecar(r["meta_path"]) if r["key"] in todo or "meta" not in files.get(r["key"], {})
                         else files[r["key"]]["meta"]) for r in rows if r["kind"] == "sub"}
     spawned = {m["tool_use_id"]: r["agent_id"] for r in rows if (m := metas.get(r["key"])) and m.get("tool_use_id")}
-    writer = _Writer(store, session_id)
+    # * Session jamais vue par l'index : ce qui a deja ete importe autrement n'est pas reecrit.
+    writer = _Writer(store, session_id, None if any(r["key"] in files for r in rows) else _imported_ids(store, session_id))
     updates: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
     pending = sorted((r for r in rows if r["key"] in todo), key=lambda r: (r["kind"] != "main", r["key"]))
     for i, row in enumerate(pending):

@@ -1,7 +1,9 @@
 """Interface de commande AgentWatch.
 
-Commandes : doctor, configure, uninstall, sessions, report, trends, import-transcripts, self-test,
-ingest, replay, compact, prune, feedback, bench, import-usage. Les messages utilisateur sont en francais.
+`agentwatch` seul (ou `agentwatch start`) lance le collecteur continu et la console. Autres commandes : collect,
+doctor, sessions, report, trends, mcp, proposals, compare, inspect, claude-context, import-transcripts,
+import-rollouts, prune, configure, uninstall, feedback, compact, self-test, bench, replay, ingest, import-usage,
+agenttrail. Les messages utilisateur sont en francais.
 """
 
 from __future__ import annotations
@@ -63,9 +65,17 @@ def _print_health(items: list[dict[str, Any]]) -> None:
         _err(line)
 
 
-def _auto_import_enabled(cfg: dict[str, Any]) -> bool:
-    tcfg = cfg.get("transcripts")
-    return bool(isinstance(tcfg, dict) and tcfg.get("auto_import"))
+def _transcripts_cfg(cfg: dict[str, Any]) -> dict[str, Any]:
+    t = cfg.get("transcripts")
+    return t if isinstance(t, dict) else {}
+
+
+def _window_days(section: dict[str, Any]) -> float | None:
+    """Fenetre de premiere lecture (jours) d'une section rollouts / transcripts ; None : tout l'historique."""
+    try:
+        return float(section.get("days", 7) or 0) or None
+    except (TypeError, ValueError):
+        return 7.0
 
 
 def _import_transcripts(store: Any, cfg: dict[str, Any], client: str, skey: str) -> dict[str, Any]:
@@ -103,19 +113,22 @@ def _rollout_paths(cfg: dict[str, Any], days: float | None, thread: str | None,
 
 def _import_rollouts(home: Path, cfg: dict[str, Any], store: Any, days: float | None = None, thread: str | None = None,
                      sink: Any = None) -> dict[str, Any]:
-    """Import incremental des rollouts Codex (lecture seule, priorite d'arriere-plan). Jamais d'exception."""
+    """Import incremental des rollouts Codex `.jsonl` et `.jsonl.zst` (lecture seule, priorite d'arriere-plan). Sans
+    `thread` : fichiers nouveaux ou modifies seulement, la fenetre `days` (defaut rollouts.days, 0 : tout) ne bornant
+    que la premiere lecture d'un fichier. Jamais d'exception."""
     from agentwatch.collector import rollouts as R
     rcfg = _rollouts_cfg(cfg)
     if days is None:
-        days = float(rcfg.get("days", 7) or 0) or None
+        days = _window_days(rcfg)
+    empty = {"files": 0, "lines": 0, "events": 0, "bytes": 0, "sessions": {}, "errors": [], "skipped_zstd": 0}
     try:
-        todo = R.pending_rollouts(str(home), _rollout_paths(cfg, days, thread, R.load_state(str(home))))
-        if not todo:
-            return {"files": 0, "lines": 0, "events": 0, "bytes": 0, "sessions": {}, "errors": []}
         with R.background_priority(bool(rcfg.get("background_priority", True))):
-            return R.import_rollouts(store, cfg, todo, sink=sink)
+            if not thread:
+                return R.import_changed_rollouts(store, cfg, days or None, sink=sink)
+            todo = R.pending_rollouts(str(home), _rollout_paths(cfg, days, thread, R.load_state(str(home))))
+            return R.import_rollouts(store, cfg, todo, sink=sink) if todo else empty
     except Exception as exc:  # noqa: BLE001 - un import rate ne doit pas empecher un rapport
-        return {"files": 0, "lines": 0, "events": 0, "bytes": 0, "sessions": {}, "errors": [f"{type(exc).__name__}: {exc}"]}
+        return {**empty, "errors": [f"{type(exc).__name__}: {exc}"]}
 
 
 def _rollout_state_lines(cfg: dict[str, Any], rstate: dict[str, Any]) -> list[str]:
@@ -129,13 +142,19 @@ def _rollout_state_lines(cfg: dict[str, Any], rstate: dict[str, Any]) -> list[st
     lines.append(f"importees : {len(tracked)} rollout(s) suivi(s), lus jusqu'a leur derniere ligne complete"
                  + (f" ({read_lines} ligne(s) numerotee(s) pour la source des evenements)" if read_lines else ""))
     try:
-        pending = R.pending_with_sizes(rstate, R.list_rollouts(cfg, float(_rollouts_cfg(cfg).get("days", 7) or 7), state=rstate))
+        pending = R.pending_with_sizes(rstate, R.list_rollouts(cfg, _window_days(_rollouts_cfg(cfg)) or 7, state=rstate))
     except OSError:
         pending = []
     lag_s = 0.0
     waiting_bytes = 0
+    compressed = 0
     for p, size in pending:
-        st = tracked.get(os.path.normcase(os.path.abspath(p))) or {}
+        st = tracked.get(R.state_key(p)) or {}
+        if R.RIO.is_compressed(p):
+            # * Taille sur disque compressee, decalage en octets decompresses : leur difference ne veut rien dire, et
+            #   dater la derniere ligne demanderait de decompresser tout le fichier. Compte a part, sans retard.
+            compressed += 1
+            continue
         waiting_bytes += max(0, size - int(st.get("offset", 0) or 0))
         last_written = R.last_line_ns(p)
         if last_written and st.get("last_ns"):
@@ -143,6 +162,7 @@ def _rollout_state_lines(cfg: dict[str, Any], rstate: dict[str, Any]) -> list[st
         elif last_written:
             lag_s = max(lag_s, time.time() - last_written / 1e9)
     lines.append(f"en attente de lecture : {len(pending)} rollout(s), {waiting_bytes} octet(s) pas encore lus"
+                 + (f" (plus {compressed} rollout(s) compresse(s) .zst)" if compressed else "")
                  + (f", retard {lag_s:.0f} s (heure de la derniere ligne ecrite par Codex moins celle de la derniere ligne lue)"
                     if pending else "") + " ; reprise a l'octet pres apres une interruption")
     items = sum(len((st or {}).get("pending_items") or []) for st in tracked.values())
@@ -193,24 +213,55 @@ def _follow_state_lines(home: Path) -> list[str]:
     return ["suivi continu : jamais lance avec cet etat (python -m agentwatch import-rollouts --follow)"]
 
 
-def _auto_import_rollouts(home: Path, cfg: dict[str, Any], store: Any) -> None:
-    """Avant `sessions`, `report`, `trends` : rollouts Codex modifies depuis le dernier import (defaut actif)."""
-    if not _rollouts_cfg(cfg).get("auto_import", True):
+def _catch_up(home: Path, cfg: dict[str, Any], store: Any, client: str | None = None) -> None:
+    """Avant `sessions`, `report`, `trends`, `compare` : rollouts Codex et transcripts Claude Code nouveaux ou modifies
+    depuis la derniere lecture (actifs par defaut : rollouts.auto_import, transcripts.auto_import). Rien si le
+    collecteur continu tourne : il tient le verrou et lit deja. Jamais d'exception."""
+    codex = client in (None, CLIENT_CODEX) and bool(_rollouts_cfg(cfg).get("auto_import", True))
+    claude = client in (None, CLIENT_CLAUDE_CODE) and bool(_transcripts_cfg(cfg).get("auto_import", True))
+    if not (codex or claude):
         return
     from agentwatch.collector import follow as F
     lock = F.FollowLock(str(home))
     if not lock.acquire():
-        # * Un seul lecteur a la fois : le suivi continu (ou un autre import) tient le verrou et lit deja ; un import
-        #   concurrent reecrirait le meme etat. Le retard eventuel est celui d'un cycle du suivi (30 s par defaut).
+        # * Un seul lecteur a la fois : le collecteur (ou un autre import) tient le verrou et lit deja ; un import
+        #   concurrent reecrirait le meme etat.
         return
     try:
-        out = _import_rollouts(home, cfg, store)
+        if codex:
+            out = _import_rollouts(home, cfg, store)
+            if out["files"]:
+                _err(f"(rollouts Codex : {out['files']} fichier(s) mis a jour, {out['events']} evenement(s) importe(s))")
+            if out.get("skipped_zstd"):
+                _err(f"! {out['skipped_zstd']} rollout(s) Codex compresse(s) .zst non lu(s) : voir `agentwatch doctor`")
+            for e in out["errors"][:3]:
+                _err(f"! import des rollouts Codex : {e}")
+        if claude:
+            res = _import_claude(home, cfg, store, _window_days(_transcripts_cfg(cfg)))
+            if res["events_written"]:
+                _err(f"(transcripts Claude Code : {res['files_read']} fichier(s) lu(s), "
+                     f"{res['events_written']} evenement(s) importe(s))")
+            for e in res["errors"][:3]:
+                _err(f"! lecture des transcripts Claude Code : {e}")
     finally:
         lock.release()
-    if out["files"]:
-        _err(f"(rollouts Codex : {out['files']} fichier(s) mis a jour, {out['events']} evenement(s) importe(s))")
-    for e in out["errors"][:3]:
-        _err(f"! import des rollouts Codex : {e}")
+
+
+def _auto_import_rollouts(home: Path, cfg: dict[str, Any], store: Any) -> None:
+    """Rattrapage des seuls rollouts Codex (inspect --client codex)."""
+    _catch_up(home, cfg, store, CLIENT_CODEX)
+
+
+def _import_claude(home: Path, cfg: dict[str, Any], store: Any, days: float | None,
+                   progress: Any = None) -> dict[str, Any]:
+    """Lecture incrementale des transcripts Claude Code (principaux et sous-agents) ; `days` borne la premiere lecture
+    d'un fichier (None : tout l'historique). Jamais d'exception."""
+    from agentwatch.collector import transcripts as T
+    try:
+        return T.import_changed(str(home), cfg, days=days, progress=progress, store=store)
+    except Exception as exc:  # noqa: BLE001 - un import rate ne doit pas empecher un rapport
+        return {"files_checked": 0, "files_read": 0, "events_written": 0, "sessions": 0,
+                "errors": [f"{type(exc).__name__}: {exc}"]}
 
 
 def _codex_version_from_rollouts(cfg: dict[str, Any] | None = None) -> str | None:
@@ -226,7 +277,7 @@ def _codex_version_from_rollouts(cfg: dict[str, Any] | None = None) -> str | Non
     paths.sort(key=lambda p: os.path.basename(p))
     for path in reversed(paths[-5:]):
         try:
-            with open(path, "rb") as fh:
+            with R.open_rollout(path) as fh:             # * `.jsonl` ou `.jsonl.zst` (decompresse en flux)
                 for i, line in enumerate(fh):
                     if i >= 20:
                         break
@@ -326,8 +377,7 @@ def cmd_sessions(args: argparse.Namespace) -> int:
     home = home_dir(args.home)
     cfg = load_config(home)
     store = EventStore(home, cfg)
-    if args.client in (None, CLIENT_CODEX):
-        _auto_import_rollouts(home, cfg, store)
+    _catch_up(home, cfg, store, args.client)
     rows = list_sessions(store, cfg, client=args.client)
     _print_health(_health(home, cfg, store))
     if args.json:
@@ -370,8 +420,6 @@ def _analyse(home: Path, cfg: dict[str, Any], client: str, skey: str,
     from agentwatch.reports.json_report import build_report
     from agentwatch.reports.stats import compute_stats, coverage_matrix
     store = EventStore(home, cfg)
-    if _auto_import_enabled(cfg):
-        _import_transcripts(store, cfg, client, skey)   # * usage en tokens depuis le transcript, si demande dans config.json
     view = load_session(store, client, skey, cfg)
     if since is not None or until is not None:
         from agentwatch.core.timeslice import slice_view
@@ -391,9 +439,10 @@ def cmd_report(args: argparse.Namespace) -> int:
     from agentwatch.reports.markdown import render_markdown
     home = home_dir(args.home)
     cfg = load_config(home)
+    if args.rank:
+        cfg["report"] = {**(cfg.get("report") if isinstance(cfg.get("report"), dict) else {}), "ranking": args.rank}
     store = EventStore(home, cfg)
-    if args.client in (None, CLIENT_CODEX):
-        _auto_import_rollouts(home, cfg, store)
+    _catch_up(home, cfg, store, args.client)
     if args.latest:
         from agentwatch.core.session import list_sessions
         rows = list_sessions(store, cfg, client=args.client)
@@ -441,9 +490,10 @@ def cmd_trends(args: argparse.Namespace) -> int:
     days = args.days if args.days is not None else int(tcfg.get("days", 7))
     min_sessions = args.min_sessions if args.min_sessions is not None else int(tcfg.get("min_sessions", 2))
     store = EventStore(home, cfg)
-    if args.client in (None, CLIENT_CODEX):
-        _auto_import_rollouts(home, cfg, store)
-    importer = (lambda c, k: _import_transcripts(store, cfg, c, k)) if (_auto_import_enabled(cfg) or args.import_transcripts) else None
+    _catch_up(home, cfg, store, args.client)
+    # * --import-transcripts : relecture complete des transcripts de chaque session retenue (le rattrapage ci-dessus
+    #   ne lit que les fichiers nouveaux ou modifies).
+    importer = (lambda c, k: _import_transcripts(store, cfg, c, k)) if args.import_transcripts else None
     report = build_trends(store, cfg, load_feedback(home), days=days, client=args.client,
                           project=args.project, min_sessions=min_sessions, importer=importer)
     report["collection_health"] = _health(home, cfg, store)
@@ -453,6 +503,79 @@ def cmd_trends(args: argparse.Namespace) -> int:
         _out(f"rapport ecrit : {args.out}")
     else:
         _out(text)
+    return 0
+
+
+def _emit(text: str, out: str | None, what: str = "rapport") -> None:
+    if out:
+        Path(out).write_text(text, encoding="utf-8")
+        _out(f"{what} ecrit : {out}")
+    else:
+        _out(text)
+
+
+def _session_views(home: Path, cfg: dict[str, Any], store: Any, *, client: str | None = None, project: str | None = None,
+                   only: tuple[str, str] | None = None, days: float | None = None) -> Any:
+    """Vues des sessions retenues, une a la fois (generateur). `days` : dernier evenement dans les N derniers jours,
+    lu dans l'index des sessions avant tout chargement."""
+    from agentwatch.collector import session_index as SI
+    from agentwatch.core.session import load_session
+    cutoff = time.time_ns() - int(days * 86_400e9) if days else None
+    for c, skey, _ in list(store.iter_sessions()):
+        if (client and c != client) or (only and (c, skey) != only):
+            continue
+        if cutoff is not None:
+            try:
+                last = SI.newest_ns(SI.session_summary(str(home), c, skey))
+            except Exception:  # noqa: BLE001 - index illisible : la session est chargee et jugee sur sa vue
+                last = None
+            if last is not None and last < cutoff:
+                continue
+        view = load_session(store, c, skey, cfg)
+        if cutoff is not None and view.last_ns is not None and view.last_ns < cutoff:
+            continue
+        if project and project.lower() not in str(view.project_dir or "").replace("\\", "/").lower():
+            continue
+        yield view
+
+
+def cmd_mcp(args: argparse.Namespace) -> int:
+    """Serveurs MCP sur plusieurs sessions : cout en tokens (sorties et definitions), echecs, durees et conseils."""
+    from agentwatch.collector.store import EventStore
+    from agentwatch.reports.mcp_report import mcp_rollup, render_mcp_markdown
+    home = home_dir(args.home)
+    cfg = load_config(home)
+    store = EventStore(home, cfg)
+    _catch_up(home, cfg, store, args.client)
+    only = _resolve_session(store, args.session, args.client) if args.session else None
+    rollup = mcp_rollup(_session_views(home, cfg, store, client=args.client, project=args.project, only=only,
+                                       days=None if only else args.days), cfg)
+    _emit(json.dumps(rollup, indent=2, ensure_ascii=False) if args.format == "json" else render_mcp_markdown(rollup), args.out)
+    return 0
+
+
+def cmd_proposals(args: argparse.Namespace) -> int:
+    """Taches repetitives a outiller : motifs presents dans plusieurs sessions, gains estimes, brouillons."""
+    from agentwatch.collector.store import EventStore
+    from agentwatch.reports import proposals as PR
+    home = home_dir(args.home)
+    cfg = load_config(home)
+    store = EventStore(home, cfg)
+    _catch_up(home, cfg, store, args.client)
+    report = PR.build_proposals(store, cfg, days=args.days, client=args.client, project=args.project,
+                                min_sessions=args.min_sessions)
+    if args.draft:
+        pattern = PR.select_pattern(report["patterns"], args.draft)
+        if pattern is None:
+            _err("motif introuvable : donner un rang ou une cle (debut de cle sans ambiguite) ; voir `agentwatch proposals`")
+            return 2
+        out_dir = Path(args.draft_dir) if args.draft_dir else home / "exports" / "proposals"
+        for path in PR.draft(pattern, out_dir):
+            _out(f"brouillon ecrit : {path}")
+        _out("a relire et adapter avant usage : un brouillon decrit le motif observe, il n'est pas teste")
+        return 0
+    _emit(json.dumps(report, indent=2, ensure_ascii=False) if args.format == "json"
+          else PR.render_proposals_markdown(report), args.out)
     return 0
 
 
@@ -467,8 +590,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
     home = home_dir(args.home)
     cfg = load_config(home)
     store = EventStore(home, cfg)
-    if args.client in (None, CLIENT_CODEX):
-        _auto_import_rollouts(home, cfg, store)
+    _catch_up(home, cfg, store, args.client)
     views = [load_session(store, r["client"], r["session_key"], cfg) for r in list_sessions(store, cfg, client=args.client)]
     if args.project:
         views = [v for v in views if args.project.lower() in str(v.project_dir or "").lower()]
@@ -701,13 +823,18 @@ def cmd_prune(args: argparse.Namespace) -> int:
     from agentwatch.collector.store import EventStore
     home = home_dir(args.home)
     cfg = load_config(home)
+    from agentwatch.collector.store import prune_lines
     days = args.days if args.days is not None else int(cfg.get("retention_days", 30))
+    if days < 1:
+        raise SystemExit("--days doit valoir au moins 1")
     store = EventStore(home, cfg)
-    if args.dry_run:
-        _out(f"(dry-run) retention {days} jours : rien n'est supprime")
-        return 0
-    removed = store.prune(days)
-    _out(f"retention {days} jours : {len(removed)} session(s) supprimee(s)" + (" : " + ", ".join(removed) if removed else ""))
+    # * Retention d'apres l'heure du dernier evenement de chaque session (jamais la date des fichiers) ; --dry-run
+    #   liste exactement les sessions qu'un passage reel supprimerait.
+    rows = store.prune(days, dry_run=args.dry_run)
+    for line in prune_lines(rows, days, args.dry_run):
+        _out(line)
+    if args.dry_run and rows:
+        _out(f"pour supprimer : agentwatch prune --days {days}")
     return 0
 
 
@@ -750,7 +877,8 @@ def cmd_import_usage(args: argparse.Namespace) -> int:
 
 
 def cmd_import_transcripts(args: argparse.Namespace) -> int:
-    """Lire les transcripts de Claude Code (usage en tokens seulement) pour une, la derniere ou toutes les sessions."""
+    """Lire les transcripts de Claude Code : `--all` lit tous les transcripts du disque (incremental, sessions sans hooks
+    comprises) ; `--session` / `--latest` relisent entierement une session deja connue."""
     from agentwatch.collector.store import EventStore
     from agentwatch.core.session import list_sessions
     home = home_dir(args.home)
@@ -758,8 +886,8 @@ def cmd_import_transcripts(args: argparse.Namespace) -> int:
     store = EventStore(home, cfg)
     targets: list[tuple[str, str]] = []
     if args.all:
-        targets = [(c, k) for c, k, _ in store.iter_sessions() if c == CLIENT_CLAUDE_CODE]
-    elif args.latest:
+        return _import_all_transcripts(home, cfg, store)
+    if args.latest:
         rows = list_sessions(store, cfg, client=CLIENT_CLAUDE_CODE)
         if not rows:
             raise SystemExit("aucune session claude-code enregistree")
@@ -785,6 +913,31 @@ def cmd_import_transcripts(args: argparse.Namespace) -> int:
     _out(f"import termine : {len(targets) - failures}/{len(targets)} session(s) avec transcript lu ; rien d'autre que des nombres et des "
          "identifiants n'a ete extrait")
     return 0 if failures == 0 else 1
+
+
+def _import_all_transcripts(home: Path, cfg: dict[str, Any], store: Any) -> int:
+    from agentwatch.collector import follow as F
+    lock = F.FollowLock(str(home))
+    if not lock.acquire():
+        _err("le collecteur AgentWatch lit deja les transcripts (verrou tenu) : rien n'est lance ; voir `agentwatch doctor`")
+        return 3
+    last = [0.0]
+
+    def progress(st: dict[str, Any]) -> None:
+        if time.monotonic() - last[0] >= 2 or st["sessions_done"] == st["sessions_total"]:
+            last[0] = time.monotonic()
+            _err(f"  {st['sessions_done']}/{st['sessions_total']} session(s), {st['events_written']} evenement(s)")
+
+    try:
+        out = _import_claude(home, cfg, store, None, progress)
+    finally:
+        lock.release()
+    _out(f"transcripts Claude Code : {out['files_checked']} fichier(s) examine(s), {out['files_read']} lu(s), "
+         f"{out['events_written']} evenement(s) importe(s), {len(out['errors'])} erreur(s) ; incremental, "
+         "les fichiers inchanges ne sont pas rouverts")
+    for e in out["errors"][:5]:
+        _err(f"  ! {e}")
+    return 0 if not out["errors"] else 1
 
 
 def cmd_import_rollouts(args: argparse.Namespace) -> int:
@@ -914,9 +1067,61 @@ def cmd_agenttrail(args: argparse.Namespace) -> int:
     return run_bridge(args, home_dir(args.home), _out, _err)
 
 
-def cmd_console(args: argparse.Namespace) -> int:
+def cmd_start(args: argparse.Namespace) -> int:
+    """Collecteur continu + console locale (127.0.0.1) + navigateur : la commande par defaut."""
+    from agentwatch.collector import rollout_io as RIO
     from agentwatch.console.server import run_console
-    return run_console(args)
+    home = home_dir(args.home)
+    cfg = load_config(home)
+    for w in cfg["_config_warnings"]:
+        _err(f"! {w}")
+    collect = not getattr(args, "no_collector", False)
+    if collect:
+        ok, detail = RIO.zstd_support()
+        if not ok:
+            _err(f"! {detail}")
+        if not (home / "import" / "collector.json").is_file():
+            _out("Premier lancement : le collecteur lit tout l'historique de Claude Code et de Codex en arriere-plan "
+                 "(quelques minutes) ; la console est utilisable pendant ce temps (page Sante : avancement).")
+    return run_console(home=home, port=args.port, open_browser=not getattr(args, "no_browser", False),
+                       with_collector=collect, cfg=cfg)
+
+
+def cmd_collect(args: argparse.Namespace) -> int:
+    """Collecteur seul, au premier plan : continu (Ctrl+C pour arreter), un passage (--once) ou tout l'historique
+    maintenant (--backfill)."""
+    from agentwatch.collector import daemon as D
+    home = home_dir(args.home)
+    cfg = load_config(home)
+    collector = D.Collector(home, cfg)
+    if args.once or args.backfill:
+        last = [0.0]
+
+        def progress(st: dict[str, Any]) -> None:
+            if st.get("source") == "pass" and time.monotonic() - last[0] >= 2:
+                last[0] = time.monotonic()
+                _err(f"  passage {st['passes']} : {st['files_read']} fichier(s) lu(s), {st['events_written']} "
+                     f"evenement(s), reste {st['pending']}")
+
+        res = collector.backfill(progress) if args.backfill else collector.run_once()
+        if res.get("busy"):
+            _err(f"un autre collecteur AgentWatch tourne deja : rien n'est lance ({D.collector_status(home)['detail_fr']})")
+            return 3
+        for src in collector.sources:
+            s = res.get(src) or {}
+            _out(f"{src} : {s.get('files_read', 0)} fichier(s) lu(s), {s.get('events_written', 0)} evenement(s) ecrit(s)"
+                 + (f", {len(s['errors'])} erreur(s)" if isinstance(s.get("errors"), list) and s["errors"] else ""))
+        if args.backfill:
+            _out("rattrapage " + ("termine" if res.get("complete") else f"interrompu : {res.get('reason')}")
+                 + f" en {res.get('duration_ms', 0) / 1000:.0f} s")
+        return 0
+    _out(f"Collecteur AgentWatch : {home} (Ctrl+C pour arreter)")
+    return D.run_follow(home, cfg, 2.0, _out, _err)
+
+
+def cmd_console(args: argparse.Namespace) -> int:
+    """Ancien nom de `start` (--state-dir et --project-dir sont acceptes, sans effet)."""
+    return cmd_start(args)
 
 
 def cmd_self_test(args: argparse.Namespace) -> int:
@@ -976,6 +1181,14 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     store = EventStore(home, cfg)
     st = store.stats()
     _out(f"- Stockage : {st['sessions']} session(s), {st['spool_files']} fichier(s) spool, {st['segment_files']} segment(s), {st['bytes']} octets")
+    if st.get("diagnostics_dropped"):
+        _out(f"    {st['diagnostics_dropped']} incident(s) plus ancien(s) supprime(s) par rotation (max_diagnostics_files)")
+    from agentwatch.collector import daemon as D
+    from agentwatch.collector import rollout_io as RIO
+    zst_ok, zst_detail = RIO.zstd_support()
+    _out(f"- Rollouts Codex compresses (.jsonl.zst) : {'lisibles' if zst_ok else 'ILLISIBLES'} ({zst_detail})")
+    cst = D.collector_status(home)
+    _out(f"- Collecteur continu : {cst['state']} ; {cst['detail_fr']}")
     diags = store.read_diagnostics()
     if diags:
         kinds: dict[str, int] = {}
@@ -999,10 +1212,15 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 except ValueError as exc:
                     _out(f"    {scope}: {p} : JSON invalide ({exc})")
                     continue
-                s = IC.status(obj)
+                s = IC.status(obj, client_version=version)
                 if s["installed_events"] or p.is_file() and scope == "user":
-                    _out(f"    {scope}: {p} : hooks AgentWatch {'complets' if s['complete'] else ('partiels ' + str(s['missing_events']) if s['installed_events'] else 'absents')}"
-                         f" ; groupes etrangers preserves : {sum(s['foreign_groups'].values())}"
+                    state = ("complets" if s["complete"] else
+                             "d'une version precedente : relancer configure --apply" if s.get("outdated") else
+                             "partiels " + str(s["missing_events"]) if s["installed_events"] else "absents (optionnels : "
+                             "les transcripts suffisent)")
+                    _out(f"    {scope}: {p} : hooks AgentWatch {state}"
+                         + (f" ; en arriere-plan : {len(s['async_events'])} evenement(s)" if s.get("async_events") else "")
+                         + f" ; groupes etrangers preserves : {sum(s['foreign_groups'].values())}"
                          + (" ; disableAllHooks=true !" if s["disable_all_hooks"] else ""))
         else:
             toml = IX.config_toml_status()
@@ -1054,7 +1272,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             rstate = R.load_state(str(home))
             tracked = rstate.get("files") or {}
             roots = {((st or {}).get("meta") or {}).get("root_id") for st in tracked.values()} - {None}
-            _out(f"    rollouts : lecture passive {'automatique avant sessions, report et trends' if _rollouts_cfg(cfg).get('auto_import', True) else 'sur demande (import-rollouts)'}"
+            _out(f"    rollouts : lecture passive par le collecteur (agentwatch start){' et avant sessions, report et trends' if _rollouts_cfg(cfg).get('auto_import', True) else ''}"
                  f" (lecture seule, sans hooks, sans effet sur Codex) ; {len(tracked)} fichier(s) suivi(s), {len(roots)} session(s) Codex importee(s)")
             lr, li = rstate.get("last_run") or {}, rstate.get("last_import") or {}
             if lr:
@@ -1062,6 +1280,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 #   (toutes les 30 s en suivi) ne reecrivent pas l'etat. Le retard de lecture ci-dessous dit si rien n'attend.
                 _out(f"    derniere lecture du collecteur : {lr.get('time')} ; {lr.get('files_checked')} rollout(s) examine(s), "
                      f"{lr.get('files_read')} lu(s), {lr.get('events')} evenement(s), {lr.get('errors')} erreur(s)"
+                     + (f", {lr['skipped_zstd']} .zst ignore(s) faute de decompresseur" if lr.get("skipped_zstd") else "")
                      + (f" ; dernier import d'evenements : {li.get('time')} ({li.get('events')} evenement(s))" if li else ""))
             for line in _rollout_state_lines(cfg, rstate):
                 _out(f"    {line}")
@@ -1069,6 +1288,17 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 _out(f"    {line}")
             for e in (rstate.get("errors") or [])[:3]:
                 _out(f"    ! erreur de collecte du {e.get('time')} : {e.get('error')}")
+    from agentwatch.collector.health import collection_status
+    try:
+        rows = collection_status(home, cfg, store)
+    except Exception as exc:  # noqa: BLE001 - un diagnostic ne doit pas s'arreter
+        rows = []
+        _out(f"- Collecte par client : verification impossible ({exc})")
+    if rows:
+        _out("- Collecte par client :")
+        for r in rows:
+            _out(f"    {r['client']} : {r['state']} ({r.get('source') or '?'}) ; {r['detail_fr']}"
+                 + (f" ; correction : {r['fix_fr']}" if r.get("fix_fr") else ""))
     health = trust_alerts + _health(home, cfg, store)
     if health:
         _out("- Sante de la collecte (panne silencieuse) :")
@@ -1079,10 +1309,16 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         _out("- Sante de la collecte : rien a signaler (interpreteur et point d'entree en place ; pour chaque client, la voie "
              "de collecte decrite ci-dessus, hooks ou lecture des rollouts, est en place ; aucun silence apres une activite "
              "du client)")
-    tcfg = cfg.get("transcripts") if isinstance(cfg.get("transcripts"), dict) else {}
-    _out(f"- Transcripts Claude Code (usage en tokens) : {'import automatique a chaque rapport' if tcfg.get('auto_import') else 'sur demande (agentwatch import-transcripts ; transcripts.auto_import=true pour automatiser)'}")
-    _out("Rappel : AgentWatch observe les evenements de hooks (Claude Code) et lit passivement les rollouts Codex, sans jamais "
-         "lancer ni interroger Codex ; voir docs/compatibility.md pour les limites par client.")
+    from agentwatch.collector import transcripts as T
+    tindex = T.load_index(str(home))
+    tlr = tindex.get("last_run") or {}
+    _out(f"- Transcripts Claude Code : lecture passive par le collecteur (agentwatch start)"
+         + (" et avant sessions, report et trends" if _transcripts_cfg(cfg).get("auto_import", True) else "")
+         + f" ; dossier {T.claude_projects_dir(cfg)} ; {len(tindex.get('files') or {})} fichier(s) suivi(s)"
+         + (f" ; derniere lecture {tlr.get('time')} ({tlr.get('files_read')} lu(s), {tlr.get('events')} evenement(s), "
+            f"{tlr.get('errors')} erreur(s))" if tlr else ""))
+    _out("Rappel : AgentWatch lit passivement les transcripts Claude Code et les rollouts Codex (hooks optionnels), sans "
+         "jamais lancer ni interroger les clients ; voir docs/compatibility.md pour les limites par client.")
     return 0
 
 
@@ -1101,7 +1337,10 @@ def cmd_configure(args: argparse.Namespace) -> int:
     if args.client == CLIENT_CLAUDE_CODE:
         path = IC.settings_path(args.scope, project_dir)
         current, raw = C.read_json_file(path)
-        proposed, summary = (IC.plan_uninstall(current) if args.remove else IC.plan_install(current, python, entry, home))
+        version = None if args.remove else _client_version(args.client, load_config(home))[0]
+        proposed, summary = (IC.plan_uninstall(current) if args.remove else
+                             IC.plan_install(current, python, entry, home,
+                                             async_hooks=not getattr(args, "blocking_hooks", False), client_version=version))
     else:
         if args.scope == "local":
             raise SystemExit("Codex : scopes disponibles user|project")
@@ -1149,10 +1388,27 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
 
 # ---------------------------------------------------------------------------- parseur
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="agentwatch", description="Observateur local passif pour Claude Code et Codex.")
+    p = argparse.ArgumentParser(
+        prog="agentwatch", description="Observateur local passif pour Claude Code et Codex : ce que chaque agent a fait, "
+        "ce que cela a coute, et ce qui peut etre economise. Sans commande : agentwatch start.")
     p.add_argument("--home", help="dossier de donnees (defaut : $AGENTWATCH_HOME ou ~/.agentwatch)")
     p.add_argument("--version", action="version", version=f"agentwatch {__version__}")
-    sub = p.add_subparsers(dest="command", required=True)
+    sub = p.add_subparsers(dest="command", metavar="<commande>")
+
+    def console_flags(s: argparse.ArgumentParser) -> None:
+        s.add_argument("--port", type=int, default=5330, help="port local de la console (defaut 5330, 127.0.0.1 seulement)")
+        s.add_argument("--no-browser", action="store_true", help="ne pas ouvrir le navigateur")
+        s.add_argument("--no-collector", action="store_true", help="console seule, sans collecteur continu")
+
+    s = sub.add_parser("start", help="collecteur continu + console sur http://127.0.0.1:5330 (commande par defaut)")
+    console_flags(s)
+    s.set_defaults(func=cmd_start)
+
+    s = sub.add_parser("collect", help="collecteur seul, au premier plan, sans console (Ctrl+C pour arreter)")
+    mode = s.add_mutually_exclusive_group()
+    mode.add_argument("--once", action="store_true", help="un seul passage puis arret")
+    mode.add_argument("--backfill", action="store_true", help="lire tout l'historique maintenant, avec progression")
+    s.set_defaults(func=cmd_collect)
 
     s = sub.add_parser("doctor", help="diagnostic de l'installation et des clients")
     s.add_argument("--codex-trust", action="store_true",
@@ -1161,7 +1417,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="ne jamais interroger codex app-server (comportement par defaut, garde pour compatibilite)")
     s.set_defaults(func=cmd_doctor)
 
-    for name, func, help_ in (("configure", cmd_configure, "installer les hooks (dry-run par defaut)"),
+    for name, func, help_ in (("configure", cmd_configure, "installer les hooks, optionnels (dry-run par defaut)"),
                               ("uninstall", cmd_uninstall, "retirer uniquement les hooks AgentWatch (dry-run par defaut)")):
         s = sub.add_parser(name, help=help_)
         s.add_argument("--client", required=True, choices=SUPPORTED_CLIENTS)
@@ -1171,6 +1427,8 @@ def build_parser() -> argparse.ArgumentParser:
         s.add_argument("--dry-run", action="store_true", help="(defaut) afficher le diff sans ecrire")
         if name == "configure":
             s.add_argument("--python", help="interpreteur du hook (defaut : pythonw.exe a cote de celui-ci sous Windows, sinon celui-ci)")
+            s.add_argument("--blocking-hooks", action="store_true",
+                           help="Claude Code : hooks bloquants (defaut : en arriere-plan, sauf Stop et SessionEnd)")
             s.add_argument("--posix-python", default="python3", help="interpreteur pour le champ POSIX de Codex")
             s.add_argument("--remove", action="store_true", help=argparse.SUPPRESS)
         s.set_defaults(func=func)
@@ -1185,7 +1443,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--latest", action="store_true", help="derniere session enregistree (filtre --client possible)")
     s.add_argument("--client", choices=SUPPORTED_CLIENTS)
     s.add_argument("--format", default="auto", choices=("auto", "markdown", "json", "json-refs", "rich", "html", "svg"),
-                   help="auto = rich si disponible en terminal, sinon markdown ; json = 1.1, json-refs = 2.0 partage ; html/svg = Rich exporte")
+                   help="auto = rich si disponible en terminal, sinon markdown ; json = 1.2, json-refs = 2.0 partage ; html/svg = Rich exporte")
+    s.add_argument("--rank", choices=("recoverable", "confidence"),
+                   help="ordre des signalements : gain estime (recoverable, defaut report.ranking) ou solidite de la preuve")
     s.add_argument("--width", type=int, default=120, help="largeur du rendu Rich exporte (html/svg/rich vers fichier)")
     s.add_argument("--out", help="fichier de sortie (sinon stdout)")
     s.add_argument("--day", help="seulement ce jour (AAAA-MM-JJ, jour local)")
@@ -1238,6 +1498,27 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--out", help="fichier de sortie (sinon stdout)")
     s.set_defaults(func=cmd_compare)
 
+    s = sub.add_parser("mcp", help="serveurs MCP sur plusieurs sessions : cout en tokens, echecs, durees et conseils")
+    s.add_argument("--days", type=float, default=30, help="sessions actives dans les N derniers jours (defaut 30 ; 0 = toutes)")
+    s.add_argument("--client", choices=SUPPORTED_CLIENTS)
+    s.add_argument("--project", help="ne garder que les sessions dont le chemin de projet contient ce texte")
+    s.add_argument("--session", help="une seule session (identifiant ou prefixe)")
+    s.add_argument("--format", default="markdown", choices=("markdown", "json"))
+    s.add_argument("--out", help="fichier de sortie (sinon stdout)")
+    s.set_defaults(func=cmd_mcp)
+
+    s = sub.add_parser("proposals", help="taches repetitives a outiller : motifs presents dans plusieurs sessions, gains "
+                                         "estimes, brouillons (skill, outil MCP, regle)")
+    s.add_argument("--days", type=int, default=0, help="sessions actives dans les N derniers jours (defaut 0 = toutes)")
+    s.add_argument("--client", choices=SUPPORTED_CLIENTS)
+    s.add_argument("--project", help="ne garder que les sessions dont le chemin de projet contient ce texte")
+    s.add_argument("--min-sessions", type=int, help="sessions distinctes minimum par motif (defaut : proposals.min_sessions = 3)")
+    s.add_argument("--format", default="markdown", choices=("markdown", "json"))
+    s.add_argument("--out", help="fichier de sortie (sinon stdout)")
+    s.add_argument("--draft", metavar="RANG|CLE", help="ecrire un brouillon pour ce motif (rang dans la liste ou cle)")
+    s.add_argument("--draft-dir", help="dossier des brouillons (defaut : <donnees>/exports/proposals)")
+    s.set_defaults(func=cmd_proposals)
+
     s = sub.add_parser("trends", help="gaspillages recurrents sur plusieurs sessions : par motif, projet, client et session")
     s.add_argument("--days", type=int, help="fenetre en jours sur le dernier evenement de chaque session (defaut : trends.days = 7 ; 0 = toutes)")
     s.add_argument("--client", choices=SUPPORTED_CLIENTS)
@@ -1248,27 +1529,28 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--out", help="fichier de sortie (sinon stdout)")
     s.set_defaults(func=cmd_trends)
 
-    s = sub.add_parser("import-transcripts", help="lire l'usage en tokens des transcripts Claude Code (nombres et identifiants seulement)")
-    s.add_argument("--session", help="identifiant (complet ou prefixe) ou cle de dossier")
-    s.add_argument("--latest", action="store_true", help="derniere session claude-code enregistree")
-    s.add_argument("--all", action="store_true", help="toutes les sessions claude-code enregistrees")
+    s = sub.add_parser("import-transcripts", help="lire les transcripts Claude Code : appels, tokens, sous-agents (lecture seule)")
+    s.add_argument("--session", help="relire entierement cette session deja connue (identifiant, prefixe ou cle)")
+    s.add_argument("--latest", action="store_true", help="relire entierement la derniere session claude-code enregistree")
+    s.add_argument("--all", action="store_true", help="tous les transcripts du disque, incremental (sessions sans hooks comprises)")
     s.set_defaults(func=cmd_import_transcripts)
 
     s = sub.add_parser("import-rollouts", help="lire les rollouts Codex : appels, statuts, durees, tokens, sous-agents (lecture seule, sans effet sur Codex)")
     s.add_argument("--days", type=float, help="rollouts modifies dans les N derniers jours (defaut : rollouts.days = 7)")
     s.add_argument("--all", action="store_true", help="tous les rollouts, quelle que soit leur date")
     s.add_argument("--thread", help="un fil (identifiant ou prefixe) et ses sous-agents")
-    s.add_argument("--follow", action="store_true", help="suivre en direct : relire les lignes nouvelles toutes les --interval secondes")
+    s.add_argument("--follow", action="store_true", help="ancien suivi des seuls rollouts Codex toutes les --interval secondes "
+                                                         "(preferer `agentwatch start` ou `agentwatch collect`, qui lisent aussi Claude Code)")
     s.add_argument("--interval", type=float, default=30.0, help="periode du suivi en secondes (defaut 30, minimum 2)")
     s.add_argument("--stop-follow", action="store_true",
                    help="demander au suivi continu de s'arreter apres son cycle (arret consigne, verrou rendu) ; ne lit rien")
     s.add_argument("--reason", help="motif de l'arret demande, ecrit dans l'etat et le journal")
     s.set_defaults(func=cmd_import_rollouts)
 
-    s = sub.add_parser("console", help="console par projet : Map, Timeline, analyses et chat Codex/Claude")
-    s.add_argument("--state-dir", default=str(Path.home() / ".agentwatch-console"), help="registry locale des projets")
-    s.add_argument("--project-dir", help="dossier de travail a enregistrer au lancement (facultatif)")
-    s.add_argument("--port", type=int, default=5330, help="port loopback de la console")
+    s = sub.add_parser("console", help="ancien nom de start (collecteur + console)")
+    console_flags(s)
+    s.add_argument("--state-dir", help=argparse.SUPPRESS)       # * sans effet : etat sous <donnees>/console
+    s.add_argument("--project-dir", help=argparse.SUPPRESS)     # * sans effet : projets deduits des sessions
     s.set_defaults(func=cmd_console)
 
     s = sub.add_parser("agenttrail", help="relayer les observations nouvelles vers AgentTrail Map (API locale)")
@@ -1298,9 +1580,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--session")
     s.set_defaults(func=cmd_compact)
 
-    s = sub.add_parser("prune", help="appliquer la retention")
-    s.add_argument("--days", type=int)
-    s.add_argument("--dry-run", action="store_true")
+    s = sub.add_parser("prune", help="supprimer les sessions dont le dernier evenement est plus ancien que la retention")
+    s.add_argument("--days", type=int, help="retention en jours (defaut : retention_days = 30)")
+    s.add_argument("--dry-run", action="store_true", help="lister les sessions qui seraient supprimees, sans rien supprimer")
     s.set_defaults(func=cmd_prune)
 
     s = sub.add_parser("feedback", help="marquer un signalement (pertinent / faux positif)")
@@ -1367,6 +1649,9 @@ def main(argv: list[str] | None = None) -> int:
     _configure_stdout()
     parser = build_parser()
     args = parser.parse_args(argv)
+    if getattr(args, "func", None) is None:
+        # * `agentwatch` seul : collecteur + console, comme `agentwatch start`.
+        args = parser.parse_args([*(argv if argv is not None else sys.argv[1:]), "start"])
     try:
         return int(args.func(args) or 0)
     except SystemExit:

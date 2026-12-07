@@ -193,7 +193,12 @@ class TranscriptTests(unittest.TestCase):
         buf = io.StringIO()
         with redirect_stdout(buf):
             self.assertEqual(cli.main(["--home", str(self.home), "import-transcripts", "--all"]), 0)
-        self.assertIn("deja presente(s)", buf.getvalue())
+        # * --all : lecture incrementale de tous les transcripts du disque ; memes identifiants que --session, donc
+        #   aucun doublon dans la session (les identifiants deja importes ne sont pas reecrits).
+        self.assertIn("transcripts Claude Code : ", buf.getvalue())
+        events, _ = EventStore(self.home, self.cfg).read_session_events("claude-code", "tx")
+        ids = [e.get("event_id") for e in events]
+        self.assertEqual(len(ids), len(set(ids)))
 
     def test_missing_usage_stays_unknown_through_import_report_and_trends(self) -> None:
         # Missing readings must not become the measured value zero at any consumer.
