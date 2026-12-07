@@ -9,6 +9,7 @@ from __future__ import annotations
 import bisect
 import io
 import json
+import math
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -54,32 +55,79 @@ def source_files(cfg: dict, sessions: list[str]) -> list[Path]:
 
 
 class OccurrenceGraph:
-    """Parents tels qu'ils existaient à la ligne étudiée, sans fusion des copies."""
+    """Parents tels qu'ils existaient à la ligne étudiée, sans fusion des copies.
+
+    # * La remontee d'une requete vers sa frontiere parcourt toute la chaine de parents : sans memoire, un transcript
+    #   de n lignes coutait O(n^2) (la plus grosse session reelle ne finissait pas). Le resultat d'un uuid est garde
+    #   avec l'intervalle de lignes ou il reste vrai : celui ou chaque uuid de la chaine designe la meme occurrence.
+    """
     def __init__(self):
         self.nodes: dict[str, list[dict]] = defaultdict(list)
         self.lines: dict[str, list[int]] = defaultdict(list)
+        self._memo: dict[str, list[tuple[float, float, tuple[str | None, list[str]]]]] = {}
+        self._absent: set[str] = set()
 
     def add(self, uid: str, node: dict) -> None:
+        if uid in self.lines or uid in self._absent:
+            # ! Nouvelle occurrence d'un uuid deja resolu (ou lu absent) : les intervalles gardes ne valent plus.
+            self._memo.clear()
+            self._absent.clear()
         self.nodes[uid].append(node)
         self.lines[uid].append(node["source"]["line"])
 
+    def _occurrence(self, uid: str, cutoff: int) -> tuple[int, float, float]:
+        """(rang de l'occurrence visible a `cutoff`, -1 si aucune ; intervalle [debut, fin) de lignes ou ce rang vaut)."""
+        lines = self.lines.get(uid)
+        if not lines:
+            self._absent.add(uid)
+            return -1, -math.inf, math.inf
+        rank = bisect.bisect_right(lines, cutoff) - 1
+        return (rank, lines[rank] if rank >= 0 else -math.inf,
+                lines[rank + 1] if rank + 1 < len(lines) else math.inf)
+
+    def _known(self, uid: str, cutoff: int) -> tuple[tuple[str | None, list[str]], float, float] | None:
+        for lo, hi, result in self._memo.get(uid, ()):
+            if lo <= cutoff < hi:
+                return result, lo, hi
+        return None
+
     def boundary(self, uid: str | None, cutoff: int) -> tuple[str | None, list[str]]:
-        seen = set()
-        while uid:
+        seen: set[str] = set()
+        chain: list[tuple[str, float, float]] = []
+        lo, hi = -math.inf, math.inf
+        while True:
+            if not uid:
+                result = (None, ["uuid_absent"])
+                break
+            known = self._known(uid, cutoff)
+            if known is not None:
+                result, lo, hi = known
+                break
             if uid in seen:
-                return None, ["cycle_parentUuid"]
+                result = (None, ["cycle_parentUuid"])
+                # ! Dans un cycle, chaque uuid depend de toute la chaine : meme intervalle pour tous.
+                for _u, first, last in chain:
+                    lo, hi = max(lo, first), min(hi, last)
+                break
             seen.add(uid)
-            rank = bisect.bisect_right(self.lines.get(uid, []), cutoff) - 1
+            rank, first, last = self._occurrence(uid, cutoff)
+            chain.append((uid, first, last))
             if rank < 0:
-                return None, ["parentUuid_absent_ou_posterieur:" + uid]
+                result = (None, ["parentUuid_absent_ou_posterieur:" + uid])
+                break
             node = self.nodes[uid][rank]
             if node["compaction"]:
-                return uid, []
+                result = (uid, [])
+                break
             parent = node["parent"]
             if parent is None:
-                return "initial:" + uid, ["debut_du_graphe_observe_pas_preuve_de_demarrage"]
+                result = ("initial:" + uid, ["debut_du_graphe_observe_pas_preuve_de_demarrage"])
+                break
             uid = parent
-        return None, ["uuid_absent"]
+        for u, first, last in reversed(chain):
+            lo, hi = max(lo, first), min(hi, last)
+            self._memo.setdefault(u, []).append((lo, hi, result))
+        return result[0], list(result[1])
 
 
 def _boundary(scan: dict, uid: str | None, line: int, ns: int | None) -> tuple:

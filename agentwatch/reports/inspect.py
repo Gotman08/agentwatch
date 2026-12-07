@@ -52,11 +52,12 @@ def session_files(cfg: dict[str, Any], session: str) -> list[tuple[str, dict[str
 
 
 def _ts_bounds(path: str) -> tuple[int | None, int | None, int]:
-    """(premier, dernier horodatage, nombre approximatif de lignes lues en tete) : fil reecrit d'un bloc ?"""
-    first = last = None
+    """(premier, dernier horodatage, nombre approximatif de lignes lues en tete) : fil reecrit d'un bloc ?
+    `.jsonl` ou `.jsonl.zst` (lu en flux)."""
+    first = None
     n = 0
     try:
-        with open(path, "rb") as fh:
+        with R.open_rollout(path) as fh:
             for i, line in enumerate(fh):
                 if i >= 50:
                     break
@@ -67,18 +68,9 @@ def _ts_bounds(path: str) -> tuple[int | None, int | None, int]:
                     continue
                 if ns and first is None:
                     first = ns
-            size = os.path.getsize(path)
-            fh.seek(max(0, size - 262_144))
-            for line in fh.read().splitlines()[-50:]:
-                try:
-                    ns = R.iso_to_ns(json.loads(line).get("timestamp"))
-                except ValueError:
-                    continue
-                if ns:
-                    last = ns
     except OSError:
         pass
-    return first, last, n
+    return first, R.last_line_ns(path), n
 
 
 def _fence(text: str) -> str:
@@ -174,7 +166,7 @@ class Exporter:
         bulk = bool(first and last and last - first < _BULK_SPAN_NS and n >= _BULK_MIN_LINES)
         comp_ids: set[str] = set()
         try:
-            with open(path, "rb") as fh:
+            with R.open_rollout(path) as fh:
                 for raw in fh:
                     if b'"compaction_response_id"' in raw and raw.endswith(b"\n"):
                         cid = (json.loads(raw).get("payload") or {}).get("compaction_response_id")
@@ -198,7 +190,7 @@ class Exporter:
             self.w("- [horodatage non fiable] toutes les lignes tiennent en moins de 2 s : fil reecrit d'un bloc par Codex ; "
                    "heures et durees reconstruites sans valeur, contenu intact")
         self.w("")
-        with open(path, "rb") as fh:
+        with R.open_rollout(path) as fh:
             for lineno, raw in enumerate(fh, 1):
                 if not raw.endswith(b"\n"):
                     self.w(f"- `L{lineno}` [absent] derniere ligne incomplete (en cours d'ecriture par Codex) : ignoree")

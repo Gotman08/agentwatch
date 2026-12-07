@@ -85,6 +85,7 @@ class HealthTests(unittest.TestCase):
         transcript.write_text("{}\n", encoding="utf-8")   # * seule sa date compte, jamais son contenu
         self.assertIn("never_received", self._codes(), "journal du client modifie, aucun evenement jamais recu")
         s = Synth(self.home, session_id="live")
+        s.t = time.time_ns()   # * la sante lit l'heure des evenements (plus la date des fichiers) : horloge reelle
         s.session_start(); s.user_prompt(); s.read("a.py", "x"); s.stop()
         self.assertEqual(self._codes(), [], "evenement recu apres l'activite : rien a signaler")
         future = time.time() + 3 * 3600
@@ -93,7 +94,8 @@ class HealthTests(unittest.TestCase):
 
     def test_codex_hint_mentions_hooks_approval(self) -> None:
         self._meta(CLIENT_CODEX)
-        day = self.codex_sessions / "2026" / "09" / "18"
+        # * dossier du jour : un dossier date en dur sortait de la fenetre `health.codex_days` (30 jours) avec le temps
+        day = self.codex_sessions.joinpath(*time.strftime("%Y %m %d", time.localtime()).split())
         day.mkdir(parents=True)
         (day / "rollout-x.jsonl").write_text("{}\n", encoding="utf-8")
         items = check_collection(self.home, self.cfg)

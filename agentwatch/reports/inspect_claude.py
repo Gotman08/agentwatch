@@ -9,12 +9,14 @@ Aucun contenu n'est importe dans le stockage AgentWatch.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import IO, Any, Iterator
 
 from agentwatch.collector import privacy as P
 from agentwatch.collector import transcripts as T
 from agentwatch.collector.rollouts import iso_to_ns
+from agentwatch.collector.store import longpath, shortpath
 from agentwatch.reports.inspect import Exporter, FLAGS
 
 EXPORT_VERSION = "1.0"
@@ -64,9 +66,11 @@ def _in_period(ns: int | None, since: int | None, until: int | None) -> bool:
 
 
 def _rows(path: Path) -> Iterator[tuple[dict[str, Any], Any, str | None]]:
-    with path.open("rb") as fh:
+    # * Chemin long (sous-agents de workflow, plus de 260 caracteres) : ouvert par `longpath`, affiche sans prefixe.
+    shown = shortpath(str(path))
+    with open(longpath(os.path.abspath(shown)), "rb") as fh:
         for line, raw in enumerate(fh, 1):
-            src = {"file": path.name, "path": str(path), "line": line, "ordinal": None, "ts": None, "ns": None}
+            src = {"file": path.name, "path": shown, "line": line, "ordinal": None, "ts": None, "ns": None}
             if not raw.endswith(b"\n"):
                 yield src, None, "incomplete"
                 break
@@ -196,15 +200,26 @@ class ClaudeExporter(Exporter):
             return json.dumps(filtered, ensure_ascii=False) if filtered != nested else value
         return value
 
+    def _key_rule(self, key: str) -> tuple[str, bool]:
+        """(nom de cle masque, valeur sensible ?) ; memorise par exporteur : les memes noms de cles reviennent des
+        millions de fois et le motif des secrets coutait 80 % de l'analyse d'une grosse session (releve du 2026-12-07)."""
+        rules = self.__dict__.setdefault("_key_rules", {})
+        hit = rules.get(key)
+        if hit is None:
+            # La valeur d'une cle JSON sensible doit aussi passer dans le motif
+            # key=value du masque commun (json.dumps interpose des guillemets).
+            probe = key + "=agentwatch-mask-probe"
+            hit = (P.mask_secrets(key, self.key), P.mask_secrets(probe, self.key) != probe)
+            if len(rules) < 100_000:
+                rules[key] = hit
+        return hit
+
     def _mask_tree(self, value: Any) -> Any:
         if isinstance(value, dict):
             out = {}
             for key, child in value.items():
-                name = P.mask_secrets(str(key), self.key)
-                # La valeur d'une cle JSON sensible doit aussi passer dans le motif
-                # key=value du masque commun (json.dumps interpose des guillemets).
-                probe = str(key) + "=agentwatch-mask-probe"
-                if child is not None and P.mask_secrets(probe, self.key) != probe:
+                name, sensitive = self._key_rule(str(key))
+                if child is not None and sensitive:
                     secret = child if isinstance(child, str) else json.dumps(child, ensure_ascii=False, sort_keys=True)
                     # Toute la valeur est sensible, meme numerique ou structuree.
                     if not (isinstance(child, str) and child.startswith("<secret:") and child.endswith(">")):
@@ -436,8 +451,8 @@ def export_session(cfg: dict[str, Any], home: str, session: str, out: IO[str], *
         ex.begin_thread_selection()
         calls_before, results_before = ex.kinds["appel"], ex.kinds["resultat"]
         ex.w(f"\n## Fil `{info['thread_id']}`\n")
-        src = {"file": path.name, "path": str(path), "line": 0, "ordinal": None, "ts": None, "ns": None}
-        ex.emit(src, "fil", "Source et liens du fil", {"path": str(path), "session": root,
+        src = {"file": path.name, "path": shortpath(str(path)), "line": 0, "ordinal": None, "ts": None, "ns": None}
+        ex.emit(src, "fil", "Source et liens du fil", {"path": shortpath(str(path)), "session": root,
                 "association": "transcript principal" if path == files[0] else "dossier de la session (appel parent non deduit)",
                 "agentIds": sorted(info["agents"]), "parentToolUseIDs": sorted(info["parent_tools"])}, selectable=False)
         for event_src, obj, issue in _rows(path):
@@ -467,7 +482,7 @@ def export_session(cfg: dict[str, Any], home: str, session: str, out: IO[str], *
         summary["selection"]["threads"].append({"thread_id": info["thread_id"], **thread_selection})
         for key, value in thread_selection.items():
             summary["selection"][key] += value
-        summary["threads"].append({"thread_id": info["thread_id"], "path": str(path), "model": next((r.get("model") for r in scoped if r.get("model")), None),
+        summary["threads"].append({"thread_id": info["thread_id"], "path": shortpath(str(path)), "model": next((r.get("model") for r in scoped if r.get("model")), None),
                                    "calls": ex.kinds["appel"] - calls_before, "results": ex.kinds["resultat"] - results_before,
                                    "responses": len(scoped), "measured": measured, "requests_unknown_timestamp": dated_unknown,
                                    "selection": thread_selection})

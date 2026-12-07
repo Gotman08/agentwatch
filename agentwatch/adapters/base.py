@@ -419,6 +419,85 @@ def result_facts(text: str | None, status: str | None, fp: Any, tool: str | None
     return out
 
 
+# --------------------------------------------------------------------------- statut d'un echec signale par le client
+# * Refus d'un appel par le client lui-meme (regle de permission, classifieur du mode auto, controle de securite
+#   integre, hook, utilisateur). Formes relevees le 2026-12-07 dans 1 632 resultats d'erreur de transcripts reels,
+#   toujours en TETE du message. Un mot "denied" ou "refused" ailleurs (sortie d'une commande, `Permission denied
+#   (publickey)`, `connect ECONNREFUSED`, `ripgrep rejected the pattern`) decrit l'echec de l'appel, pas un refus.
+_DENIAL_HEAD_RE = _re.compile(
+    r"(?is)^\s*(?:<tool_use_error>\s*)?(?:"
+    r"permission (?:for|to) .{0,300}?(?:was|has been) denied"
+    r"|the user doesn't want to (?:proceed|take this action)"
+    r"|the tool use was rejected"
+    r"|user (?:rejected|denied|declined)\b"
+    r"|the server-side auto mode classifier gave no verdict"
+    r"|claude requested permissions? to "
+    r"|blocked:"
+    r"|operation (?:stopped|blocked) by (?:a )?hook"
+    r"|(?:hook )?(?:pretooluse|permissionrequest)(?::\S+)? .{0,200}?(?:denied|blocked|blocking error)"
+    r"|[^\n]{0,200}? is blocked\. this path is protected)")
+_CONN_REFUSED_RE = _re.compile(r"(?i)econnrefused|connection refused|refused to connect|actively refused")
+_EXIT_CODE_HEAD_RE = _re.compile(r"(?i)^\s*exit code -?\d+\b[\s:]*")
+_TIMEOUT_RE = _re.compile(r"(?i)\btime(?:d)?[ -]?out\b")
+_CLIENT_TIMEOUT_RE = _re.compile(r"(?i)command timed out\b")   # * ligne qui suit `Exit code N` (Bash, observe)
+
+
+def classify_failure(error: Any, is_interrupt: Any = None) -> tuple[str, str | None]:
+    """(statut, base) d'un echec signale par le client (PostToolUseFailure, resultat d'erreur d'un transcript).
+
+    # * Ordre : interruption, commande executee (`Exit code N` en tete : erreur, ou delai si le client l'a coupee),
+    #   connexion refusee (erreur), refus du client (en tete du message), delai (premiere ligne), sinon erreur.
+    """
+    if is_interrupt is True:
+        return S.STATUS_INTERRUPTED, None
+    if not isinstance(error, str):
+        return S.STATUS_ERROR, None
+    m = _EXIT_CODE_HEAD_RE.match(error)
+    if m:
+        if _CLIENT_TIMEOUT_RE.match(error, m.end()):
+            return S.STATUS_TIMEOUT, "command stopped by the client timeout (message head)"
+        return S.STATUS_ERROR, None
+    head = error[:400]
+    if _CONN_REFUSED_RE.search(head):
+        return S.STATUS_ERROR, None
+    if _DENIAL_HEAD_RE.match(head):
+        return S.STATUS_DENIED, "client refusal message (permission, policy or user)"
+    if _TIMEOUT_RE.search(head.split("\n", 1)[0]):
+        return S.STATUS_TIMEOUT, "error text matched timeout pattern (heuristic)"
+    return S.STATUS_ERROR, None
+
+
+def text_fingerprint(text: Any, fp: Any) -> str | None:
+    """Empreinte HMAC courte (16 hex) d'un texte, espaces normalises ; jamais le texte."""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    return fp(" ".join(text.split()))[:16]
+
+
+def mcp_tool_prefix_name(server: str) -> str:
+    """Nom de serveur tel qu'il apparait dans `mcp__<serveur>__<outil>` (`plugin:a:b` -> `plugin_a_b`)."""
+    return _re.sub(r"[^A-Za-z0-9_-]", "_", server)
+
+
+def mcp_identity(payload: dict[str, Any], tool_name: str | None, parsed_server: str | None,
+                 parsed_tool: str | None) -> tuple[str | None, str | None, dict[str, Any]]:
+    """(serveur, outil, preuves) d'un appel MCP. Le serveur est toujours celui du prefixe `mcp__<serveur>__<outil>`
+    (`plugin_data_amplitude`), seul connu des transcripts et de l'inventaire des definitions : une seule cle par serveur,
+    quelle que soit la source. L'objet `mcp_server` {name, source} du payload (Claude Code 2.1.274+, documente) est garde
+    en preuve (`mcp_server_name` : `plugin:data:amplitude`, `mcp_server_source`).
+    """
+    raw = payload.get("mcp_server")
+    name = raw.get("name") if isinstance(raw, dict) else None
+    if not isinstance(name, str) or not name.strip():
+        return parsed_server, parsed_tool, {}
+    name = name.strip()[:200]
+    evidence: dict[str, Any] = {"mcp_server_basis": "payload.mcp_server", "mcp_server_name": name}
+    source = raw.get("source")
+    if isinstance(source, str) and source:
+        evidence["mcp_server_source"] = source[:40]
+    return parsed_server or mcp_tool_prefix_name(name), parsed_tool, evidence
+
+
 def response_keys(resp: Any) -> list[str] | None:
     if isinstance(resp, dict):
         return sorted(str(k) for k in list(resp)[:40])

@@ -118,7 +118,9 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(len(events), 3)
         self.assertEqual(store.compact_session("codex", "c1"), 0)
         removed = store.prune(retention_days=0, now=time.time() + 10 * 86400)
-        self.assertEqual(removed, ["codex/c1"])
+        # * contrat K1 : une ligne par session, datee par son evenement le plus recent
+        self.assertEqual([(r["client"], r["session"]) for r in removed], [("codex", "c1")])
+        self.assertTrue(removed[0]["last_event_iso"].endswith("Z"))
         self.assertEqual(list(store.iter_sessions()), [])
 
     def test_malformed_and_oversized_stdin_via_subprocess(self) -> None:
@@ -135,8 +137,13 @@ class StoreTests(unittest.TestCase):
         self.assertEqual((r.returncode, r.stdout), (0, b""))
         store = EventStore(self.home, load_config(self.home))
         kinds = [d["kind"] for d in store.read_diagnostics()]
-        self.assertIn("malformed", kinds)
-        self.assertEqual(kinds.count("malformed"), 2, "un payload tronque par max_stdin_bytes est un incident, pas un evenement invente")
+        self.assertEqual(kinds.count("malformed"), 1)
+        # * Payload tronque par max_stdin_bytes : un incident compte ET un evenement reduit aux identifiants lus dans
+        #   le debut du flux (jamais de contenu ; statut inconnu pour Codex, faute de reponse lue).
+        self.assertEqual(kinds.count("oversized"), 1)
+        events, _ = store.read_session_events("codex", "big")
+        self.assertEqual([(e["call_id"], e["phase"], e["status"]) for e in events], [("b", "end", "unknown")])
+        self.assertNotIn("yyyy", json.dumps(events))
         r = subprocess.run(cmd, input=b"", capture_output=True)
         self.assertEqual(r.returncode, 0)
         self.assertIn("empty_stdin", [d["kind"] for d in store.read_diagnostics()])
