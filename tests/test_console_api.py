@@ -642,6 +642,35 @@ class RunConsoleTests(WorkerFixture):
         self.assertTrue(SV.port_free(port))
 
 
+    def test_agentwatch_stop_finds_the_console_of_this_folder_and_stops_it(self):
+        import io
+        from contextlib import redirect_stdout
+        from agentwatch import cli
+        port = SV.next_free_port(21000)
+        result = {}
+        thread = threading.Thread(target=lambda: result.update(code=SV.run_console(
+            self.home, port=port, open_browser=False, with_collector=False)))
+        with patch("builtins.print"):
+            thread.start()
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and not SV.running_console(port):
+                time.sleep(0.05)
+        # * Adresse enregistree au demarrage : `stop` la retrouve sans --port.
+        self.assertEqual(SV.read_instance(self.home)["port"], port)
+        self.assertEqual(SV.find_console(self.home)["port"], port)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(cli.main(["--home", str(self.home), "stop"]), 0)
+        thread.join(20)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(result["code"], 0)
+        self.assertIn(f"console arretee (http://127.0.0.1:{port}/)", out.getvalue())
+        self.assertIsNone(SV.read_instance(self.home), "adresse retiree a l'arret")
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(cli.main(["--home", str(self.home), "stop", "--port", str(port)]), 0)
+        self.assertIn("rien a arreter", out.getvalue())
+
 
 class StoredPartsTests(ApiFixture):
     def test_list_summary_of_a_finding_cuts_heavy_parts_and_keeps_counts(self):

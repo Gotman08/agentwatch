@@ -227,6 +227,21 @@ def newest_ns(summary: dict[str, Any]) -> int | None:
     return summary.get("last_ns") or summary.get("import_last_ns")
 
 
+OUTSIDE_MARGIN_NS = 3600 * 1_000_000_000
+
+
+def outside_window(summaries: dict[tuple[str, str], dict[str, Any]], client: str, skey: str, since_ns: int | None) -> bool:
+    """Session SUREMENT hors de la fenetre (dernier evenement avant `since_ns`, avec une heure de marge) d'apres son
+    resume, sans l'ouvrir. Resume absent ou incomplet : False (la session est chargee et jugee sur sa vue)."""
+    if since_ns is None:
+        return False
+    summary = summaries.get((client, skey))
+    if not summary or not summary.get("complete", True):
+        return False
+    last = newest_ns(summary)
+    return last is not None and last < since_ns - OUTSIDE_MARGIN_NS
+
+
 # --------------------------------------------------------------------------- resume de tout le store (cache)
 def _session_dirs(home: str) -> dict[tuple[str, str], list[int | None]]:
     """{(client, session): [date du dossier du spool, date du dossier des segments]} : deux listes de dossiers par

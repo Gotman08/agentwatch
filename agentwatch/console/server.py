@@ -736,6 +736,50 @@ def running_console(port: int, timeout: float = 0.5) -> dict[str, Any] | None:
     return data if isinstance(data, dict) and data.get("app") == "agentwatch-console" else None
 
 
+INSTANCE_FILENAME = "console.json"
+
+
+def read_instance(root: Path) -> dict[str, Any] | None:
+    """Console lancee pour ce dossier (pid, port, adresse), ecrite a son demarrage et retiree a son arret."""
+    try:
+        data = json.loads((Path(root) / "console" / INSTANCE_FILENAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) and isinstance(data.get("port"), int) else None
+
+
+def find_console(root: Path, port: int | None = None) -> dict[str, Any] | None:
+    """Console de ce dossier qui repond (identite /whoami, avec son port) : port enregistre, puis `port`."""
+    state = (Path(root) / "console").resolve()
+    for p in dict.fromkeys(q for q in ((read_instance(root) or {}).get("port"), port) if q):
+        other = running_console(p)
+        if other and Path(str(other.get("state_dir"))).resolve() == state:
+            return {**other, "port": p}
+    return None
+
+
+def request_shutdown(port: int, timeout: float = 5.0) -> bool:
+    """Arret propre d'une console de cette machine, par le meme chemin que la page (/api/shutdown, session locale)."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    base = f"http://127.0.0.1:{port}"
+    try:
+        with opener.open(base + "/", timeout=timeout) as response:
+            cookie = SimpleCookie()
+            cookie.load(response.headers.get("Set-Cookie", ""))
+            response.read()
+        value = cookie["agentwatch"].value
+        headers = {"Cookie": f"agentwatch={value}"}
+        with opener.open(urllib.request.Request(base + "/api/bootstrap", headers=headers), timeout=timeout) as response:
+            csrf = json.load(response).get("csrf") or ""
+        request = urllib.request.Request(base + "/api/shutdown", data=b"{}", method="POST",
+                                         headers={**headers, "Content-Type": "application/json",
+                                                  "X-AgentWatch-CSRF": csrf})
+        with opener.open(request, timeout=timeout) as response:
+            return bool(json.load(response).get("stopping"))
+    except (OSError, ValueError, KeyError):
+        return False
+
+
 def port_message(port: int) -> str:
     """Message d'un port occupe : qui l'occupe (si c'est une console AgentWatch) et le port libre suivant."""
     other = running_console(port)
@@ -775,16 +819,16 @@ def run_console(home: Any = None, port: int = 5330, open_browser: bool = True, w
     except ValueError as exc:
         if "deja ce dossier" not in str(exc):
             raise
-    # * Une console tient deja ce dossier : si c'est elle qui repond sur ce port, on l'ouvre au lieu d'echouer.
-    other = running_console(port)
-    if other and Path(str(other.get("state_dir"))).resolve() == (root / "console").resolve():
-        url = f"http://127.0.0.1:{port}/"
+    # * Une console tient deja ce dossier : on l'ouvre (sur son propre port) au lieu d'echouer.
+    other = find_console(root, port)
+    if other:
+        url = f"http://127.0.0.1:{other['port']}/"
         print(f"La console AgentWatch tourne deja : {url}", flush=True)
         if open_browser:
             _open(url)
         return 0
-    print(f"Une autre console AgentWatch utilise deja {root / 'console'}. Arretez-la (Ctrl+C dans sa fenetre) "
-          "ou ouvrez-la dans le navigateur.", flush=True)
+    print(f"Une autre console AgentWatch utilise deja {root / 'console'}. Arretez-la (`agentwatch stop`, ou Ctrl+C "
+          "dans sa fenetre) ou ouvrez-la dans le navigateur.", flush=True)
     return 2
 
 
@@ -801,7 +845,8 @@ def _serve(root: Path, port: int, open_browser: bool, with_collector: bool, cfg:
         app = server.console = Console(root, cfg, with_collector=with_collector)
         app.start()
         url = f"http://127.0.0.1:{server.server_port}/"
-        print(f"Console AgentWatch : {url} (Ctrl+C pour arreter)", flush=True)
+        _write_instance(root, server.server_port, url)
+        print(f"Console AgentWatch : {url} (Ctrl+C ou `agentwatch stop` pour arreter)", flush=True)
         if open_browser:
             _open(url)
         server.serve_forever(poll_interval=.5)
@@ -811,4 +856,24 @@ def _serve(root: Path, port: int, open_browser: bool, with_collector: bool, cfg:
         if app is not None:
             app.stop()
         server.server_close()
+        _remove_instance(root)
     return 0
+
+
+def _write_instance(root: Path, port: int, url: str) -> None:
+    from agentwatch.collector.store import atomic_write_json
+    try:
+        atomic_write_json(root / "console" / INSTANCE_FILENAME,
+                          {"pid": os.getpid(), "port": port, "url": url, "version": __version__,
+                           "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, fsync=False)
+    except OSError:
+        pass    # ? simple aide : `agentwatch stop` essaie alors le port demande
+
+
+def _remove_instance(root: Path) -> None:
+    path = root / "console" / INSTANCE_FILENAME
+    try:
+        if (read_instance(root) or {}).get("pid") == os.getpid():
+            path.unlink()
+    except OSError:
+        pass

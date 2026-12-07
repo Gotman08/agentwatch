@@ -58,13 +58,14 @@ export default function home({ main, query }) {
   function frame() {
     main.innerHTML = `<header class="page-head"><div><h1>Accueil</h1><p class="lead">Ce qui consomme des tokens, ce qui pourrait être économisé et ce qui tourne en ce moment.</p></div>${scopeBar(
       scope,
-    )}</header><div id="home-banner"></div><div id="home-status" class="status-line" aria-live="polite"></div><div id="home-cards" class="cards"></div><div class="grid-2"><div id="home-consume"></div><div id="home-gains"></div></div><div id="home-live"></div>`;
+    )}</header><div id="home-banner"></div><div id="home-status" class="status-line" aria-live="polite">Calcul des chiffres…</div><div id="home-cards" class="cards"></div><div class="grid-2"><div id="home-consume"></div><div id="home-gains"></div></div><div id="home-live"></div>`;
     bindScope(main, "accueil", scope);
   }
 
   function draw(d) {
     patch($("#home-banner", main), issuesBanner(healthIssues(d.health)));
     if (d.error) {
+      patch($("#home-status", main), "");
       patch($("#home-cards", main), empty("Les chiffres ne peuvent pas être calculés.", esc(d.error)));
       return;
     }

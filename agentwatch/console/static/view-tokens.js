@@ -17,7 +17,7 @@ export default function tokensView({ main, query }) {
   function frame() {
     main.innerHTML = `<header class="page-head"><div><h1>Tokens</h1><p class="lead">Où partent les tokens : ce que les sorties d’outils ajoutent au contexte, ce qui est relu, et ce que coûte chaque modèle.</p></div>${scopeBar(
       scope,
-    )}</header><div id="tk-status" class="status-line" aria-live="polite"></div><div id="tk-body"></div>`;
+    )}</header><div id="tk-status" class="status-line" aria-live="polite">Calcul en cours…</div><div id="tk-body"></div>`;
     bindScope(main, "tokens", scope);
     main.onclick = (event) => {
       const button = event.target.closest("[data-expand]");
@@ -41,6 +41,7 @@ export default function tokensView({ main, query }) {
       retries = tokens.stale ? retries + 1 : 0;
       if (tokens.stale && retries <= 5) life.later(() => refresh(), 3000);
     } catch (error) {
+      if (ticket.valid(id) && life.alive) patch($("#tk-status", main), "");
       if (ticket.valid(id) && life.alive) patch($("#tk-body", main), empty("La ventilation des tokens ne peut pas être chargée.", esc(error.message)));
     }
   }

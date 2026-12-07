@@ -123,6 +123,45 @@ class CliV1Tests(unittest.TestCase):
         self.assertIn("1 lu(s)", out)
         self.assertTrue(EventStore(self.home, load_config(self.home)).find_session("disk-only", "claude-code"))
 
+    def test_session_without_request_keeps_its_own_time_not_the_import_time(self) -> None:
+        folder = self.projects / "proj"
+        folder.mkdir()
+        old = "2026-01-05T10:00:00.000Z"
+        (folder / "quiet.jsonl").write_text(json.dumps({
+            "type": "user", "sessionId": "quiet", "timestamp": old, "uuid": "u1", "cwd": "/proj",
+            "message": {"role": "user", "content": "bonjour"}}) + "\n", encoding="utf-8")
+        self.assertEqual(self._main("collect", "--once")[0], 0)
+        store = EventStore(self.home, load_config(self.home))
+        (client, skey), = store.find_session("quiet", "claude-code")
+        events, _ = store.read_session_events(client, skey)
+        self.assertTrue(events)
+        limit_ns = int(time.mktime(time.strptime("2026-01-06", "%Y-%m-%d")) * 1e9)
+        self.assertTrue(all((e.get("received_time_ns") or 0) < limit_ns for e in events),
+                        [(e.get("phase"), e.get("received_time")) for e in events])
+
+    def test_sessions_lists_most_recent_first_with_limit_and_cache(self) -> None:
+        for i in range(4):
+            s = Synth(self.home, session_id=f"s-{i}")
+            s.t = time.time_ns() - (10 - i) * 3600 * 10**9
+            s.session_start(); s.read("a.py")
+        code, out, _ = self._main("sessions", "--limit", "2")
+        self.assertEqual(code, 0)
+        listed = [line.split()[1] for line in out.splitlines() if line.startswith("claude-code")]
+        self.assertEqual(listed, ["s-3", "s-2"])
+        self.assertIn("2 session(s) plus ancienne(s)", out)
+        self.assertTrue((self.home / "index" / "session-rows.json").is_file())
+        # * Une session modifiee est relue (le cache suit son resume) ; --all liste tout.
+        s = Synth(self.home, session_id="s-0")
+        s.t = time.time_ns()
+        s.read("b.py")
+        code, out, _ = self._main("sessions", "--all")
+        listed = [line.split()[1] for line in out.splitlines() if line.startswith("claude-code")]
+        self.assertEqual(listed[0], "s-0")
+        self.assertEqual(len(listed), 4)
+        rows = json.loads(self._main("sessions", "--json")[1])
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(next(r for r in rows if r["session_id"] == "s-0")["events"], 5, "debut + 2 lectures (pre et post)")
+
     # ------------------------------------------------------------------ retention
     def test_prune_dry_run_lists_then_prune_removes_on_event_time(self) -> None:
         old = Synth(self.home, session_id="old-session")

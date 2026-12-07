@@ -32,7 +32,7 @@ export default function repetitionsView({ main, query }) {
   function frame() {
     main.innerHTML = `<header class="page-head"><div><h1>Répétitions</h1><p class="lead">Ce que les agents refont d’une session à l’autre : chaque motif dit ce qu’il coûte, quelles étapes sont mécaniques et quel outil le remplacerait.</p></div>${scopeBar(
       scope,
-    )}</header><div id="rp-status" class="status-line" aria-live="polite"></div><div id="rp-body"></div>`;
+    )}</header><div id="rp-status" class="status-line" aria-live="polite">Calcul en cours…</div><div id="rp-body"></div>`;
     bindScope(main, "repetitions", scope);
     main.onclick = (event) => {
       const button = event.target.closest("[data-draft]");
@@ -51,6 +51,7 @@ export default function repetitionsView({ main, query }) {
       retries = result.stale ? retries + 1 : 0;
       if (result.stale && retries <= 5) life.later(() => refresh(), 3000);
     } catch (error) {
+      if (ticket.valid(id) && life.alive) patch($("#rp-status", main), "");
       if (ticket.valid(id) && life.alive) patch($("#rp-body", main), empty("Les tâches répétées ne peuvent pas être chargées.", esc(error.message)));
     }
   }

@@ -27,19 +27,76 @@ def load_session(store: EventStore, client: str, skey: str, cfg: dict[str, Any])
     return view
 
 
-def list_sessions(store: EventStore, cfg: dict[str, Any], client: str | None = None) -> list[dict[str, Any]]:
-    """Resume de chaque session (lecture complete : acceptable en local pour la V1)."""
-    rows: list[dict[str, Any]] = []
-    for c, skey, _ in store.iter_sessions():
-        if client and c != client:
-            continue
-        view = load_session(store, c, skey, cfg)
-        errors = sum(1 for call in view.calls if call.status in ("error", "timeout", "denied"))
-        rows.append({
-            "client": c, "session_key": skey, "session_id": view.session_id, "model": view.model,
+ROWS_CACHE = ("index", "session-rows.json")
+ROWS_VERSION = 1
+
+
+def _row(c: str, skey: str, view: SessionView) -> dict[str, Any]:
+    errors = sum(1 for call in view.calls if call.status in ("error", "timeout", "denied"))
+    return {"client": c, "session_key": skey, "session_id": view.session_id, "model": view.model,
             "project_dir": view.project_dir, "first_time": view.first_time, "last_time": view.last_time,
             "events": view.counts.get("events", 0), "calls": len(view.calls), "errors": errors,
-            "open_calls": view.counts.get("open_calls", 0), "turns": view.turns, "agents": len(view.agents),
-        })
+            "open_calls": view.counts.get("open_calls", 0), "turns": view.turns, "agents": len(view.agents)}
+
+
+def list_sessions(store: EventStore, cfg: dict[str, Any], client: str | None = None,
+                  limit: int | None = None) -> list[dict[str, Any]]:
+    """Resume de chaque session, la plus recente d'abord ; `limit` : les N plus recentes seulement.
+
+    # * Ordre et choix des N sessions d'apres l'heure du dernier evenement tenue par l'index des segments (aucune
+    #   session ouverte pour trier). Ligne d'une session gardee dans `<home>/index/session-rows.json` tant que son
+    #   resume (nombre d'evenements, premiere et derniere heure) ne change pas : sinon 333 sessions reelles = 24 s
+    #   de reconstruction a chaque `agentwatch sessions`. Simple cache, supprimable."""
+    import json
+    import os
+
+    from agentwatch import __version__
+    from agentwatch.collector import session_index as SI
+    from agentwatch.collector.store import atomic_write_json, longpath
+    home = store.home_s
+    summaries = SI.store_summaries(home)
+    keys = sorted((ck for ck in summaries if not client or ck[0] == client),
+                  key=lambda ck: (SI.newest_ns(summaries[ck]) or 0, ck), reverse=True)
+    if limit:
+        keys = keys[:limit]
+    path = os.path.join(home, *ROWS_CACHE)
+    try:
+        with open(longpath(path), "rb") as fh:
+            raw = json.loads(fh.read())
+        cached = raw["rows"] if raw.get("v") == ROWS_VERSION and raw.get("agentwatch") == __version__ else {}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        cached = {}
+    cached = cached if isinstance(cached, dict) else {}
+    rows: list[dict[str, Any]] = []
+    changed = False
+    for c, skey in keys:
+        summ = summaries[(c, skey)]
+        sig = [summ.get("count"), summ.get("first_ns"), summ.get("last_ns"), summ.get("import_last_ns")]
+        name = f"{c}/{skey}"
+        hit = cached.get(name)
+        if isinstance(hit, dict) and hit.get("sig") == sig and isinstance(hit.get("row"), dict):
+            rows.append(hit["row"])
+            continue
+        row = _row(c, skey, load_session(store, c, skey, cfg))
+        rows.append(row)
+        if summ.get("complete"):
+            cached[name] = {"sig": sig, "row": row}
+            changed = True
+    live = {f"{c}/{k}" for c, k in summaries}
+    stale = [k for k in cached if k not in live]
+    for k in stale:
+        del cached[k]
+    if changed or stale:
+        try:
+            os.makedirs(longpath(os.path.dirname(path)), exist_ok=True)
+            atomic_write_json(path, {"v": ROWS_VERSION, "agentwatch": __version__, "rows": cached}, fsync=False)
+        except OSError:
+            pass    # ? dossier en lecture seule : lignes recalculees a chaque appel
     rows.sort(key=lambda r: r.get("last_time") or "", reverse=True)
     return rows
+
+
+def count_sessions(store: EventStore, client: str | None = None) -> int:
+    """Nombre de sessions du store (sans en ouvrir aucune)."""
+    from agentwatch.collector import session_index as SI
+    return sum(1 for c, _k in SI.store_summaries(store.home_s) if not client or c == client)

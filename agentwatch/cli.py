@@ -1,6 +1,6 @@
 """Interface de commande AgentWatch.
 
-`agentwatch` seul (ou `agentwatch start`) lance le collecteur continu et la console. Autres commandes : collect,
+`agentwatch` seul (ou `agentwatch start`) lance le collecteur continu et la console ; `agentwatch stop` les arrete. Autres commandes : collect,
 doctor, sessions, report, trends, mcp, proposals, compare, inspect, claude-context, import-transcripts,
 import-rollouts, prune, configure, uninstall, feedback, compact, self-test, bench, replay, ingest, import-usage,
 agenttrail. Les messages utilisateur sont en francais.
@@ -161,10 +161,12 @@ def _rollout_state_lines(cfg: dict[str, Any], rstate: dict[str, Any]) -> list[st
             lag_s = max(lag_s, (last_written - int(st["last_ns"])) / 1e9)
         elif last_written:
             lag_s = max(lag_s, time.time() - last_written / 1e9)
-    lines.append(f"en attente de lecture : {len(pending)} rollout(s), {waiting_bytes} octet(s) pas encore lus"
-                 + (f" (plus {compressed} rollout(s) compresse(s) .zst)" if compressed else "")
+    plain = len(pending) - compressed
+    lines.append(f"en attente de lecture : {len(pending)} rollout(s)"
+                 + (f" dont {compressed} compresse(s) .zst (taille non comparable)" if compressed else "")
+                 + (f", {waiting_bytes} octet(s) pas encore lus" if plain or not pending else "")
                  + (f", retard {lag_s:.0f} s (heure de la derniere ligne ecrite par Codex moins celle de la derniere ligne lue)"
-                    if pending else "") + " ; reprise a l'octet pres apres une interruption")
+                    if plain else "") + " ; reprise a l'octet pres apres une interruption")
     items = sum(len((st or {}).get("pending_items") or []) for st in tracked.values())
     if items:
         lines.append(f"en attente de rapprochement : {items} element(s) de message (importes s'ils n'ont pas de ligne "
@@ -209,8 +211,8 @@ def _follow_state_lines(home: Path) -> list[str]:
         return [f"suivi continu : ARRETE (dernier demarrage {st.get('started')}, dernier passage {st.get('last_tick')}"
                 + (f", arret consigne {stopped.get('time')} : {stopped.get('reason')}" if stopped else
                    ", aucun arret consigne : cause inconnue") + ") ; la lecture automatique avant "
-                "sessions, report et trends rattrape ; relance : python -m agentwatch import-rollouts --follow"]
-    return ["suivi continu : jamais lance avec cet etat (python -m agentwatch import-rollouts --follow)"]
+                "sessions, report et trends rattrape ; relance : agentwatch start"]
+    return ["suivi continu : jamais lance avec ce dossier (agentwatch start)"]
 
 
 def _catch_up(home: Path, cfg: dict[str, Any], store: Any, client: str | None = None) -> None:
@@ -373,12 +375,16 @@ def cmd_replay(args: argparse.Namespace) -> int:
 
 def cmd_sessions(args: argparse.Namespace) -> int:
     from agentwatch.collector.store import EventStore
-    from agentwatch.core.session import list_sessions
+    from agentwatch.core.session import count_sessions, list_sessions
     home = home_dir(args.home)
     cfg = load_config(home)
     store = EventStore(home, cfg)
     _catch_up(home, cfg, store, args.client)
-    rows = list_sessions(store, cfg, client=args.client)
+    if args.limit is not None and args.limit < 1:
+        raise SystemExit("--limit doit valoir au moins 1")
+    # * Texte : les 30 plus recentes par defaut (lisible, rapide) ; JSON : toutes, sauf --limit.
+    limit = None if args.all else args.limit if args.limit is not None else (None if args.json else 30)
+    rows = list_sessions(store, cfg, client=args.client, limit=limit)
     _print_health(_health(home, cfg, store))
     if args.json:
         _out(json.dumps(rows, indent=2, ensure_ascii=False))
@@ -386,10 +392,14 @@ def cmd_sessions(args: argparse.Namespace) -> int:
     if not rows:
         _out(f"aucune session enregistree dans {home}")
         return 0
-    _out(f"{'client':<12} {'session':<40} {'debut':<24} {'fin':<24} {'evts':>5} {'appels':>6} {'erreurs':>7} {'ouverts':>7}")
+    _out(f"{'client':<12} {'session':<40} {'debut':<24} {'fin':<24} {'evts':>6} {'appels':>6} {'erreurs':>7} {'ouverts':>7}")
     for r in rows:
         _out(f"{r['client']:<12} {(r['session_id'] or r['session_key'])[:40]:<40} {(r['first_time'] or ''):<24} {(r['last_time'] or ''):<24} "
-             f"{r['events']:>5} {r['calls']:>6} {r['errors']:>7} {r['open_calls']:>7}")
+             f"{r['events']:>6} {r['calls']:>6} {r['errors']:>7} {r['open_calls']:>7}")
+    if limit:
+        more = count_sessions(store, args.client) - len(rows)
+        if more > 0:
+            _out(f"... {more} session(s) plus ancienne(s) : agentwatch sessions --all (ou --limit N)")
     return 0
 
 
@@ -445,7 +455,7 @@ def cmd_report(args: argparse.Namespace) -> int:
     _catch_up(home, cfg, store, args.client)
     if args.latest:
         from agentwatch.core.session import list_sessions
-        rows = list_sessions(store, cfg, client=args.client)
+        rows = list_sessions(store, cfg, client=args.client, limit=5)
         if not rows:
             raise SystemExit("aucune session enregistree")
         client, skey = rows[0]["client"], rows[0]["session_key"]
@@ -521,16 +531,15 @@ def _session_views(home: Path, cfg: dict[str, Any], store: Any, *, client: str |
     from agentwatch.collector import session_index as SI
     from agentwatch.core.session import load_session
     cutoff = time.time_ns() - int(days * 86_400e9) if days else None
+    try:
+        summaries = SI.store_summaries(str(home)) if cutoff is not None else {}
+    except Exception:  # noqa: BLE001 - index illisible : chaque session est chargee et jugee sur sa vue
+        summaries = {}
     for c, skey, _ in list(store.iter_sessions()):
         if (client and c != client) or (only and (c, skey) != only):
             continue
-        if cutoff is not None:
-            try:
-                last = SI.newest_ns(SI.session_summary(str(home), c, skey))
-            except Exception:  # noqa: BLE001 - index illisible : la session est chargee et jugee sur sa vue
-                last = None
-            if last is not None and last < cutoff:
-                continue
+        if SI.outside_window(summaries, c, skey, cutoff):
+            continue
         view = load_session(store, c, skey, cfg)
         if cutoff is not None and view.last_ns is not None and view.last_ns < cutoff:
             continue
@@ -888,7 +897,7 @@ def cmd_import_transcripts(args: argparse.Namespace) -> int:
     if args.all:
         return _import_all_transcripts(home, cfg, store)
     if args.latest:
-        rows = list_sessions(store, cfg, client=CLIENT_CLAUDE_CODE)
+        rows = list_sessions(store, cfg, client=CLIENT_CLAUDE_CODE, limit=5)
         if not rows:
             raise SystemExit("aucune session claude-code enregistree")
         targets = [(rows[0]["client"], rows[0]["session_key"])]
@@ -1085,6 +1094,35 @@ def cmd_start(args: argparse.Namespace) -> int:
                  "(quelques minutes) ; la console est utilisable pendant ce temps (page Sante : avancement).")
     return run_console(home=home, port=args.port, open_browser=not getattr(args, "no_browser", False),
                        with_collector=collect, cfg=cfg)
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    """Arrete la console de ce dossier (et son collecteur), puis un collecteur lance a part (`agentwatch collect`).
+    0 : arrete, ou rien ne tournait ; 4 : toujours en marche apres le delai."""
+    from agentwatch.collector import follow as F
+    from agentwatch.console import server as SV
+    home = home_dir(args.home)
+    did = False
+    other = SV.find_console(home, args.port)
+    if other:
+        port = other["port"]
+        if not SV.request_shutdown(port):
+            _err(f"la console (http://127.0.0.1:{port}/, processus {other.get('pid')}) ne repond pas a la demande "
+                 "d'arret : Ctrl+C dans sa fenetre, ou arreter ce processus")
+            return 4
+        deadline = time.time() + 20
+        while time.time() < deadline and (SV.running_console(port) or F.is_running(str(home))):
+            time.sleep(0.3)
+        _out(f"console arretee (http://127.0.0.1:{port}/)")
+        did = True
+    if F.is_running(str(home)):
+        code = _stop_follow(home, "agentwatch stop", timeout=30)
+        if code:
+            return code
+        did = True
+    if not did:
+        _out(f"rien a arreter : aucune console ni collecteur AgentWatch en marche pour {home}")
+    return 0
 
 
 def cmd_collect(args: argparse.Namespace) -> int:
@@ -1410,6 +1448,10 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--backfill", action="store_true", help="lire tout l'historique maintenant, avec progression")
     s.set_defaults(func=cmd_collect)
 
+    s = sub.add_parser("stop", help="arreter la console et le collecteur de ce dossier (lances par start ou collect)")
+    s.add_argument("--port", type=int, default=5330, help="port de la console si son adresse n'est pas enregistree")
+    s.set_defaults(func=cmd_stop)
+
     s = sub.add_parser("doctor", help="diagnostic de l'installation et des clients")
     s.add_argument("--codex-trust", action="store_true",
                    help="interroger codex app-server (hooks/list) sur l'approbation des hooks : LANCE un processus Codex")
@@ -1433,9 +1475,12 @@ def build_parser() -> argparse.ArgumentParser:
             s.add_argument("--remove", action="store_true", help=argparse.SUPPRESS)
         s.set_defaults(func=func)
 
-    s = sub.add_parser("sessions", help="lister les sessions enregistrees")
+    s = sub.add_parser("sessions", help="lister les sessions enregistrees (les 30 plus recentes par defaut)")
     s.add_argument("--client", choices=SUPPORTED_CLIENTS)
-    s.add_argument("--json", action="store_true")
+    s.add_argument("--json", action="store_true", help="sortie JSON (toutes les sessions, sauf --limit)")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--limit", type=int, help="les N sessions les plus recentes (defaut 30 en texte)")
+    g.add_argument("--all", action="store_true", help="toutes les sessions")
     s.set_defaults(func=cmd_sessions)
 
     s = sub.add_parser("report", help="analyser une session et produire un rapport")

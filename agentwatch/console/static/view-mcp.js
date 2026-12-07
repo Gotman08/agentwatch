@@ -41,7 +41,7 @@ export default function mcpView({ main, query }) {
   function frame() {
     main.innerHTML = `<header class="page-head"><div><h1>MCP</h1><p class="lead">Serveurs et outils MCP : latence, erreurs, poids dans le contexte et définitions chargées pour rien.</p></div>${scopeBar(
       scope,
-    )}</header><div id="mcp-status" class="status-line" aria-live="polite"></div><div id="mcp-body"></div>`;
+    )}</header><div id="mcp-status" class="status-line" aria-live="polite">Calcul en cours…</div><div id="mcp-body"></div>`;
     bindScope(main, "mcp", scope);
     main.onclick = (event) => {
       const toggle = event.target.closest("[data-server-toggle]");
@@ -70,6 +70,7 @@ export default function mcpView({ main, query }) {
       retries = result.stale ? retries + 1 : 0;
       if (result.stale && retries <= 5) life.later(() => refresh(), 3000);
     } catch (error) {
+      if (ticket.valid(id) && life.alive) patch($("#mcp-status", main), "");
       if (ticket.valid(id) && life.alive) patch($("#mcp-body", main), empty("Le classement MCP ne peut pas être chargé.", esc(error.message)));
     }
   }

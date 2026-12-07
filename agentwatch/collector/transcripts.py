@@ -565,7 +565,9 @@ def session_usage_events(session_id: str, files: list[tuple[dict[str, Any], dict
     if summ.get("copied"):
         # * Historique recopie d'une session anterieure (reprise, bifurcation) : hors du total ci-dessus (contrat C7).
         meta["copied_history"] = summ["copied"]
-    last = max((s.get("last_ns") or 0 for _r, _m, s in files), default=0) or None
+    # ! Sans requete (session interrompue), la derniere ligne datee : l'heure de l'import ferait passer une vieille
+    #   session pour la plus recente (liste, `report --latest`, retention).
+    last = max((s.get("last_ns") or s.get("last_line_ns") or 0 for _r, _m, s in files), default=0) or None
     out = []
     for i, chunk in enumerate(chunks):
         if i == 0:

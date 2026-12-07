@@ -249,10 +249,13 @@ class StreamedRequests(_Base):
         calls = {c.call_id: (c.status, c.usage) for c in self.view().calls}
         os.unlink(T.state_path(str(self.home)))
         self.assertLessEqual(self.run_import()["events_written"], 1)
-        # * Tout l'etat perdu : relecture complete, memes identifiants, vue inchangee.
+        # * Tout l'etat perdu : relecture complete, memes identifiants, rien n'est recopie (deja dans le store), vue
+        #   inchangee.
         os.unlink(T.state_path(str(self.home)))
         shutil.rmtree(os.path.join(str(self.home), T.STATE_DIRNAME, T.STATES_DIRNAME))
-        self.assertGreater(self.run_import()["events_written"], 1)
+        again = self.run_import()
+        self.assertEqual((again["files_read"], again["events_written"]), (1, 0))
+        self.assertEqual(len(self.events()), n, "aucune copie dans le store")
         self.assertEqual(len({e["event_id"] for e in self.events()}), n)
         self.assertEqual({c.call_id: (c.status, c.usage) for c in self.view().calls}, calls)
         # * Import d'une session par la commande (sans etat) : tout est deja present.

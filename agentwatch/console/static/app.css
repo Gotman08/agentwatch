@@ -251,6 +251,11 @@ h3 {
   margin: 0 8px;
 }
 
+/* L'attribut hidden l'emporte sur tout display de classe (sinon la pastille Santé reste visible sans problème). */
+[hidden] {
+  display: none !important;
+}
+
 .flag {
   display: inline-grid;
   place-items: center;

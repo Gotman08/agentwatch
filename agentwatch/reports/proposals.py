@@ -929,9 +929,15 @@ def collect_shapes(store: Any, cfg: dict[str, Any], *, client: str | None = None
     from agentwatch.core.session import load_session
     rows: list[dict[str, Any]] = []
     skipped = {"client_filter": 0, "empty": 0, "out_of_window": 0, "project_filter": 0}
+    from agentwatch.collector import session_index as SI
+    # * Fenetre : les sessions dont le dernier evenement est surement trop ancien ne sont pas ouvertes.
+    summaries = SI.store_summaries(store.home_s) if since_ns is not None else {}
     for c, skey, _ in store.iter_sessions():
         if client and c != client:
             skipped["client_filter"] += 1
+            continue
+        if SI.outside_window(summaries, c, skey, since_ns):
+            skipped["out_of_window"] += 1
             continue
         view = load_session(store, c, skey, cfg)
         if not view.calls and not view.markers:

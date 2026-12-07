@@ -976,6 +976,8 @@ class TranscriptReader:
         observed = [v for v in seen.values() if v is not None]
         return {
             "requests": n, "model": self.st.get("model"), "first_ns": self.st.get("first_req_ns"), "last_ns": self.st.get("last_req_ns"),
+            # * Heure de la derniere ligne datee : date le total d'une session sans requete (sinon heure de l'import).
+            "last_line_ns": self.st.get("last_ns"),
             "totals": {"input_tokens": inp, "cached_input_tokens": full["cache_read"], "cache_write_input_tokens": full["cache_write"],
                        "output_tokens": full["output"],
                        "cache_write_5m": t["w5"] if n and t["w_known"] == n else None,
