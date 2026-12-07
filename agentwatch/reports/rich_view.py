@@ -11,6 +11,8 @@ from __future__ import annotations
 import io
 from typing import Any
 
+from agentwatch.reports.savings import range_text, short_range
+
 _CONF_STYLE = {"high": "bold red", "medium": "bold yellow", "low": "dim"}
 _COVER_STYLE = {"observed": "green", "not_observed": "yellow", "absent": "dim"}
 
@@ -111,8 +113,10 @@ def _finding_panel(f: dict[str, Any], detailed: bool):
         parts.append(f"{cost['duration_reconstructed_ms_sum']} ms ({recon_label(cost)})")
     parts.append(tokens_cost_text(cost))     # * part calculee a partir des releves par reponse, jamais « mesuree par appel »
     body.append("Cout observe : ", style="bold")
-    body.append(" ; ".join(parts) + "\n\n")
-    body.append(f["explanation"] + "\n")
+    body.append(" ; ".join(parts) + "\n")
+    if f.get("savings") is not None:
+        body.append(range_text(f["savings"]) + "\n", style="bold")
+    body.append("\n" + f["explanation"] + "\n")
     if detailed:
         if f["evidence"].get("trigger_counts"):
             body.append("Declencheurs : ", style="bold")
@@ -169,6 +173,11 @@ def render(report: dict[str, Any], console: Any) -> None:
     for warning in report.get("config_warnings", []):
         console.print(Text("Avertissement de configuration : " + warning, style="yellow"))
 
+    from agentwatch.reports import overview as OV
+    console.rule("[bold]Gains possibles")
+    for line in OV.gains_lines(report):
+        console.print(Text(line.replace("`", "")))
+
     findings = report["findings"]
     top_ids = set(report["top_findings"])
     console.rule("[bold]Opportunites prioritaires")
@@ -177,6 +186,8 @@ def render(report: dict[str, Any], console: Any) -> None:
     if union:
         console.print(Text(f"Perimetre unique des signalements actifs : {union['unique_calls']} appels "
                            f"({union['call_references']} references). Couts des motifs et scenarios non additionnables.", style="dim"))
+        if isinstance(union.get("savings_estimate"), dict):
+            console.print(Text(range_text(union["savings_estimate"]) + " ; union des signalements actifs.", style="dim"))
     top = [f for f in findings if f["finding_id"] in top_ids]
     if not top:
         console.print(Panel(report.get("no_issue_statement") or "Aucun probleme demontre dans les donnees couvertes.", border_style="green"))
@@ -186,16 +197,18 @@ def render(report: dict[str, Any], console: Any) -> None:
     if rest:
         console.rule("[bold]Autres signalements")
         t = Table(box=box.SIMPLE, expand=True)
-        t.add_column("Regle"); t.add_column("Confiance"); t.add_column("Titre"); t.add_column("Appels", justify="right"); t.add_column("Id")
+        t.add_column("Regle"); t.add_column("Confiance"); t.add_column("Titre"); t.add_column("Appels", justify="right")
+        t.add_column("Gain estime"); t.add_column("Id")
         cap = int(report.get("max_listed_per_rule", 15))
         by_rule: dict[str, list[dict[str, Any]]] = {}
         for f in rest:
             by_rule.setdefault(f["rule_id"], []).append(f)
         for rule, items in by_rule.items():
             for f in items[:cap]:
-                t.add_row(rule, Text(f["confidence"], style=_CONF_STYLE.get(f["confidence"], "")), _short(f["title"], 80), str(len(f["calls"])), f["finding_id"])
+                t.add_row(rule, Text(f["confidence"], style=_CONF_STYLE.get(f["confidence"], "")), _short(f["title"], 80),
+                          str(len(f["calls"])), short_range(f.get("savings")), f["finding_id"])
             if len(items) > cap:
-                t.add_row(rule, "", f"... et {len(items) - cap} autre(s) dans l'export JSON", "", "")
+                t.add_row(rule, "", f"... et {len(items) - cap} autre(s) dans l'export JSON", "", "", "")
         console.print(t)
 
     console.rule("[bold]Statistiques")
@@ -233,7 +246,6 @@ def render(report: dict[str, Any], console: Any) -> None:
     for label, key in (("Tokens, repartition calculee", "allocated"), ("Tokens, estimation", "estimated")):
         if (st["usage"].get("kinds") or {}).get(key):
             console.print(Text(f"{label} : {st['usage']['kinds'][key]}", style="dim"))
-
     wu = [w for w in st.get("work_units", []) if w["repeated"]]
     if wu:
         t = Table(title="Unites de travail refaites (meme operation, meme cible, tous outils confondus)", box=box.SIMPLE_HEAD, expand=True)
@@ -266,9 +278,44 @@ def render(report: dict[str, Any], console: Any) -> None:
             t.add_row(str(c["seq"]), c["tool"], _short(str(c["target"]), 60), Text(f"{c['duration_ms']} ms {_bar(c['duration_ms'] or 0, mx, 12)}", style="blue"), str(c["duration_source"]))
         console.print(t)
 
+    timing = report.get("timing")
+    if timing is not None:
+        console.rule("[bold]Ou part le temps")
+        for line in OV.time_lines(timing):
+            console.print(Text(line.replace("`", "")))
+        rows, hidden = OV.lane_rows(timing)
+        if rows:
+            t = Table(box=box.SIMPLE_HEAD, expand=True)
+            for col in OV.LANE_HEADERS:
+                t.add_column(col, justify="left" if col == "Agent" else "right", overflow="ellipsis")
+            for row in rows:
+                t.add_row(*(x.replace("`", "") for x in row))
+            if hidden:
+                t.add_row(f"{hidden} autres couloirs (JSON)", *[""] * (len(OV.LANE_HEADERS) - 1))
+            console.print(t)
+    tok = report.get("tokens") or {}
+    if tok.get("measured"):
+        console.rule("[bold]Tokens")
+        # * Detail (agents, familles, serveurs MCP, cache) dans le rendu Markdown et l'export JSON.
+        tt, sp = tok["totals"], tok["totals"].get("split") or {}
+        cost = tt.get("cost_usd_est")
+        console.print(Text(f"Tokens (entree non mise en cache + sortie) : {tt['total']} sur {tt['requests']} requetes ; fil principal "
+                           f"{(sp.get('main') or {}).get('total')}, sous-agents {(sp.get('subagents') or {}).get('total')} ; "
+                           f"lue en cache {tt['cached_input']} ; cout estime "
+                           f"{'inconnu' if cost is None else f'{cost:.2f} $'} (tarifs publics au {(tt.get('cost') or {}).get('prices_as_of')})",
+                           style="dim"))
+
+    if report.get("mcp") is not None:
+        console.rule("[bold]MCP")
+        for line in OV.mcp_lines(report.get("mcp")):
+            console.print(Text(line))
     agents = report.get("agents") or []
     if agents:
         console.rule("[bold]Agents")
+        tree = OV.tree_lines(report.get("agent_tree"))
+        if len(tree) > 1:
+            for line in tree:
+                console.print(Text(line.replace("`", "")))
         t = Table(box=box.SIMPLE_HEAD, expand=True)
         for col in ("Agent", "Type", "Statut", "Appels", "Debut", "Fin", "Lance par", "Lien", "Modele", "Tokens (et source)"):
             t.add_column(col, no_wrap=col in ("Agent", "Appels"), overflow="ellipsis")

@@ -34,6 +34,9 @@ PHASE_COMPACT_END = "compact_end"
 PHASE_SUBAGENT_START = "subagent_start"
 PHASE_SUBAGENT_STOP = "subagent_stop"
 PHASE_UNKNOWN = "unknown"
+# * Inventaire du contexte importe des journaux natifs (definitions d'outils MCP, instructions de serveurs) :
+#   un marqueur, jamais un appel ; le detail est dans session_meta["inventory"].
+PHASE_CONTEXT_INVENTORY = "context_inventory"
 
 # --- Statuts d'un appel ---
 STATUS_SUCCESS = "success"

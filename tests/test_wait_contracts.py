@@ -144,7 +144,10 @@ class WaitContractTests(unittest.TestCase):
         s = select(evaluate_finding(view(calls), f, cfg), "wait")
         self.assertEqual(s["validity"], "admissible")
         self.assertIsNone(s["cost"]["calls"]["replacement_estimate"])
-        self.assertIsNone(s["cost"]["tokens"]["reduction_estimate"])
+        # * Scenario admissible : le gain en tokens est une ESTIMATION etiquetee ; sans releve, ses champs restent None.
+        tokens = s["cost"]["tokens"]["reduction_estimate"]
+        self.assertEqual(tokens["kind"], "estimate")
+        self.assertTrue(all(tokens[k] is None for k in ("uncached_low", "uncached_high", "total_low", "total_high")))
         self.assertEqual(s["wait_contract"]["poll_seconds_unchanged"], 1)
 
 

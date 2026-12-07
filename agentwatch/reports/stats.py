@@ -11,6 +11,9 @@ from agentwatch import CLIENT_CLAUDE_CODE, CLIENT_CODEX
 from agentwatch.core import schema as S
 from agentwatch.core import normalize as N
 from agentwatch.core.correlate import ORIGIN_ROLLOUT, RECONSTRUCTED_SOURCES, STATUS_OPEN, SessionView
+from agentwatch.core.usage import as_count, usage_parts
+from agentwatch.detectors.base import MEASURED_SOURCES
+from agentwatch.reports.tokens import token_breakdown, tool_token_rows
 
 # * Capacites documentees par client (source : docs officielles, voir docs/compatibility.md).
 #   Valeurs : supported | partial | absent. "observed" / "not_tested" viennent des donnees.
@@ -105,8 +108,13 @@ def compute_stats(view: SessionView, cfg: dict[str, Any] | None = None) -> dict[
                 row["client_durations"].append(c.duration_ms)
             elif c.duration_source in RECONSTRUCTED_SOURCES:
                 row["reconstructed_durations"].append(c.duration_ms)
+    # * Tokens par outil : ajoutes au contexte par ses sorties et relus ensuite (mesure, voir reports/tokens.py), et
+    #   part calculee a l'import (entree non mise en cache + sortie). None : aucun releve pour cet outil.
+    tok = tool_token_rows(view)
     tools = []
     for name, row in sorted(by_tool.items(), key=lambda kv: kv[1]["calls"], reverse=True):
+        tr = tok.get(name) or {}
+        alloc = tr.get("allocated")
         tools.append({
             "tool": name, "calls": row["calls"], "errors": row["errors"], "unknown_status": row["unknown_status"],
             "open": row["open"], "output_bytes": row["output_bytes"] if row["output_known"] else None,
@@ -115,6 +123,11 @@ def compute_stats(view: SessionView, cfg: dict[str, Any] | None = None) -> dict[
             "client_duration_n": len(row["client_durations"]),
             "reconstructed_duration_median_ms": int(median(row["reconstructed_durations"])) if row["reconstructed_durations"] else None,
             "reconstructed_duration_n": len(row["reconstructed_durations"]),
+            "tokens_added": tr.get("tokens_added") if tr.get("measured_calls") else None,
+            "tokens_reread": tr.get("tokens_reread") if tr.get("measured_calls") else None,
+            "tokens_measured_calls": tr.get("measured_calls") or 0,
+            "tokens_allocated": alloc["uncached_input"] + alloc["output"] if alloc else None,
+            "tokens_allocated_known_for": alloc["known_for"] if alloc else 0,
         })
     # * Les Edit/Write enregistres avant la version 1.1 incluent le fichier recopie dans leur
     #   taille : on les ecarte du classement plutot que d'afficher un faux volume.
@@ -349,14 +362,17 @@ def compaction_requests(view: SessionView) -> dict[str, str]:
     remplace : une demande n'est jamais presentee comme une compaction reussie sans elle.
 
     Base : "identifiant" (compaction_response_id ecrit par Codex dans la ligne `compacted`) ou "position" (imports
-    anterieurs sans cet identifiant : releve du meme fil qui precede la ligne `compacted` de 5 s au plus).
+    anterieurs sans cet identifiant : releve du meme fil qui precede la ligne `compacted` de 5 s au plus ; rollouts Codex
+    seulement).
 
     # * Constate le 2026-09-19 : 180 demandes sur 180 designees par leur identifiant sont le releve juste avant la ligne.
     """
     per_agent: dict[str, tuple[list[int], list[str]]] = {}
     for m in view.markers:
         u = m.meta.get("usage") if m.phase == S.PHASE_USAGE else None
-        if isinstance(u, dict) and u.get("scope") == "response" and u.get("response_id"):
+        # ! Repli par position : rollouts Codex seulement. Un transcript Claude n'ecrit pas la requete de resume : la
+        #   derniere reponse avant une compaction y est une vraie reponse, pas une demande de compaction.
+        if isinstance(u, dict) and u.get("scope") == "response" and u.get("response_id") and u.get("source") == _ROLLOUT_SOURCE:
             ns_list, ids = per_agent.setdefault(m.agent_id or "main", ([], []))
             ns_list.append(m.ns)
             ids.append(str(u["response_id"]))
@@ -393,13 +409,13 @@ def session_tokens(view: SessionView) -> dict[str, Any] | None:
     if not rollout:
         # A nombre de requetes egal, un reimport corrige peut completer ou invalider un ancien releve.
         # Preferer les imports qui distinguent absence/zero, puis le plus recent ; garder les anciens evenements.
-        _, best = max(enumerate(usages), key=lambda item: (int(item[1].get("requests") or 0),
+        _, best = max(enumerate(usages), key=lambda item: (as_count(item[1].get("requests")),
                                                          bool(item[1].get("usage_coverage")), item[0]))
         return dict(best)
     per_thread: dict[str, dict[str, Any]] = {}
     for u in rollout:
         tid = str(u.get("thread_id") or "?")
-        if tid not in per_thread or int(u.get("requests") or 0) > int(per_thread[tid].get("requests") or 0):
+        if tid not in per_thread or as_count(u.get("requests")) > as_count(per_thread[tid].get("requests")):
             per_thread[tid] = u
     names = {m.meta.get("agent_id"): m.meta for m in view.markers if m.phase == S.PHASE_SUBAGENT_START and m.meta.get("agent_id")}
     threads = []
@@ -407,11 +423,53 @@ def session_tokens(view: SessionView) -> dict[str, Any] | None:
         meta = names.get(u.get("agent_id")) or {}
         threads.append({"thread_id": tid, "agent_id": u.get("agent_id"), "agent_type": meta.get("agent_type"),
                         "agent_nickname": meta.get("agent_nickname"), "windows": u.get("windows"),
-                        **{k: int(u.get(k) or 0) for k in _ROLLOUT_KEYS}})
+                        **{k: as_count(u.get(k)) for k in _ROLLOUT_KEYS}})
     threads.sort(key=lambda r: -r["total_tokens"])
     tot: dict[str, Any] = {k: sum(r[k] for r in threads) for k in _ROLLOUT_KEYS}
     tot["uncached_input_tokens"] = tot["input_tokens"] - tot["cached_input_tokens"]
     return {"source": _ROLLOUT_SOURCE, "scope": "session", **tot, "threads": threads}
+
+
+# * Trois natures de nombres : la mesure, la part calculee par appel, et deux estimations seulement, dites comme telles
+#   dans la section Tokens (poids des definitions d'outils en octets / 4, cout en dollars aux tarifs publics).
+_ESTIMATED = ("aucune estimation de tokens : rien n'est deduit d'octets, sauf le poids des definitions d'outils (section "
+              "Tokens, octets / 4, signale comme estimation) ; le cout en dollars de la section Tokens est une ESTIMATION "
+              "aux tarifs publics dates ; aucune donnee de facturation n'est lue")
+_CLAUDE_RESPONSES_SOURCE = "claude:transcript"
+
+
+def _claude_parts_text(session: dict[str, Any]) -> str:
+    """Composantes d'un total de transcript Claude, quel que soit son format (ancien import ou contrat C1/C3)."""
+    if "cache_creation_tokens" in session or "cache_read_tokens" in session:
+        return (f"entree {session.get('input_tokens')}, creation de cache {session.get('cache_creation_tokens')}, "
+                f"lecture de cache {session.get('cache_read_tokens')}, sortie {session.get('output_tokens')}")
+    p = usage_parts(session) or {}
+    return (f"entree non mise en cache {p.get('uncached_input')} (dont ecriture en cache {p.get('cache_write')}), "
+            f"lue en cache {p.get('cached_input')}, sortie {p.get('output')}")
+
+
+def _claude_responses_summary(view: SessionView, session: dict[str, Any] | None, transcript_calls: int,
+                              rows: list[dict[str, Any]], imported: list[dict[str, Any]]) -> dict[str, Any]:
+    """Session Claude importee avec ses releves par requete (contrat C1) : totaux du fil principal et des sous-agents,
+    sommes separement (section Tokens)."""
+    t = token_breakdown(view)["totals"]
+    main, subs = t["split"]["main"], t["split"]["subagents"]
+    status = (f"mesure depuis les transcripts Claude : {t['requests']} requetes du modele ; entree non mise en cache "
+              f"{t['uncached_input']} (dont ecriture en cache {t['cache_write']}), lue en cache {t['cached_input']}, "
+              f"sortie {t['output']} ; fil principal {main['requests']} requete(s), sous-agents {subs['requests']} requete(s)")
+    return {
+        "status": status,
+        "note": "releves ecrits par le client dans ses transcripts, un par requete du modele (dedoublonnes), sommes sans conversion",
+        "kinds": {
+            "measured": "par reponse du modele : releves ecrits par le client dans ses transcripts, sommes par agent et pour la session",
+            "allocated": (f"par appel d'outil : {transcript_calls}/{len(view.calls)} appels ont une part CALCULEE par AgentWatch "
+                          "(entree non mise en cache de la requete qui a consomme le resultat, au prorata des tailles, + part "
+                          "de la sortie de la requete emettrice) ; ce n'est pas une mesure par appel"),
+            "estimated": _ESTIMATED,
+        },
+        "session": session, "transcript_calls": transcript_calls, "agents": rows, "imported": imported,
+        "totals": {k: t[k] for k in ("requests", "uncached_input", "cached_input", "cache_write", "output", "total")},
+    }
 
 
 def _usage_summary(view: SessionView) -> dict[str, Any]:
@@ -421,9 +479,13 @@ def _usage_summary(view: SessionView) -> dict[str, Any]:
         if a.usage:
             rows.append({"agent_id": a.agent_id, "agent_type": a.agent_type, "model": a.model, **a.usage})
     imported = [c.usage for c in view.calls if c.usage and c.usage.get("source") not in
-                (None, "claude-code:Agent.tool_response", _TRANSCRIPT_SOURCE, _ROLLOUT_SOURCE)]
-    transcript_calls = sum(1 for c in view.calls if isinstance(c.usage, dict) and c.usage.get("source") in (_TRANSCRIPT_SOURCE, _ROLLOUT_SOURCE))
+                (None, "claude-code:Agent.tool_response", _TRANSCRIPT_SOURCE, _ROLLOUT_SOURCE, _CLAUDE_RESPONSES_SOURCE)]
+    transcript_calls = sum(1 for c in view.calls if isinstance(c.usage, dict) and c.usage.get("source") in MEASURED_SOURCES)
     session = session_tokens(view)
+    if (not session or session.get("source") != _ROLLOUT_SOURCE) and any(
+            m.phase == S.PHASE_USAGE and isinstance(m.meta.get("usage"), dict) and m.meta["usage"].get("scope") == "response"
+            and m.meta["usage"].get("source") == _CLAUDE_RESPONSES_SOURCE for m in view.markers):
+        return _claude_responses_summary(view, session, transcript_calls, rows, imported)
     if session and session.get("source") == _ROLLOUT_SOURCE:
         comp = compaction_requests(view)
         by_id = sum(1 for b in comp.values() if b == "identifiant")
@@ -440,7 +502,7 @@ def _usage_summary(view: SessionView) -> dict[str, Any]:
                 "allocated": (f"par appel d'outil : {transcript_calls}/{len(view.calls)} appels ont une part CALCULEE par AgentWatch "
                               "(entree non mise en cache de la reponse qui a consomme la sortie, au prorata des tailles, + part de "
                               "la sortie de la reponse emettrice) ; ce n'est pas une mesure par appel"),
-                "estimated": "aucune estimation : rien n'est deduit d'octets ni d'un tarif ; aucune donnee de facturation n'est lue",
+                "estimated": _ESTIMATED,
             },
             "session": session, "transcript_calls": transcript_calls, "agents": rows, "imported": imported,
             "threads": session["threads"],
@@ -456,8 +518,7 @@ def _usage_summary(view: SessionView) -> dict[str, Any]:
                       "requetes avec les quatre champs d'usage")
         else:
             status = (f"mesure depuis le transcript : {session.get('requests')} requetes API, {session.get('total_tokens')} tokens "
-                      f"(entree {session.get('input_tokens')}, creation de cache {session.get('cache_creation_tokens')}, "
-                      f"lecture de cache {session.get('cache_read_tokens')}, sortie {session.get('output_tokens')})")
+                      f"({_claude_parts_text(session)})")
         return {
             "status": status,
             "note": "comptes tels qu'ecrits par le client dans son transcript, dedoublonnes par requete",
@@ -466,7 +527,7 @@ def _usage_summary(view: SessionView) -> dict[str, Any]:
                 "allocated": (f"par appel d'outil : {transcript_calls}/{len(view.calls)} appels ont une part CALCULEE par AgentWatch "
                               "(entree non mise en cache de la requete qui a consomme le resultat + part de la sortie de la requete "
                               "emettrice) ; ce n'est pas une mesure par appel"),
-                "estimated": "aucune estimation : rien n'est deduit d'octets ni d'un tarif ; aucune donnee de facturation n'est lue",
+                "estimated": _ESTIMATED,
             },
             "session": session, "transcript_calls": transcript_calls, "agents": rows, "imported": imported,
         }

@@ -35,15 +35,15 @@ _COORDINATION_TOOLS = {"wait", "clock.sleep", "request_user_input_async", "updat
                        "AskUserQuestion", "TaskOutput", "TaskStop", "ToolSearch", "ExitPlanMode", "Skill"}
 # * Parametres qui designent une cible ou un reglage : un script les substitue. Tout autre parametre qui varie
 #   (code, message, requete en langue naturelle) est du contenu compose par le modele : une etape de jugement.
-_TARGET_PARAMS = {"path", "file_path", "filePath", "file", "files", "paths", "directory", "dir", "cwd", "projectPath",
-                  "id", "name", "limit", "offset", "page", "cursor", "target", "workdir", "pattern", "glob", "include",
-                  "type", "output_mode", "pages", "timeout", "timeout_ms", "yield_time_ms", "max_output_tokens",
-                  "login", "shell", "run_in_background", "description"}
-_DERIVED_PARAMS = {"command", "shell_kind", "shell_heads", "shell_paths", "patch_paths", "patch_chars", "patch_fp",
-                   "content_chars", "content_fp", "new_chars", "new_fp", "old_chars", "old_fp", "_input_type", "_dropped"}
+TARGET_PARAMS = {"path", "file_path", "filePath", "file", "files", "paths", "directory", "dir", "cwd", "projectPath",
+                 "id", "name", "limit", "offset", "page", "cursor", "target", "workdir", "pattern", "glob", "include",
+                 "type", "output_mode", "pages", "timeout", "timeout_ms", "yield_time_ms", "max_output_tokens",
+                 "login", "shell", "run_in_background", "description"}
+DERIVED_PARAMS = {"command", "shell_kind", "shell_heads", "shell_paths", "patch_paths", "patch_chars", "patch_fp",
+                  "content_chars", "content_fp", "new_chars", "new_fp", "old_chars", "old_fp", "_input_type", "_dropped"}
 
 
-def _is_coordination(c: Call) -> bool:
+def is_coordination(c: Call) -> bool:
     name = c.tool_name or ""
     return name.startswith(_COORDINATION_PREFIXES) or name in _COORDINATION_TOOLS or c.category == S.CAT_AGENT
 
@@ -53,8 +53,8 @@ def _varying_content(col: list[Call]) -> list[str]:
     import json as _json
     keys: set[str] = set()
     for c in col:
-        keys |= {k for k in c.params if k not in _TARGET_PARAMS and k not in _DERIVED_PARAMS and k != "_fp"}
-        keys |= {k for k in (c.params.get("_fp") or {}) if k not in _TARGET_PARAMS}
+        keys |= {k for k in c.params if k not in TARGET_PARAMS and k not in DERIVED_PARAMS and k != "_fp"}
+        keys |= {k for k in (c.params.get("_fp") or {}) if k not in TARGET_PARAMS}
     out = []
     for k in sorted(keys):
         vals = {_json.dumps(c.params.get(k, (c.params.get("_fp") or {}).get(k)), sort_keys=True, default=str) for c in col}
@@ -63,7 +63,7 @@ def _varying_content(col: list[Call]) -> list[str]:
     return out
 
 
-def _shape(c: Call) -> str:
+def call_shape(c: Call) -> str:
     """Signature structurelle d'un appel : OPERATION normalisee (pas l'outil), forme de la cible,
     noms des parametres. Read et `cat` ont la meme forme ; `pytest` et `python -m pytest` aussi."""
     if c.op in ("mcp", "mcp_read"):
@@ -89,22 +89,33 @@ def _shape(c: Call) -> str:
     return f"{c.tool_name}|{c.category}|{c.target_kind}|{pkeys}"
 
 
+def ngram_index(tokens: list[Any], n: int) -> dict[tuple[Any, ...], list[int]]:
+    """Positions de depart de chaque suite de `n` jetons consecutifs (n-gramme), dans l'ordre."""
+    index: dict[tuple[Any, ...], list[int]] = defaultdict(list)
+    for i in range(len(tokens) - n + 1):
+        index[tuple(tokens[i:i + n])].append(i)
+    return index
+
+
+def non_overlapping(positions: list[int], n: int) -> list[int]:
+    """Occurrences non chevauchantes d'un n-gramme : chaque position retenue commence apres la fin de la precedente."""
+    kept: list[int] = []
+    last_end = -1
+    for p in positions:
+        if p > last_end:
+            kept.append(p)
+            last_end = p + n - 1
+    return kept
+
+
 def _mine(seq: list[Call], n_min: int, n_max: int, min_occ: int) -> list[tuple[tuple[str, ...], list[list[Call]]]]:
-    shapes = [_shape(c) for c in seq]
+    shapes = [call_shape(c) for c in seq]
     found: list[tuple[tuple[str, ...], list[list[Call]]]] = []
     for n in range(n_min, n_max + 1):
-        index: dict[tuple[str, ...], list[int]] = defaultdict(list)
-        for i in range(len(shapes) - n + 1):
-            index[tuple(shapes[i:i + n])].append(i)
-        for gram, positions in index.items():
+        for gram, positions in ngram_index(shapes, n).items():
             if len(set(gram)) < 2:
                 continue  # * repetition d'un seul appel : domaine des detecteurs A/C
-            occ: list[list[Call]] = []
-            last_end = -1
-            for p in positions:                     # occurrences non chevauchantes
-                if p > last_end:
-                    occ.append(seq[p:p + n])
-                    last_end = p + n - 1
+            occ = [seq[p:p + n] for p in non_overlapping(positions, n)]
             if len(occ) >= min_occ:
                 found.append((gram, occ))
     # * Motifs fermes : on retire un motif inclus dans un motif plus long de meme frequence.
@@ -133,6 +144,7 @@ def _mine(seq: list[Call], n_min: int, n_max: int, min_occ: int) -> list[tuple[t
 
 
 _READ_RUN_CATS = (S.CAT_READ, S.CAT_SEARCH, S.CAT_LIST, S.CAT_SHELL)
+_TOP_PATTERNS = 10       # * motifs signales au plus par agent, apres filtrage
 
 
 def _is_dev_cycle(steps: list[dict[str, Any]]) -> bool:
@@ -150,9 +162,14 @@ def _analyse(gram: tuple[str, ...], occ: list[list[Call]]) -> dict[str, Any]:
         targets = {c.target for c in col}
         statuses = {c.status for c in col}
         first = col[0]
-        variable = len(targets) > 1
+        # * Commande shell traduite en operation normalisee : c'est l'operation (op_key) qui varie ou non, pas son
+        #   texte. `head -n 50 f` et `Get-Content f -TotalCount 50` sont la meme etape a cible fixe.
+        normalized = first.category == S.CAT_SHELL and all(c.op not in ("unknown", "other") and c.op_key for c in col)
+        variable = len({c.op_key for c in col}) > 1 if normalized else len(targets) > 1
         kind = "mechanical"
         reason = "structure stable" + (", cible variable" if variable else ", cible fixe")
+        if normalized and not variable and len(targets) > 1:
+            reason = "meme operation normalisee a chaque occurrence (seul le texte de la commande change)"
         if first.category in (S.CAT_EDIT, S.CAT_WRITE):
             fp_list = [c.params.get("new_fp") or c.params.get("content_fp") or c.params.get("patch_fp") for c in col]
             if any(fp is None for fp in fp_list):
@@ -163,7 +180,11 @@ def _analyse(gram: tuple[str, ...], occ: list[list[Call]]) -> dict[str, Any]:
                 kind, reason = "judgment", "contenu d'edition different a chaque occurrence"
         elif first.category == S.CAT_SHELL and variable:
             heads = {tuple(c.params.get("shell_heads") or []) for c in col}
-            if len(heads) > 1:
+            if any((c.op_params or {}).get("inline") for c in col):
+                kind, reason = "judgment", "script en ligne different a chaque occurrence : contenu compose"
+            elif normalized and len({c.op for c in col}) == 1:
+                reason = "meme operation normalisee, cible ou parametres substitues"
+            elif len(heads) > 1:
                 kind, reason = "judgment", "commande de structure variable"
             elif any(c.op == "unknown" for c in col):
                 # * Commande non reconnue dont le texte change (script en ligne `@'...'@ | python`, filtre, git) :
@@ -197,10 +218,15 @@ def detect(view: SessionView, cfg: dict[str, Any]) -> list[B.Finding]:
     by_agent: dict[str, list[Call]] = defaultdict(list)
     gap_threshold = int(cfg.get("detectors", {}).get("batchable", {}).get("same_response_gap_ms", 2000))
     for c in view.calls[-max_calls:]:
-        if not _is_coordination(c):
+        if not is_coordination(c):
             by_agent[c.agent_key].append(c)
     for agent, seq in by_agent.items():
-        for gram, occ in _mine(seq, n_min, n_max, min_occ)[:10]:
+        # ! Les filtres s'appliquent AVANT la coupe aux `_TOP_PATTERNS` premiers motifs : couper d'abord laissait des
+        #   motifs signalables hors du lot quand les plus frequents etaient tous ecartes.
+        kept = 0
+        for gram, occ in _mine(seq, n_min, n_max, min_occ):
+            if kept >= _TOP_PATTERNS:
+                break
             info = _analyse(gram, occ)
             n = len(occ)
             if info["judgment_steps"] >= len(info["steps"]):
@@ -211,6 +237,7 @@ def detect(view: SessionView, cfg: dict[str, Any]) -> list[B.Finding]:
             avoidable = sum(max(0, r - 1) for r in per_occ)
             if avoidable == 0:
                 continue  # * le modele enchaine deja ces etapes en une reponse : rien a gagner
+            kept += 1
             exact = all(B.emitter(c) for o in occ for c in o)
             for step in info["steps"]:
                 if isinstance(step.get("example_target"), str) and len(step["example_target"]) > 80:

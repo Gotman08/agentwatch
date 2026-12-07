@@ -6,6 +6,8 @@ from typing import Any
 
 from agentwatch.detectors.base import Finding
 from agentwatch.reports.labels import agent_cells, agent_label, other_tools_row, recon_label, tokens_cost_text
+from agentwatch.reports.overview import LANE_HEADERS, gains_lines, lane_rows, time_lines, tree_lines
+from agentwatch.reports.savings import range_text, short_range
 
 
 def _fmt(v: Any) -> str:
@@ -103,15 +105,17 @@ def _render_repetitions(rep: dict[str, Any], top: int, report: dict[str, Any] | 
                    "Un resultat identique, ou une reprise apres compaction, ne prouve pas un gaspillage : verifier qu'un etat n'a pas "
                    "bouge, ou relire apres le remplacement du contexte, sont des travaux normaux.")
         out.append("")
-        for g in [g for g in groups if g.get("cadence") and (g["cadence"].get("recommended") or {})][:3]:
+        for g in [g for g in groups if g.get("cadence") and (g["cadence"].get("recommended")
+                                                              or g["cadence"].get("blocking_wait"))][:3]:
             cad = g["cadence"]
+            rec_cd = (cad.get("recommended") or {}).get("cooldown_s")
             out.append(f"Cadence simulee pour {g['tool']} ({g['calls']} appels, attente typique {G.fmt_duration(cad['typical_wait_s'])}, "
                        f"{cad['basis']}) :")
             out.append("")
             out += ["| Delai minimal | Appels restants | Appels en moins | Changements de phase observes | Retard max | "
                     "Retard moyen |", "|---|---|---|---|---|---|"]
             for s in cad["simulation"]:
-                mark = " (suggere)" if s["cooldown_s"] == cad["recommended"]["cooldown_s"] else ""
+                mark = " (suggere)" if s["cooldown_s"] == rec_cd else ""
                 # * Sans changement de phase observe, le retard n'est pas estimable : on l'ecrit, on n'affiche pas 0 ms.
                 delay_max = G.fmt_duration(s["max_delay_s"]) if s["max_delay_s"] is not None else "non estimable"
                 delay_mean = G.fmt_duration(s["mean_delay_s"]) if s["mean_delay_s"] is not None else "non estimable"
@@ -125,6 +129,10 @@ def _render_repetitions(rep: dict[str, Any], top: int, report: dict[str, Any] | 
                           if not cad.get("phase_changes_seen") else
                           "Le retard indique est celui qu'aurait pris la detection des changements de phase observes."))
             out.append("")
+            bw = cad.get("blocking_wait")
+            if bw:
+                out.append(blocking_wait_line(bw, g["calls"]))
+                out.append("")
     if rhythm:
         out += ["Rythme des outils (intervalle entre deux appels successifs d'un meme agent, hors appels d'une meme reponse ; "
                 "pics tous agents confondus) :", "",
@@ -220,6 +228,124 @@ def _render_errors(st: dict[str, Any]) -> list[str]:
 
 def _pct(v: Any) -> str:
     return "inconnu" if v is None else f"{100 * float(v):.1f} %"
+
+
+def _usd(v: Any) -> str:
+    return "inconnu" if v is None else f"{float(v):.2f} $"
+
+
+_SOURCES_FR = {"responses": "releves par requete", "thread": "total du fil (rollout)", "transcript": "transcript principal",
+               "agent_transcript": "transcript du sous-agent", "imported_session": "total importe"}
+
+
+def _render_mcp(mcp: dict[str, Any] | None) -> list[str]:
+    """Section "Serveurs MCP" : conseils, serveurs, outils et definitions de la session (reports/mcp_report.py)."""
+    if not mcp or not mcp.get("measured"):
+        return []
+    from agentwatch.reports.mcp_report import mcp_sections
+    return ["## Serveurs MCP : cout, echecs, durees et conseils", ""] + mcp_sections(mcp, "###")
+
+
+def _render_gains(report: dict[str, Any]) -> list[str]:
+    """Gains possibles, en tete : union des signalements actifs, plus gros gains, conseils MCP chiffres."""
+    return ["## Gains possibles", "", *gains_lines(report), ""]
+
+
+def _render_time(timing: dict[str, Any] | None) -> list[str]:
+    """Ou part le temps : synthese de la session puis un couloir par agent (parts exclusives de son etendue)."""
+    if timing is None:
+        return []
+    out = ["## Ou part le temps", "", *time_lines(timing), ""]
+    rows, hidden = lane_rows(timing)
+    if rows:
+        out += ["| " + " | ".join(LANE_HEADERS) + " |", "|" + "---|" * len(LANE_HEADERS)]
+        out += ["| " + " | ".join(_cell(x, 40) for x in row) + " |" for row in rows]
+        if hidden:
+            out.append(f"| *{hidden} autre(s) couloir(s) dans l'export JSON* |" + " |" * (len(LANE_HEADERS) - 1))
+        out.append("")
+    return out
+
+
+def _render_tokens(tok: dict[str, Any] | None, report: dict[str, Any], families_shown: int = 12) -> list[str]:
+    """Section « Tokens » : unite, totaux (fil principal et sous-agents a part), agents, modeles, familles (toutes les
+    familles MCP, les autres coupees au rendu seulement), serveurs MCP, cache et cout ESTIME."""
+    if not tok or not tok.get("measured"):
+        return []
+    t = tok["totals"]
+    sp = t.get("split") or {}
+    cost = t.get("cost") or {}
+    out = ["## Tokens : ou ils partent", "",
+           f"- Unite : entree non mise en cache + sortie. Session : **{t['total']}** tokens sur {t['requests']} requetes "
+           f"(fil principal {(sp.get('main') or {}).get('total')}, sous-agents {(sp.get('subagents') or {}).get('total')}) ; "
+           f"entree lue en cache {t['cached_input']} (a part) ; dont ecriture en cache {t['cache_write']} "
+           f"({t.get('cache_write_known_for')} requete(s) ou elle est connue) ; sortie {t['output']} dont raisonnement {t['reasoning']}.",
+           f"- Cout **estime** : {_usd(t.get('cost_usd_est'))} (fourchette {_usd(cost.get('low'))} a {_usd(cost.get('high'))} ; "
+           f"tarifs publics au {cost.get('prices_as_of')} ; {t.get('unpriced_tokens')} tokens sans tarif connu"
+           + (f" : {', '.join(t.get('unpriced_models') or [])}" if t.get("unpriced_models") else "") + "). Aucune donnee de "
+           "facturation n'est lue.",
+           f"- Provenance : {tok.get('provenance')}."]
+    for a in t.get("last_request_only") or []:
+        out.append(f"- {a.get('label')} : seule la reponse de l'outil Agent est connue ({a.get('basis')}) : entree non mise en cache "
+                   f"{_fmt(a.get('uncached_input'))}, sortie {_fmt(a.get('output'))} ; hors totaux.")
+    out += ["", "| Agent | Source | Modele | Requetes | Entree non mise en cache | Lue en cache | Ecriture en cache | Sortie | Unite | Cout estime |",
+            "|---|---|---|---|---|---|---|---|---|---|"]
+    for a in tok.get("by_agent") or []:
+        model = a.get("model") or ", ".join(a.get("models") or []) or "inconnu"
+        out.append(f"| {_agent(report, a['agent_id'])} | {_SOURCES_FR.get(a['source'], a['source'])} | {_cell(model, 40)} | "
+                   f"{a['requests']} | {a['uncached_input']} | {a['cached_input']} | {a['cache_write']} | {a['output']} | "
+                   f"{a['total']} | {_usd(a.get('cost_usd_est'))} |")
+    out.append("")
+    models = tok.get("by_model") or []
+    if models:
+        out += ["| Modele | Base | Requetes | Unite | Lue en cache | Cout estime |", "|---|---|---|---|---|---|"]
+        for m in models:
+            out.append(f"| {_cell(m['model'], 40)} | {_cell(', '.join(m.get('bases') or []), 60)} | {m['requests']} | {m['total']} | "
+                       f"{m['cached_input']} | {_usd(m.get('cost_usd_est'))}{'' if m.get('price_key') else ' (sans tarif)'} |")
+        out.append("")
+    fams = tok.get("by_family") or []
+    if fams:
+        # * Les familles MCP sont toutes montrees : un serveur peu appele mais lourd doit rester visible.
+        mcp = [f for f in fams if f.get("kind") == "mcp"]
+        rest = [f for f in fams if f.get("kind") != "mcp"]
+        shown = rest[:families_shown]
+        out += ["| Famille | Appels (mesures) | Tokens ajoutes au contexte | Tokens relus ensuite | Part calculee a l'import |",
+                "|---|---|---|---|---|"]
+        for f in sorted(shown + mcp, key=lambda f: -(f["tokens_added"] + f["tokens_reread"])):
+            alloc = f.get("allocated")
+            est = " (estimation)" if f.get("estimate") else ""
+            out.append(f"| {_cell(f['family'], 50)}{est} | {f['calls']} ({f['measured_calls']}) | {f['tokens_added']} | "
+                       f"{f['tokens_reread']} | {(alloc['uncached_input'] + alloc['output']) if alloc else '-'} |")
+        if len(rest) > len(shown):
+            hidden = rest[len(shown):]
+            out.append(f"| *{len(hidden)} autre(s) famille(s)* | {sum(f['calls'] for f in hidden)} | "
+                       f"{sum(f['tokens_added'] for f in hidden)} | {sum(f['tokens_reread'] for f in hidden)} | - |")
+        out.append("")
+    servers = tok.get("by_mcp_server") or []
+    if servers:
+        out += ["| Serveur MCP | Appels | Tokens ajoutes | Relus | Definitions : outils, octets, tokens (estimation) | Definitions relues (estimation) |",
+                "|---|---|---|---|---|---|"]
+        for r in servers:
+            d = r.get("definitions") or {}
+            out.append(f"| {_cell(r['server'], 40)} | {r['calls']} | {r['tokens_added']} | {r['tokens_reread']} | "
+                       + (f"{d['tools']}, {d['bytes']}, ~{d['tokens_est']} | ~{d['tokens_reread_est']} |" if d else "- | - |"))
+        out.append("")
+    cache = tok.get("cache") or {}
+    if cache.get("hit_ratio") is not None:
+        out.append(f"- Cache : {_pct(cache['hit_ratio'])} de l'entree lue en cache ({cache.get('basis')}) ; "
+                   f"{cache.get('rebuilds_total', 0)} reconstruction(s) (ecriture > 50 % de l'entree hors debut de fenetre), "
+                   f"{cache.get('rebuild_write_tokens', 0)} tokens ecrits, surcout estime {_usd(cache.get('rebuild_extra_cost_usd_est'))}.")
+        for r in (cache.get("rebuilds") or [])[:5]:
+            gap = "inconnu" if r.get("idle_gap_ms") is None else f"{r['idle_gap_ms'] / 1000:.0f} s"
+            out.append(f"  - {_agent(report, r['agent_id'])}, requete {r.get('index')} ({r.get('time') or '?'}) : "
+                       f"{r['cache_write_tokens']} tokens ecrits sur {r['input_tokens']} ; pause avant : {gap}")
+        out.append("")
+    top = tok.get("top_outputs") or []
+    if top:
+        out.append("Sorties les plus relues (tokens ajoutes x requetes suivantes de la fenetre) :")
+        out += [f"- #{o['seq']} {o['tool']} {_short(o.get('label'), 80)} ({_agent(report, o['agent'])}) : {o['tokens_added']} "
+                f"ajoutes, relus par {o['later_requests']} requete(s), soit {o['tokens_reread']}" for o in top[:10]]
+        out.append("")
+    return out
 
 
 _REREAD_STATUS = {"identical": "contenu identique (empreinte)", "no_change_observed": "aucune modification observee",
@@ -459,6 +585,9 @@ def _render_finding(f: Finding, detailed: bool) -> list[str]:
            f"- Appels concernes : " + ", ".join(f"#{r['seq']} {r['tool']} ({r['status']})" for r in f.call_refs[:12])
            + (" ..." if len(f.call_refs) > 12 else ""),
            f"- Cout observe : {_cost_line(f.observed_cost)}"]
+    if f.savings is not None:
+        out.append(f"- {range_text(f.savings)}")
+        out.append(f"  Methode : {f.savings.get('method')}")
     if f.feedback:
         out.append(f"- Retour local : **{f.feedback.get('mark')}**" + (f" ({f.feedback.get('note')})" if f.feedback.get("note") else ""))
     out += ["", f"{f.explanation}", ""]
@@ -488,6 +617,9 @@ def _render_finding(f: Finding, detailed: bool) -> list[str]:
         out.append("Cadence simulee (" + cad.get("basis", "") + ") : " + " ; ".join(
             f"{fmt_duration(s['cooldown_s'])} -> {s['calls']} appels (retard max {fmt_duration(s['max_delay_s'])})"
             for s in cad.get("simulation") or []))
+    if cad and cad.get("blocking_wait") and detailed:
+        bw = cad["blocking_wait"]
+        out.append(blocking_wait_line(bw, bw["calls"] + bw["avoided"]))
     if prop.get("recipe") and detailed:
         r = prop["recipe"]
         out.append("")
@@ -508,6 +640,16 @@ def _render_finding(f: Finding, detailed: bool) -> list[str]:
     out += [f"{i}. {s}" for i, s in enumerate(f.validation_protocol, 1)]
     out.append("")
     return out
+
+
+def blocking_wait_line(bw: dict[str, Any], total: int) -> str:
+    """Resultat de la simulation d'attente bloquante (detecteur G), avec son hypothese."""
+    from agentwatch.detectors.repeated_calls import fmt_duration
+    delay = ("aucun retard ajoute aux changements de phase observes" if bw.get("changes") else
+             "aucun changement de phase observe : retard non estimable")
+    return (f"Attente bloquante simulee (rend la main au changement de phase, plafond {fmt_duration(bw['max_wait_s'])}) : "
+            f"{bw['calls']} appel(s) sur {total}, {bw['avoided_round_trips']} aller(s)-retour(s) du modele en moins ; {delay}. "
+            f"Hypothese : {bw['assumption']}.")
 
 
 def render_markdown(report: dict[str, Any]) -> str:
@@ -542,6 +684,7 @@ def render_markdown(report: dict[str, Any]) -> str:
     if report.get("collection_health"):
         lines.append("Sante de la collecte : " + " ; ".join(f"{h['client']} : {h['message']}" for h in report["collection_health"]))
         lines.append("")
+    lines += _render_gains(report)
     lines.append("## Opportunites prioritaires")
     lines.append("")
     lines.append("Classement : " + " > ".join(report["ranking_criteria"]) + ". Aucun score global.")
@@ -550,6 +693,9 @@ def render_markdown(report: dict[str, Any]) -> str:
         lines.append(f"Perimetre unique des signalements actifs : {union['unique_calls']} appels "
                      f"({union['call_references']} references, {union['overlapping_references']} recouvrements). "
                      "Couts des signalements et scenarios alternatifs non additionnables.")
+        if isinstance(union.get("savings_estimate"), dict):
+            lines.append(f"{range_text(union['savings_estimate'])} ; union des signalements actifs, chaque appel et chaque "
+                         "reponse du modele comptes une fois.")
     lines.append("")
     cross = (report.get("stats") or {}).get("cross_agent") or {}
     if cross.get("agents", 0) > 1:
@@ -579,7 +725,9 @@ def render_markdown(report: dict[str, Any]) -> str:
                 for fd in items[:cap]:
                     f = Finding(**fd)
                     fb = f" ; retour local : {f.feedback['mark']}" if f.feedback else ""
-                    lines.append(f"- `{f.finding_id}` {f.title} - confiance {f.confidence}{fb}")
+                    gain = short_range(f.savings)
+                    gain = f" ; gain estime {gain}" if gain != "-" else ""
+                    lines.append(f"- `{f.finding_id}` {f.title} - confiance {f.confidence}{gain}{fb}")
                 if len(items) > cap:
                     lines.append(f"- ... et {len(items) - cap} autre(s) (tous presents dans l'export JSON)")
                 lines.append("")
@@ -613,23 +761,25 @@ def render_markdown(report: dict[str, Any]) -> str:
                     else "Duree reconstruite mediane (n)")
     client_header = "Duree ecrite par le client, mediane (n)" if rollout_only else "Duree client mediane (n)"
     lines += [
-              f"| Outil | Appels | Erreurs | Statut inconnu | Ouverts | Sortie brute de l'outil (octets, mesures) | {client_header} | {recon_header} |",
-              "|---|---|---|---|---|---|---|---|"]
+              f"| Outil | Appels | Erreurs | Statut inconnu | Ouverts | Sortie brute de l'outil (octets, mesures) | {client_header} | {recon_header} | "
+              "Tokens ajoutes au contexte (relus ensuite) |",
+              "|---|---|---|---|---|---|---|---|---|"]
     shown_tools = st["tools"][:15]
     for t in shown_tools:
+        added = (f"{t['tokens_added']} ({t['tokens_reread']})" if t.get("tokens_added") is not None else "-")
         lines.append(f"| {t['tool']} | {t['calls']} | {t['errors']} | {t['unknown_status']} | {t['open']} | "
                      f"{_fmt(t['output_bytes'])} ({t['output_known_for']}) | {_fmt(t['client_duration_median_ms'])} ({t['client_duration_n']}) | "
-                     f"{_fmt(t['reconstructed_duration_median_ms'])} ({t['reconstructed_duration_n']}) |")
+                     f"{_fmt(t['reconstructed_duration_median_ms'])} ({t['reconstructed_duration_n']}) | {added} |")
     # * Le tableau se limite aux 15 premiers outils : le reste est additionne sur une ligne pour que le total retombe
     #   sur le nombre d'appels annonce (constate le 2026-09-20 : 2 857 appels affiches pour 2 870).
     other = other_tools_row(st["tools"], 15)
     if other:
         lines.append(f"| *{other['tools']} autre(s) outil(s)* : {other['names']} | {other['calls']} | {other['errors']} | "
-                     f"{other['unknown_status']} | {other['open']} | - | - | - |")
+                     f"{other['unknown_status']} | {other['open']} | - | - | - | - |")
     tt = st.get("tools_total") or {}
     if tt:
         lines.append(f"| **Total : {tt['tools']} outil(s)** | **{tt['calls']}** | **{tt['errors']}** | **{tt['unknown_status']}** | "
-                     f"**{tt['open']}** | | | |")
+                     f"**{tt['open']}** | | | | |")
     lines.append("")
     wu = [w for w in st.get("work_units", []) if w["repeated"]]
     if wu:
@@ -645,6 +795,9 @@ def render_markdown(report: dict[str, Any]) -> str:
                      + (" La colonne Agents additionne des agents differents a titre descriptif : aucun signalement ne compare "
                         "deux agents entre eux." if cross.get("agents", 0) > 1 else ""))
         lines.append("")
+    lines += _render_time(report.get("timing"))
+    lines += _render_tokens(report.get("tokens"), report)
+    lines += _render_mcp(report.get("mcp"))
     lines += _render_repetitions(st.get("repetitions") or {}, int(report.get("repetitions_top", 15)), report)
     lines += _render_errors(st)
     lines += _render_context(st.get("context"), report)
@@ -666,8 +819,12 @@ def render_markdown(report: dict[str, Any]) -> str:
     if agents:
         internal = [a for a in agents if a["classification"] == "stop_only"]
         shown = [a for a in agents if a["classification"] != "stop_only"]
-        lines += ["## Agents", "",
-                  "| Agent | Identifiant | Type | Statut | Appels | Debut | Fin | Lance par | Base du lien | Modele | Tokens (et leur source) |",
+        tree = tree_lines(report.get("agent_tree"))
+        lines += ["## Agents", ""]
+        if len(tree) > 1:
+            lines += ["Arbre des agents (tokens : entree non mise en cache + sortie ; duree : premiere a derniere activite) :",
+                      "", *tree, ""]
+        lines += ["| Agent | Identifiant | Type | Statut | Appels | Debut | Fin | Lance par | Base du lien | Modele | Tokens (et leur source) |",
                   "|---|---|---|---|---|---|---|---|---|---|---|"]
         for a in shown:
             lines.append(_agent_row(report, a))

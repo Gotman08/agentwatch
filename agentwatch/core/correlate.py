@@ -15,6 +15,7 @@ from typing import Any
 
 from agentwatch.core import normalize as N
 from agentwatch.core import schema as S
+from agentwatch.core.usage import as_count
 
 STATUS_OPEN = "open"
 DURATION_RECONSTRUCTED = "reconstructed_between_hooks"
@@ -23,6 +24,12 @@ DURATION_RECONSTRUCTED_ROLLOUT = "reconstructed_between_rollout_timestamps"
 RECONSTRUCTED_SOURCES = (DURATION_RECONSTRUCTED, DURATION_RECONSTRUCTED_ROLLOUT)
 ORIGIN_HOOK = "hook"
 ORIGIN_ROLLOUT = "codex:rollout"
+ORIGIN_TRANSCRIPT = "claude:transcript"
+# * Imports dont l'horodatage est celui de l'action (ligne du rollout ou du transcript), pas celui de l'import.
+REAL_TIME_ORIGINS = (ORIGIN_ROLLOUT, ORIGIN_TRANSCRIPT)
+MODEL_OBSERVED = "observed"
+MODEL_AGENT = "agent"
+MODEL_SESSION_FALLBACK = "session_fallback"
 
 # * Parametres exclus de la cle de comparaison (volatils ou deja portes par la cible).
 _VOLATILE_PARAMS = {"command", "shell_heads", "shell_kind", "shell_paths", "timeout", "timeout_ms",
@@ -89,8 +96,10 @@ class Call:
     has_end: bool = False
     # * D'ou viennent les evenements de l'appel : "hook", "codex:rollout" ou un autre import. Jamais suppose.
     origin: str | None = None
-    # * Modele ecrit sur les evenements de l'appel ; `model` peut ensuite etre complete par celui de la session.
+    # * Modele ecrit sur les evenements de l'appel ; `model` peut ensuite etre complete par celui de l'agent ou de la
+    #   session : `model_basis` le dit (observed | agent | session_fallback | None).
     model_observed: str | None = None
+    model_basis: str | None = None
 
     @property
     def order_ns(self) -> int:
@@ -138,7 +147,7 @@ class Call:
         return {
             "seq": self.seq, "call_id": self.call_id, "tool": self.tool_name, "category": self.category,
             "op": self.op, "op_target": self.op_target, "label": self.label, "exit_code": self.exit_code,
-            "origin": self.origin,
+            "origin": self.origin, "model": self.model, "model_basis": self.model_basis,
             "target": self.target, "status": self.status, "start_time": self.start_time,
             "end_time": self.end_time, "agent": self.agent_key, "turn_index": self.turn_index,
             "duration_ms": self.duration_ms, "duration_source": self.duration_source,
@@ -153,6 +162,11 @@ class Marker:
     time: str | None
     agent_id: str | None
     meta: dict[str, Any] = field(default_factory=dict)
+    # * False : `ns` est l'heure d'un import, pas celle de l'activite decrite (ancien import de transcript, total de
+    #   session) ; un tel marqueur ne se place pas dans le temps (tranches, chronologies).
+    timed: bool = True
+    # * Modele ecrit sur l'evenement (requete d'un releve par reponse, fil d'un total) : jamais celui de la session.
+    model: str | None = None
 
 
 @dataclass
@@ -185,6 +199,9 @@ class AgentInfo:
     model_basis: str | None = None
     usage_basis: str | None = None
     origin: str | None = None
+    # * Premiere et derniere activite observee de l'agent (debut, appels, marqueurs, arret), en ns.
+    first_ns: int | None = None
+    last_ns: int | None = None
 
 
 @dataclass
@@ -207,13 +224,17 @@ class SessionView:
     agents: list[str] = field(default_factory=list)
     hook_ms_samples: list[float] = field(default_factory=list)
     schema_versions: list[str] = field(default_factory=list)
-    # * Analyses partagees entre detecteurs et rapport (ex. repetitions du detecteur G), calculees une fois.
-    cache: dict[str, Any] = field(default_factory=dict)
+    # * Analyses partagees entre detecteurs et rapport (ex. repetitions du detecteur G), calculees une fois. Memo de
+    #   valeurs derivees : hors egalite et hors repr, une analyse qui le remplit ne modifie pas la vue observee.
+    cache: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
     # * Agents dont les horodatages ne sont pas ceux des actions (rollout reecrit d'un bloc) : durees, intervalles
     #   et cadences n'ont pas de sens pour eux.
     timing_unreliable_agents: list[str] = field(default_factory=list)
     # * Nombre d'evenements par origine ("hook", "codex:rollout", autre import) : la provenance affichee en depend.
     origins: dict[str, int] = field(default_factory=dict)
+    # * Tranche de temps [debut, fin[ en ns d'une vue restreinte (`timeslice.slice_view`), None pour une session entiere :
+    #   les durees se coupent a ses bornes (un appel qui deborde de la tranche n'y compte que pour sa partie interieure).
+    window: tuple[int | None, int | None] | None = None
 
     @property
     def collection(self) -> str:
@@ -264,12 +285,37 @@ def _target_key(ev: dict[str, Any], cfg: dict[str, Any]) -> str | None:
     return f"{kind or 'x'}:{target}"
 
 
+def _iso_ns(text: Any) -> int | None:
+    """Horodatage ISO 8601 (avec ou sans Z) -> ns UTC ; None s'il est illisible."""
+    if not isinstance(text, str) or not text:
+        return None
+    from datetime import datetime, timezone
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return int(dt.timestamp() * 1_000_000) * 1000
+
+
+def _real_time(ev: dict[str, Any], origin: str) -> bool:
+    """L'horodatage de reception est-il celui de l'activite ? Oui pour les hooks et les imports qui datent chaque ligne
+    (rollout Codex, transcript Claude) ; non pour un import qui date du moment de l'import."""
+    return ev.get("source") != S.SOURCE_IMPORT or origin in REAL_TIME_ORIGINS
+
+
+def _is_inherited(ev: dict[str, Any]) -> bool:
+    """Evenement rejoue depuis l'historique du fil parent dans le rollout d'un enfant fourche (contrat C7)."""
+    return (ev.get("evidence") or {}).get("inherited_from_parent") is True
+
+
 def build_session(events: list[dict[str, Any]], cfg: dict[str, Any]) -> SessionView:
     """Construit la vue de session (appels correles + marqueurs) a partir d'evenements bruts."""
     client = next((e.get("client") for e in events if isinstance(e, dict) and e.get("client")), None) or "unknown"
     view = SessionView(client=str(client), session_id=None)
     counts = {"events": 0, "duplicate_events": 0, "invalid_events": 0, "orphan_ends": 0,
-              "duplicate_phases": 0, "open_calls": 0, "heuristic_pairs": 0, "unmapped_events": 0}
+              "duplicate_phases": 0, "open_calls": 0, "heuristic_pairs": 0, "unmapped_events": 0, "inherited_events": 0}
     seen_ids: set[str] = set()
     valid: list[dict[str, Any]] = []
     for ev in events:
@@ -283,6 +329,10 @@ def build_session(events: list[dict[str, Any]], cfg: dict[str, Any]) -> SessionV
             counts["duplicate_events"] += 1
             continue
         seen_ids.add(eid)
+        if _is_inherited(ev):
+            # * Historique du parent recopie dans un enfant fourche : deja compte dans le fil parent.
+            counts["inherited_events"] += 1
+            continue
         valid.append(ev)
         sv = ev.get("schema_version")
         if sv and sv not in view.schema_versions:
@@ -294,6 +344,7 @@ def build_session(events: list[dict[str, Any]], cfg: dict[str, Any]) -> SessionV
     open_by_agent: dict[str, list[Call]] = {}
     turn_index = 0
     turn_ids: dict[str, int] = {}
+    main_turns = 0      # * tours du fil principal : ceux des sous-agents (fils Codex) ne sont pas des tours de session
     # * Epoque de contexte PAR AGENT : la compaction d'un sous-agent, ou le debut du fil d'un sous-agent Codex
     #   (son propre session_meta), ne vident pas le contexte du fil principal.
     epochs: dict[str, int] = {}
@@ -308,9 +359,10 @@ def build_session(events: list[dict[str, Any]], cfg: dict[str, Any]) -> SessionV
             view.session_id = ev["session_id"]
         origin = event_origin(ev)
         view.origins[origin] = view.origins.get(origin, 0) + 1
-        # * Un import (usage, transcript) date du moment de l'import : il ne deplace ni le debut ni la fin de la session.
-        #   Exception : les evenements lus dans un rollout Codex portent l'heure reelle de l'action ou de la ligne.
-        if ev.get("source") != S.SOURCE_IMPORT or (ev.get("evidence") or {}).get("import_source") == "codex:rollout":
+        timed = _real_time(ev, origin)
+        # * Un import date du moment de l'import ne deplace ni le debut ni la fin de la session. Les evenements lus dans
+        #   un rollout Codex ou un transcript Claude portent l'heure reelle de l'action ou de la ligne.
+        if timed:
             first_ns, last_ns = view.first_ns, view.last_ns
             if first_ns is None or ns < first_ns:
                 view.first_ns, view.first_time = ns, ev.get("received_time")
@@ -329,6 +381,7 @@ def build_session(events: list[dict[str, Any]], cfg: dict[str, Any]) -> SessionV
         if isinstance(tid, str) and tid not in turn_ids:
             turn_index += 1
             turn_ids[tid] = turn_index
+            main_turns += agent == "main"
 
         if phase in (S.PHASE_START, S.PHASE_END, S.PHASE_FAILURE, S.PHASE_OBSERVATION):
             _apply_tool_event(ev, phase, ns, agent, epochs.get(agent, 0),
@@ -341,7 +394,21 @@ def build_session(events: list[dict[str, Any]], cfg: dict[str, Any]) -> SessionV
         meta.update({k: v for k, v in (ev.get("evidence") or {}).items() if k in ("prompt_chars", "stop_hook_active", "source", "source_identity")})
         if phase == S.PHASE_USAGE and isinstance(ev.get("usage"), dict):
             meta["usage"] = ev["usage"]   # * usage de session (import) : un marqueur, jamais un appel
-        view.markers.append(Marker(phase=phase, ns=ns, time=ev.get("received_time"), agent_id=ev.get("agent_id"), meta=meta))
+        if phase == S.PHASE_MESSAGE:
+            # * Tour et client du message, quel que soit le client (detecteur F) : champs de l'evenement si la meta
+            #   ne les porte pas deja.
+            if isinstance(tid, str):
+                meta.setdefault("turn_id", tid)
+            if ev.get("client"):
+                meta.setdefault("client", ev["client"])
+        m_ns, m_time = ns, ev.get("received_time")
+        if not timed:
+            # * Import date du moment de l'import : l'heure de l'activite, si l'evenement la donne, place le marqueur.
+            act = _iso_ns(ev.get("event_time"))
+            if act is not None:
+                m_ns, m_time, timed = act, ev.get("event_time"), True
+        view.markers.append(Marker(phase=phase, ns=m_ns, time=m_time, agent_id=ev.get("agent_id"), meta=meta, timed=timed,
+                                   model=ev.get("model") or None))
         if phase == S.PHASE_SESSION_START:
             if agent in started:
                 epochs[agent] = epochs.get(agent, 0) + 1   # ? reprise / clear / compact : le contexte de CET agent a change
@@ -355,6 +422,7 @@ def build_session(events: list[dict[str, Any]], cfg: dict[str, Any]) -> SessionV
             epochs[agent] = epochs.get(agent, 0) + 1
         elif phase == S.PHASE_TURN_START and not isinstance(tid, str):
             turn_index += 1
+            main_turns += agent == "main"
         elif phase == S.PHASE_INTERRUPT:
             for c in open_by_agent.get(agent, []):
                 c.warnings.append("interrupt observed while call open (status left open)")
@@ -370,21 +438,40 @@ def build_session(events: list[dict[str, Any]], cfg: dict[str, Any]) -> SessionV
             c.duration_ms = max(0, (c.end_ns - c.start_ns) // 1_000_000)
             c.duration_source = DURATION_RECONSTRUCTED_ROLLOUT if c.origin == ORIGIN_ROLLOUT else DURATION_RECONSTRUCTED
         c.model_observed = c.model
-        if c.model is None:
-            c.model = view.model
+        c.model_basis = MODEL_OBSERVED if c.model else None
     view.calls = calls
+    # * Un marqueur importe replace a l'heure de son activite (event_time) quitte l'ordre de lecture : tri stable.
+    view.markers.sort(key=lambda m: m.ns)
     view.counts = counts
-    view.turns = turn_index
+    view.turns = main_turns
     view.epochs = epochs.get("main", 0) + 1     # * epoques du fil principal (celles des sous-agents : par appel)
     view.agents = list(agents)
+    if counts["inherited_events"]:
+        view.warnings.append(f"{counts['inherited_events']} evenement(s) herite(s) du fil parent (historique recopie dans un "
+                             "enfant fourche) exclus : deja comptes dans le fil parent")
     view.timing_unreliable_agents = _timing_unreliable(calls, view.markers)
     if view.timing_unreliable_agents:
         view.warnings.append(f"horodatages non fiables pour {len(view.timing_unreliable_agents)} agent(s) : tout leur fil "
                              "tient en moins de 2 s (rollout reecrit d'un bloc) ; durees, intervalles et cadences ignores pour eux")
     view.agent_infos = _build_agents(view)
+    _fill_models(view)
     from agentwatch.core.intent import attach_intents  # import tardif : intent depend de Call
     attach_intents(calls, cfg)
     return view
+
+
+def _fill_models(view: SessionView) -> None:
+    """Modele d'un appel sans modele observe : celui de son agent s'il est connu, sinon celui de la session, et la base
+    le dit. Les ventilations par modele ne retiennent que `model_observed` ou le modele connu de l'agent."""
+    agent_model = {a.agent_id: a.model for a in view.agent_infos if a.model}
+    for c in view.calls:
+        if c.model:
+            continue
+        known = agent_model.get(c.agent_id) if c.agent_id else None
+        if known:
+            c.model, c.model_basis = known, MODEL_AGENT
+        elif view.model:
+            c.model, c.model_basis = view.model, MODEL_SESSION_FALLBACK
 
 
 UNRELIABLE_MIN_CALLS = 3
@@ -401,7 +488,7 @@ def _timing_unreliable(calls: list[Call], markers: list[Marker]) -> list[str]:
     span: dict[str, list[int]] = {}
     count: dict[str, int] = {}
     for agent, ns, is_call in ([(c.agent_key, c.order_ns, True) for c in calls]
-                               + [(m.agent_id or "main", m.ns, False) for m in markers]):
+                               + [(m.agent_id or "main", m.ns, False) for m in markers if m.timed]):
         if not ns:
             continue
         s = span.setdefault(agent, [ns, ns])
@@ -411,19 +498,13 @@ def _timing_unreliable(calls: list[Call], markers: list[Marker]) -> list[str]:
     return sorted(a for a, (lo, hi) in span.items() if count.get(a, 0) >= UNRELIABLE_MIN_CALLS and hi - lo < UNRELIABLE_SPAN_NS)
 
 
-def _build_agents(view: SessionView) -> list[AgentInfo]:
-    """Resume par agent et lien avec l'appel Agent du fil principal qui l'a lance.
-
-    # * Lien exact quand la reponse de l'outil Agent porte l'identifiant du sous-agent
-    #   (observe sur Claude Code 2.1.270). Sinon, inclusion temporelle dans un unique appel
-    #   Agent du fil principal : heuristique, signalee comme telle. Plusieurs candidats :
-    #   ambigu, aucun lien invente.
-    """
+def _agent_slots(view: SessionView) -> dict[str, dict[str, Any]]:
+    """Faits par agent : debuts et arrets (marqueurs), appels, premiere et derniere activite observees."""
     ids: dict[str, dict[str, Any]] = {}
 
     def slot(aid: str) -> dict[str, Any]:
         return ids.setdefault(aid, {"type": None, "start": None, "stop": None, "start_ns": None, "stop_ns": None,
-                                    "calls": [], "first_ns": None, "last_ns": None})
+                                    "calls": [], "activity": []})
 
     for m in view.markers:
         # * L'arret d'un sous-agent Codex est ecrit dans le fil de son PARENT (element SubAgentActivity) : l'agent
@@ -452,32 +533,134 @@ def _build_agents(view: SessionView) -> list[AgentInfo]:
             s = slot(c.agent_id)
             s["type"] = s["type"] or c.agent_type
             s["calls"].append(c)
+    for m in view.markers:
+        # * Autres marqueurs d'un agent observe (messages, releves par requete, tours) : son activite, pas un agent de plus.
+        if m.agent_id and m.timed and m.ns and m.phase not in (S.PHASE_SUBAGENT_START, S.PHASE_SUBAGENT_STOP):
+            s = ids.get(str(m.agent_id))
+            if s is not None:
+                s["activity"].append(m.ns)
+    for s in ids.values():
+        call_ns = [n for c in s["calls"] for n in (c.start_ns, c.end_ns) if n]
+        stamps = [n for n in (s["start_ns"], s["stop_ns"], *call_ns, *s["activity"]) if n]
+        s["first_ns"], s["last_ns"] = (min(stamps), max(stamps)) if stamps else (None, None)
+        # * Inclusion dans l'appel lanceur : debut, arret et appels seulement (les releves de l'agent peuvent deborder).
+        core = [n for n in (s["start_ns"], s["stop_ns"], *[c.order_ns for c in s["calls"]]) if n]
+        s["core_first_ns"], s["core_last_ns"] = (min(core), max(core)) if core else (None, None)
+    return ids
+
+
+def _exact_spawners(spawners: list[Call]) -> dict[str, tuple[Call, str]]:
+    """Agent -> (appel lanceur, base) quand le lien est ecrit : agentId de la reponse Agent (Claude Code) ou fils
+    destinataires de l'appel spawn_agent (element CollabAgentToolCall, Codex)."""
+    exact: dict[str, tuple[Call, str]] = {}
+    for c in spawners:
+        aid = c.evidence.get("spawned_agent_id")
+        if isinstance(aid, str) and aid:
+            exact.setdefault(aid, (c, "exact:tool_response.agentId"))
+        receivers = c.evidence.get("collab_receivers")
+        for rid in receivers if isinstance(receivers, list) else []:
+            if isinstance(rid, str) and rid:
+                exact.setdefault(rid, (c, "exact:collab_receivers"))
+    return exact
+
+
+def _temporal_parent(aid: str, s: dict[str, Any], candidates: list[Call]) -> tuple[Call | None, str | None]:
+    """Repli : unique appel lanceur (d'un AUTRE agent) dont la duree contient toute l'activite de l'agent."""
+    first_ns, last_ns = s["core_first_ns"], s["core_last_ns"]
+    if not first_ns:
+        return None, None
+    cands = [c for c in candidates if c.agent_key != aid and c.start_ns and c.start_ns <= first_ns
+             and (c.end_ns is None or (last_ns or first_ns) <= c.end_ns)]
+    if len(cands) > 1:
+        # * Lanceurs imbriques (un sous-agent qui lance un sous-agent) : l'appel d'un AUTRE agent contenu dans un
+        #   candidat est plus interieur que lui. Deux appels paralleles d'un meme agent restent ambigus.
+        inner = [c for c in cands if not any(o.agent_key != c.agent_key and o.start_ns >= c.start_ns
+                                             and (c.end_ns is None or (o.end_ns is not None and o.end_ns <= c.end_ns))
+                                             for o in cands)]
+        cands = inner if len(inner) == 1 else cands
+    if len(cands) == 1:
+        basis = "temporal_containment (heuristique)"
+        if s["type"] and cands[0].params.get("subagent_type") not in (None, s["type"]):
+            basis += " ; type different de subagent_type"
+        return cands[0], basis
+    if len(cands) > 1:
+        return None, f"ambiguous ({len(cands)} appels Agent candidats, aucun lien retenu)"
+    return None, None
+
+
+AGENT_USAGE_LAST_REQUEST = "reponse de l'outil Agent : derniere requete seulement"
+
+
+def _transcript_agent_totals(view: SessionView) -> dict[str, dict[str, Any]]:
+    """Totaux par sous-agent ecrits par l'import des transcripts Claude (marqueur de portee "session", cle `agents`
+    dans l'usage ou dans les metadonnees). Un total recalcule pour une tranche ("sliced") n'en porte pas."""
+    out: dict[str, dict[str, Any]] = {}
+    for m in view.markers:
+        u = m.meta.get("usage") if m.phase == S.PHASE_USAGE else None
+        if not isinstance(u, dict) or u.get("scope") != "session" or u.get("sliced"):
+            continue
+        agents = u.get("agents") if isinstance(u.get("agents"), dict) else m.meta.get("agents")
+        for aid, entry in (agents.items() if isinstance(agents, dict) else ()):
+            key = str(aid)
+            if isinstance(entry, dict) and (key not in out or as_count(entry.get("requests")) > as_count(out[key].get("requests"))):
+                out[key] = entry | {"source": entry.get("source") or u.get("source")}
+    return out
+
+
+def _agent_usage(tu: dict[str, Any] | None, tr: dict[str, Any] | None,
+                 parent: Call | None) -> tuple[dict[str, Any] | None, str | None]:
+    """Tokens d'un sous-agent, du plus complet au moins complet : totaux du fil (rollout Codex), totaux du transcript
+    du sous-agent (Claude), puis l'usage de la reponse de l'outil Agent, qui ne decrit que la DERNIERE requete.
+
+    # ! Jamais l'allocation par appel (portee "call") de l'appel lanceur : c'est une part des tokens du parent, pas
+    #   ceux de l'agent (corrige : elle masquait les totaux du fil).
+    """
+    if tu is not None:
+        return ({"source": tu.get("source"), "scope": "thread", "requests": tu.get("requests"),
+                 "input_tokens": tu.get("input_tokens"), "cached_input_tokens": tu.get("cached_input_tokens"),
+                 "output_tokens": tu.get("output_tokens"), "reasoning_output_tokens": tu.get("reasoning_output_tokens"),
+                 "total_tokens": tu.get("total_tokens"), "windows": tu.get("windows")},
+                "releves token_usage_record du fil (rollout), sommes")
+    if tr is not None:
+        totals = tr.get("totals") if isinstance(tr.get("totals"), dict) else tr
+        usage = {k: totals.get(k) for k in ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens",
+                                             "cache_read_tokens", "cache_creation_tokens", "total_tokens") if k in totals}
+        return ({"source": tr.get("source"), "scope": "agent_transcript", "requests": tr.get("requests"), **usage},
+                "totaux du transcript du sous-agent")
+    pu = parent.usage if parent else None
+    if isinstance(pu, dict) and pu.get("scope") == "agent":
+        return pu, AGENT_USAGE_LAST_REQUEST
+    return None, None
+
+
+def _build_agents(view: SessionView) -> list[AgentInfo]:
+    """Resume par agent et lien avec l'appel Agent qui l'a lance.
+
+    # * Lien exact quand la reponse de l'outil Agent porte l'identifiant du sous-agent (observe sur Claude Code
+    #   2.1.270), ou quand l'appel spawn_agent de Codex nomme son fil destinataire. Sinon, inclusion temporelle dans
+    #   un unique appel Agent : heuristique, signalee comme telle. Plusieurs candidats : ambigu, aucun lien invente.
+    # * Les lanceurs viennent de TOUS les agents (sous-agent qui lance un sous-agent) ; un appel deja lie exactement
+    #   a un agent n'est pas candidat pour un autre.
+    """
+    ids = _agent_slots(view)
     # * Usage par fil releve dans les rollouts Codex (marqueur de portee "thread") : le plus complet de chaque fil.
     thread_usage: dict[str, dict[str, Any]] = {}
     for m in view.markers:
         u = m.meta.get("usage") if m.phase == S.PHASE_USAGE else None
         if isinstance(u, dict) and u.get("scope") == "thread" and u.get("agent_id"):
             aid_u = str(u["agent_id"])
-            if aid_u not in thread_usage or int(u.get("requests") or 0) > int(thread_usage[aid_u].get("requests") or 0):
+            if aid_u not in thread_usage or as_count(u.get("requests")) > as_count(thread_usage[aid_u].get("requests")):
                 thread_usage[aid_u] = u
-    spawners = [c for c in view.calls if c.agent_id is None and c.category == S.CAT_AGENT]
-    exact = {c.evidence.get("spawned_agent_id"): c for c in spawners if c.evidence.get("spawned_agent_id")}
+    transcript_usage = _transcript_agent_totals(view)
+    spawners = [c for c in view.calls if c.category == S.CAT_AGENT]
+    exact = _exact_spawners(spawners)
+    linked = {id(c) for c, _ in exact.values()}
+    free_spawners = [c for c in spawners if id(c) not in linked]
     infos: list[AgentInfo] = []
     for aid, s in ids.items():
-        call_ns = [c.order_ns for c in s["calls"] if c.order_ns]
-        first_ns = min([n for n in (s["start_ns"], *call_ns) if n] or [0]) or None
-        last_ns = max([n for n in (s["stop_ns"], *call_ns) if n] or [0]) or None
-        parent: Call | None = exact.get(aid)
-        basis: str | None = "exact:tool_response.agentId" if parent else None
-        if parent is None and first_ns:
-            cands = [c for c in spawners if c.start_ns and c.start_ns <= first_ns
-                     and (c.end_ns is None or (last_ns or first_ns) <= c.end_ns)]
-            if len(cands) == 1:
-                parent, basis = cands[0], "temporal_containment (heuristique)"
-                if s["type"] and cands[0].params.get("subagent_type") not in (None, s["type"]):
-                    basis += " ; type different de subagent_type"
-            elif len(cands) > 1:
-                basis = f"ambiguous ({len(cands)} appels Agent candidats, aucun lien retenu)"
+        parent, basis = exact.get(aid, (None, None))
+        if parent is None:
+            parent, basis = _temporal_parent(aid, s, free_spawners)
         if s["calls"] or s["start"]:
             classification, note = "subagent", "sous-agent observe (demarrage et/ou appels d'outils)"
         else:
@@ -488,6 +671,7 @@ def _build_agents(view: SessionView) -> list[AgentInfo]:
         #   suivi d'un nouveau debut signale la reprise ; le dernier arret fait foi pour la fin.
         resumes = max(0, starts - 1)
         last_start_ns = s.get("last_start_ns")
+        call_ns = [c.order_ns for c in s["calls"] if c.order_ns]
         last_call_ns = max(call_ns) if call_ns else None
         # * L'arret ne compte que s'il suit le DERNIER debut ET le dernier appel de l'agent ; sinon l'agent a ete
         #   repris (nouvelle tache confiee a un sous-agent Codex, reprise Claude Code) et sa fin n'est pas etablie.
@@ -506,18 +690,11 @@ def _build_agents(view: SessionView) -> list[AgentInfo]:
                                                            else "evenements de l'agent")
         elif len(seen_models) > 1:
             model_basis = f"{len(seen_models)} modeles differents sur ses appels : non tranche"
-        usage, usage_basis = (parent.usage if parent else None), ("reponse de l'outil Agent" if parent and parent.usage else None)
-        tu = thread_usage.get(aid)
-        if usage is None and tu is not None:
-            usage = {"source": tu.get("source"), "scope": "thread", "requests": tu.get("requests"),
-                     "input_tokens": tu.get("input_tokens"), "cached_input_tokens": tu.get("cached_input_tokens"),
-                     "output_tokens": tu.get("output_tokens"), "reasoning_output_tokens": tu.get("reasoning_output_tokens"),
-                     "total_tokens": tu.get("total_tokens"), "windows": tu.get("windows")}
-            usage_basis = "releves token_usage_record du fil (rollout), sommes"
-        parent_thread = s.get("parent_thread_id")
-        parent_agent = None
-        if isinstance(parent_thread, str) and parent_thread:
-            parent_agent = "main" if parent_thread == view.session_id else parent_thread
+        tr = transcript_usage.get(aid)
+        if not model and tr and tr.get("model"):
+            model, model_basis = str(tr["model"]), "transcript du sous-agent"
+        usage, usage_basis = _agent_usage(thread_usage.get(aid), tr, parent)
+        parent_agent, parent_basis = _parent_agent(view, s, parent, basis)
         last_call = max(s["calls"], key=lambda c: c.order_ns) if s["calls"] else None
         infos.append(AgentInfo(
             agent_id=aid, agent_type=s["type"], classification=classification, classification_note=note,
@@ -527,13 +704,45 @@ def _build_agents(view: SessionView) -> list[AgentInfo]:
             client_duration_ms=(parent.evidence.get("spawned_agent_duration_ms") if parent else None),
             usage=usage,
             nickname=s.get("agent_nickname"), agent_path=s.get("agent_path"), parent_agent_id=parent_agent,
-            parent_basis=("parent_thread_id ecrit par Codex dans le session_meta du fil" if parent_agent else None),
+            parent_basis=parent_basis,
             depth=s.get("depth") if isinstance(s.get("depth"), int) else None,
             stops=stops, last_stop_time=s["stop"], last_call_time=(last_call.start_time or last_call.end_time) if last_call else None,
             end_state=end_state, model_basis=model_basis, usage_basis=usage_basis, origin=origin,
+            first_ns=s["first_ns"], last_ns=s["last_ns"],
         ))
+    _fill_depths(infos)
     infos.sort(key=lambda a: (a.start_time or a.stop_time or ""))
     return infos
+
+
+def _parent_agent(view: SessionView, s: dict[str, Any], parent: Call | None, basis: str | None) -> tuple[str | None, str | None]:
+    """Agent parent : fil parent ecrit par Codex, sinon agent de l'appel lanceur (Claude Code, sous-agents imbriques)."""
+    parent_thread = s.get("parent_thread_id")
+    if isinstance(parent_thread, str) and parent_thread:
+        return ("main" if parent_thread == view.session_id else parent_thread), "parent_thread_id ecrit par Codex dans le session_meta du fil"
+    if parent is not None:
+        how = "lien exact" if (basis or "").startswith("exact") else "lien heuristique"
+        return parent.agent_key, f"agent de l'appel {parent.tool_name} #{parent.seq} qui l'a lance ({how})"
+    return None, None
+
+
+def _fill_depths(infos: list[AgentInfo]) -> None:
+    """Profondeur d'un agent sans profondeur ecrite : celle de son parent + 1 (le fil principal vaut 0)."""
+    by_id = {a.agent_id: a for a in infos}
+
+    def depth(a: AgentInfo, seen: set[str]) -> int | None:
+        if a.depth is not None:
+            return a.depth
+        if a.parent_agent_id is None or a.agent_id in seen:
+            return None
+        if a.parent_agent_id == "main":
+            return 1
+        up = by_id.get(a.parent_agent_id)
+        d = depth(up, seen | {a.agent_id}) if up is not None else None
+        return d + 1 if d is not None else None
+
+    for a in infos:
+        a.depth = depth(a, set())
 
 
 def _apply_tool_event(ev: dict[str, Any], phase: str, ns: int, agent: str, epoch: int, turn_index: int | None,
@@ -672,6 +881,22 @@ def _apply_tool_event(ev: dict[str, Any], phase: str, ns: int, agent: str, epoch
             call.warnings.append(w)
 
 
+def _shell_kind(params: dict[str, Any]) -> str | None:
+    """Classe d'une commande shell, recalculee par le classifieur courant depuis la commande stockee.
+
+    # * Les evenements anciens beneficient ainsi des formes en lecture seule ajoutees depuis (curl sans corps,
+    #   kubectl get...). Une commande tronquee a l'ingestion ("...") garde la classe calculee sur le texte entier.
+    """
+    stored = params.get("shell_kind")
+    cmd = params.get("command")
+    if stored is None or not isinstance(cmd, str) or not cmd.strip() or cmd.endswith("..."):
+        return stored
+    kind = N.classify_shell(cmd)["kind"]
+    if kind != stored:
+        params["shell_kind"] = kind
+    return kind
+
+
 def _merge_static(call: Call, ev: dict[str, Any], cfg: dict[str, Any]) -> None:
     """Champs identiques entre debut et fin : on garde la premiere valeur non nulle."""
     if call.tool_name is None and ev.get("tool_name"):
@@ -684,8 +909,10 @@ def _merge_static(call: Call, ev: dict[str, Any], cfg: dict[str, Any]) -> None:
     if not call.params and ev.get("params"):
         call.params = dict(ev["params"])
         call.params_key = _params_key(call.params)
-        call.shell_kind = call.params.get("shell_kind")
+        call.shell_kind = _shell_kind(call.params)
     if call.input_fingerprint is None:
         call.input_fingerprint = (ev.get("input_fingerprint") or {}).get("value")
+    if call.model is None and ev.get("model"):
+        call.model = ev["model"]      # * modele de la requete emettrice (transcript, rollout), porte par n'importe quelle phase
     if call.turn_id is None and ev.get("turn_id"):
         call.turn_id = ev["turn_id"]

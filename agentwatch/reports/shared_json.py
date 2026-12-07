@@ -1,8 +1,9 @@
 """Export JSON 2.0 optionnel, sans perte, avec structures partagees.
 
-Le JSON 1.1 existant reste inchange. Les references sont reservees a cette
+Le JSON classique (1.2) reste inchange. Les references sont reservees a cette
 enveloppe versionnee ; meme un parametre utilisateur ressemblant a une reference
-est echappe. La reconstruction restitue les valeurs et preuves du rapport 1.1.
+est echappe. La reconstruction restitue les valeurs et preuves du rapport classique
+(`expanded_report_version`, 1.2 depuis les sections timing et agent_tree).
 """
 from __future__ import annotations
 

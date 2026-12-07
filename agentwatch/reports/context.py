@@ -14,6 +14,14 @@ compaction, et ce que la session a consomme du quota. Descriptif : aucun verdict
 # ! Limites dites dans le resultat : un message entre entre les deux reponses est compte avec la sortie (`mixed`) ;
 #   la premiere reponse d'une fenetre n'a pas de reponse precedente comparable (`unmeasured`) ; le partage entre
 #   les sorties consommees par une meme reponse est un calcul (prorata deja fait a l'import), pas une mesure.
+# ! Plafond par sortie : la croissance entre deux reponses comprend aussi ce que le client ajoute sans sortie d'outil
+#   (rappels, pieces jointes). Constate le 2026-12-07 (session Claude 110b9991) : 11 469 tokens partages entre trois
+#   sorties de 153 octets. La part d'une sortie de taille connue (texte seul) est donc plafonnee a
+#   `CAP_OVERHEAD_TOKENS` + `CAP_TOKENS_PER_BYTE` x octets visibles ; le reste revient aux autres sorties du groupe
+#   sous leur plafond, puis, a defaut, a `unassigned` (`capped`). Releve sur 27 sessions Claude et 30 Codex : sorties
+#   de 20 Ko et plus, 0,41 token par octet en mediane chez Claude, 0,58 au 99e centile (0,18 et 0,41 chez Codex).
+#   Pas de plafond sans taille, pour une image, un document, ni pour les outils qui chargent plus que leur
+#   resultat (`UNCAPPED_TOOLS` : definitions d'outils, contenu d'une skill).
 """
 
 from __future__ import annotations
@@ -25,8 +33,12 @@ from typing import Any
 
 from agentwatch.core import schema as S
 from agentwatch.core.correlate import Call, SessionView
+from agentwatch.core.usage import as_count
 
 DEFAULTS = {"recovery_responses": 8, "top_outputs": 10, "top_families": 12, "top_resources": 15}
+CAP_OVERHEAD_TOKENS = 200
+CAP_TOKENS_PER_BYTE = 0.75
+UNCAPPED_TOOLS = frozenset({"ToolSearch", "Skill"})
 _READ_HEADS = {"get-content", "gc", "cat", "type", "head", "tail", "bat"}
 _ASSIGN_RE = re.compile(r"^\$[\w:]+\s*=\s*")
 _INCOMING_ROLES = {"user", "agent"}
@@ -41,16 +53,29 @@ def _agent_of(agent_id: Any) -> str:
     return str(agent_id) if agent_id else "main"
 
 
+_CACHE_RESPONSES = "context.responses"
+_CACHE_ATTRIBUTION = "context.attribute_added"
+
+
 def _responses(view: SessionView) -> dict[str, list[dict[str, Any]]]:
-    """Releves par reponse de chaque agent, dans l'ordre des rangs (`index`)."""
+    """Releves par reponse de chaque agent, dans l'ordre des rangs (`index`). Calcule une fois par vue (lecture seule).
+
+    # * Meme convention pour Codex et Claude (contrat C1) : `input_tokens` comprend l'entree lue en cache et l'ecriture
+    #   en cache ; la croissance d'une reponse a l'autre se lit donc de la meme facon.
+    """
+    cached = view.cache.get(_CACHE_RESPONSES)
+    if cached is not None:
+        return cached
     per: dict[str, dict[int, dict[str, Any]]] = defaultdict(dict)
     for m in view.markers:
         u = m.meta.get("usage") if m.phase == S.PHASE_USAGE else None
         if not isinstance(u, dict) or u.get("scope") != "response" or not isinstance(u.get("index"), int):
             continue
-        per[_agent_of(m.agent_id)][u["index"]] = {"index": u["index"], "window": int(u.get("window") or 0), "ns": m.ns,
-                                                  "in": int(u.get("input_tokens") or 0), "out": int(u.get("output_tokens") or 0)}
-    return {a: [d[i] for i in sorted(d)] for a, d in per.items()}
+        per[_agent_of(m.agent_id)][u["index"]] = {"index": u["index"], "window": as_count(u.get("window")), "ns": m.ns,
+                                                  "in": as_count(u.get("input_tokens")), "out": as_count(u.get("output_tokens"))}
+    out = {a: [d[i] for i in sorted(d)] for a, d in per.items()}
+    view.cache[_CACHE_RESPONSES] = out
+    return out
 
 
 def _growth(resps: list[dict[str, Any]], incoming_ns: list[int]) -> dict[int, tuple[int, bool]]:
@@ -84,6 +109,17 @@ def family(c: Call) -> str:
     if not head or head.startswith(("@", "$", "&", "(", "[", "if", "foreach", "try")):
         return "shell : script compose"
     return f"shell : {head[:30]}"
+
+
+def family_key(c: Call) -> str:
+    """Cle de famille stable pour les ventilations de tokens : `mcp:<serveur>/<outil>`, `shell:<tete>`, `shell:script`
+    (script compose), sinon le nom de l'outil. Meme regroupement que `family`, ecrit sans espaces."""
+    if c.mcp_server:
+        return f"mcp:{c.mcp_server}/{c.mcp_tool}"
+    fam = family(c)
+    if fam == "shell : script compose":
+        return "shell:script"
+    return "shell:" + fam[len("shell : "):] if fam.startswith("shell : ") else fam
 
 
 def _norm_path(p: Any, project: str | None) -> str | None:
@@ -174,8 +210,64 @@ def _window_index(resps: dict[str, list[dict[str, Any]]]) -> tuple[dict[tuple[st
 def attribute_added(view: SessionView, resps: dict[str, list[dict[str, Any]]] | None = None) -> dict[str, Any]:
     """Tokens que chaque sortie ajoute au contexte : le gain mesure de la reponse qui la consomme, partage au prorata
     des parts deja calculees a l'import (taille des sorties), a parts egales si elles sont nulles. Cle d'appel ->
-    tokens (`added`), requetes suivantes de la fenetre (`resid`), rang dans la fenetre (`rank`)."""
-    resps = _responses(view) if resps is None else resps
+    tokens (`added`, plafonnes par la taille de chaque sortie : `output_ceiling`), requetes suivantes de la fenetre
+    (`resid`), rang dans la fenetre (`rank`). `uncapped` : part au prorata AVANT plafond des sorties plafonnees (borne
+    haute seulement, jamais une mesure de la sortie).
+
+    `unassigned` : croissances mesurees qu'aucune sortie d'outil ne consomme (message entrant, `mixed` ; sinon autre
+    chose : rappel du client, piece jointe), et reste d'une croissance au-dela des plafonds de ses sorties (`capped`),
+    avec les requetes suivantes de la fenetre. Calcule une fois par vue quand `resps` n'est pas fourni."""
+    if resps is None:
+        cached = view.cache.get(_CACHE_ATTRIBUTION)
+        if cached is not None:
+            return cached
+        result = _attribute(view, _responses(view))
+        view.cache[_CACHE_ATTRIBUTION] = result
+        return result
+    return _attribute(view, resps)
+
+
+def output_ceiling(c: Call) -> float | None:
+    """Plafond des tokens qu'une sortie peut ajouter au contexte, ou None s'il ne se borne pas (taille inconnue,
+    image ou document, outil qui charge plus que son resultat). Taille visible : la plus grande connue (brute,
+    livree, exec entier) ; un plafond large, jamais une estimation de ce que la sortie a coute."""
+    ev = c.evidence
+    if c.tool_name in UNCAPPED_TOOLS or ev.get("image_parts") or ev.get("document_parts") or ev.get("exec_images"):
+        return None
+    sizes = [v for v in (c.output_size_bytes, ev.get("delivered_chars"), ev.get("exec_delivered_chars"), ev.get("text_chars"))
+             if isinstance(v, int) and not isinstance(v, bool) and v >= 0]
+    return CAP_OVERHEAD_TOKENS + CAP_TOKENS_PER_BYTE * max(sizes) if sizes else None
+
+
+def _split(growth: float, weights: list[int], caps: list[float | None]) -> tuple[list[float], list[float], float]:
+    """Partage d'une croissance entre les sorties d'un groupe : (parts plafonnees, parts au prorata sans plafond, reste
+    qu'aucune sortie ne peut porter). Au prorata des poids (a parts egales s'ils sont nuls) ; une part au-dela de son
+    plafond y est ramenee et l'excedent va aux sorties de plafond connu encore en dessous, au prorata de leurs poids.
+    Une sortie sans plafond garde sa part au prorata et ne recoit pas d'excedent."""
+    n = len(weights)
+    total_w = sum(weights)
+    raw = [growth * (w / total_w if total_w else 1 / n) for w in weights]
+    share = list(raw)
+    excess = 0.0
+    for i, cap in enumerate(caps):
+        if cap is not None and share[i] > cap:
+            excess += share[i] - cap
+            share[i] = cap
+    while excess > 1e-6:
+        open_ = [i for i, cap in enumerate(caps) if cap is not None and share[i] < cap]
+        if not open_:
+            break
+        w_open = sum(weights[i] for i in open_)
+        pool, excess = excess, 0.0
+        for i in open_:
+            share[i] += pool * (weights[i] / w_open if w_open else 1 / len(open_))
+            if share[i] > caps[i]:
+                excess += share[i] - caps[i]
+                share[i] = caps[i]
+    return share, raw, excess
+
+
+def _attribute(view: SessionView, resps: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
     incoming: dict[str, list[int]] = defaultdict(list)
     for m in view.markers:
         if m.phase == S.PHASE_MESSAGE and m.meta.get("role") in _INCOMING_ROLES:
@@ -191,27 +283,40 @@ def attribute_added(view: SessionView, resps: dict[str, list[dict[str, Any]]] | 
         else:
             no_usage += 1
     added: dict[str, float] = {}
+    uncapped: dict[str, float] = {}
     resid: dict[str, int] = {}
     rank: dict[str, int] = {}
-    unmeasured = mixed_calls = 0
-    mixed_tokens = 0.0
+    unmeasured = mixed_calls = capped_calls = 0
+    mixed_tokens = capped_tokens = 0.0
+    unassigned = [{"agent": a, "index": idx, "added": g[0], "mixed": g[1], "capped": False,
+                   "resid": max(0, last_of.get((a, window_of.get((a, idx), 0)), idx) - idx)}
+                  for a, per in growth.items() for idx, g in per.items() if (a, idx) not in by_consumer]
     for (a, idx), group in by_consumer.items():
         g = growth.get(a, {}).get(idx)
         if g is None:
             unmeasured += len(group)
             continue
-        weights = [max(0, int((c.usage or {}).get("uncached_input_tokens") or 0)) for c in group]
-        total_w = sum(weights)
+        weights = [as_count((c.usage or {}).get("uncached_input_tokens")) for c in group]
+        shares, raw, rest = _split(g[0], weights, [output_ceiling(c) for c in group])
         window = window_of.get((a, idx), 0)
-        for c, w in zip(group, weights):
-            added[c.key] = g[0] * (w / total_w if total_w else 1 / len(group))
-            resid[c.key] = max(0, last_of.get((a, window), idx) - idx)
+        later = max(0, last_of.get((a, window), idx) - idx)
+        for c, share, prorata in zip(group, shares, raw):
+            added[c.key] = share
+            if prorata > share:
+                uncapped[c.key] = prorata
+                capped_calls += 1
+                capped_tokens += prorata - share
+            resid[c.key] = later
             rank[c.key] = idx - first_of.get((a, window), idx)
             if g[1]:
                 mixed_calls += 1
-                mixed_tokens += added[c.key]
-    return {"added": added, "resid": resid, "rank": rank, "unmeasured": unmeasured, "no_usage": no_usage,
-            "mixed_calls": mixed_calls, "mixed_tokens": mixed_tokens}
+                mixed_tokens += share
+        if rest > 0.5:
+            unassigned.append({"agent": a, "index": idx, "added": rest, "mixed": g[1], "capped": True, "resid": later})
+    return {"added": added, "uncapped": uncapped, "resid": resid, "rank": rank, "unmeasured": unmeasured,
+            "no_usage": no_usage, "mixed_calls": mixed_calls, "mixed_tokens": mixed_tokens, "unassigned": unassigned,
+            "capped": {"calls": capped_calls, "tokens": capped_tokens,
+                       "unassigned_tokens": sum(u["added"] for u in unassigned if u["capped"])}}
 
 
 def context_costs(view: SessionView, cfg: dict[str, Any] | None = None) -> dict[str, Any] | None:
@@ -240,8 +345,9 @@ def context_costs(view: SessionView, cfg: dict[str, Any] | None = None) -> dict[
              "window_first_input_median": round(median(window_first)) if window_first else None,
              "thread_first_share_of_session_input": round(floor_reread / floor_basis, 4) if floor_basis else None}
 
-    # * Appels groupes par reponse consommatrice : voir `attribute_added` (partage aussi utilise entre agents).
-    attr = attribute_added(view, resps)
+    # * Appels groupes par reponse consommatrice : voir `attribute_added` (partage aussi utilise entre agents et par la
+    #   ventilation des tokens ; calcule une fois par vue).
+    attr = attribute_added(view)
     added, resid, rank = attr["added"], attr["resid"], attr["rank"]
     unmeasured, no_usage = attr["unmeasured"], attr["no_usage"]
     mixed_calls, mixed_tokens = attr["mixed_calls"], attr["mixed_tokens"]
@@ -280,8 +386,12 @@ def context_costs(view: SessionView, cfg: dict[str, Any] | None = None) -> dict[
                   "added_tokens_of_truncated_calls": round(sum(added.get(c.key, 0.0) for c in cut_calls)),
                   "execs_cut_in_the_middle": len(cut_execs), "tokens_cut_from_execs": sum(cut_execs.values())}
 
+    capped = attr["capped"]
     return {"basis": "entree(reponse consommatrice) - entree(reponse precedente) - sortie(reponse precedente), meme fenetre ; "
-                     "releves par reponse ecrits par le client",
+                     "releves par reponse ecrits par le client ; part d'une sortie plafonnee par sa taille "
+                     f"({CAP_OVERHEAD_TOKENS} + {CAP_TOKENS_PER_BYTE} token par octet visible)",
+            "capped": {"calls": capped["calls"], "tokens": round(capped["tokens"]),
+                       "unassigned_tokens": round(capped["unassigned_tokens"])},
             "session_input_tokens": session_input, "responses": sum(len(L) for L in resps.values()), "floor": floor,
             "windows_after_compaction": sum(1 for key in first_of if key[1] > 0 and key not in partial),
             "calls_measured": len(measured), "calls_unmeasured": unmeasured, "calls_without_usage": no_usage,

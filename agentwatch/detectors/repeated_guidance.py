@@ -11,7 +11,10 @@ sous-agent. Les paragraphes repetes ensemble dans les memes messages forment un 
 # ! Le texte n'est jamais conserve : empreintes, longueurs, tours et identifiants seulement. Un sous-agent
 #   recopie l'historique de son parent (memes identifiants de message) : les messages sont dedoublonnes par
 #   identifiant, et seuls ceux de l'utilisateur dans le fil principal comptent comme rappels humains.
-# * Source : marqueurs `message` (import des rollouts Codex). Sans import, rien a analyser.
+# * Source : marqueurs `message` de n'importe quel client, avec les cles communes (`role`, `paragraphs`,
+#   `paragraph_chars`, `message_id`, `turn_id`) : import des rollouts Codex, import des transcripts Claude Code
+#   (contrat C4 : invites de l'utilisateur ; invites des sous-agents en role `agent_instruction` quand l'import les
+#   fournit). Sans import, rien a analyser.
 """
 
 from __future__ import annotations
@@ -26,6 +29,11 @@ RULE_ID = "F.repeated_guidance"
 RULE_VERSION = "1.0"
 
 
+def instructions_file(client: str | None) -> str:
+    """Fichier d'instructions persistantes que lit le client : CLAUDE.md pour Claude Code, AGENTS.md sinon."""
+    return "CLAUDE.md" if client == "claude-code" else "AGENTS.md"
+
+
 def _messages(view: SessionView, role: str) -> list[dict[str, Any]]:
     """Messages distincts d'un role (dedoublonnes par identifiant), dans l'ordre."""
     out: list[dict[str, Any]] = []
@@ -35,11 +43,14 @@ def _messages(view: SessionView, role: str) -> list[dict[str, Any]]:
             continue
         if role == "user" and m.agent_id:
             continue   # * copie de l'historique du parent, ou tache de sous-agent : pas un rappel de l'utilisateur
+        if not m.meta.get("paragraphs"):
+            continue   # * message sans empreinte de paragraphe (import ancien, texte vide) : rien a comparer
         mid = m.meta.get("message_id") or f"{m.ns}|{m.agent_id}"
         if mid in seen:
             continue
         seen.add(mid)
-        out.append({"id": mid, "time": m.time, "turn": m.meta.get("turn_id"), "agent": m.agent_id,
+        turn = m.meta.get("turn_id") or m.meta.get("prompt_id")
+        out.append({"id": mid, "time": m.time, "turn": turn, "agent": m.agent_id, "client": m.meta.get("client"),
                     "paragraphs": list(m.meta.get("paragraphs") or []), "sizes": list(m.meta.get("paragraph_chars") or []),
                     "target": m.meta.get("target"), "tool": m.meta.get("tool")})
     return out
@@ -68,6 +79,7 @@ def _groups(msgs: list[dict[str, Any]], minimum: int) -> list[dict[str, Any]]:
 def detect(view: SessionView, cfg: dict[str, Any]) -> list[B.Finding]:
     d = cfg.get("detectors", {}).get("repeated_guidance", {})
     findings: list[B.Finding] = []
+    rules = instructions_file(view.client)
     for role, kind, minimum in (("user", "user_repeated_guidance", int(d.get("min_user_messages", 2))),
                                 ("agent_instruction", "orchestrator_repeated_guidance", int(d.get("min_instructions", 3)))):
         msgs = _messages(view, role)
@@ -79,12 +91,12 @@ def detect(view: SessionView, cfg: dict[str, Any]) -> list[B.Finding]:
             wasted = g["chars"] * (n - 1)
             if role == "user":
                 conf = B.CONFIDENCE_HIGH if n >= 3 else B.CONFIDENCE_MEDIUM
-                who, fix = "l'utilisateur", ("Inscrire cette consigne dans AGENTS.md (ou une skill chargee pour ce type de tache) : "
+                who, fix = "l'utilisateur", (f"Inscrire cette consigne dans {rules} (ou une skill chargee pour ce type de tache) : "
                                               "elle a ete redonnee a la main a chaque fois.")
             else:
                 conf = B.CONFIDENCE_MEDIUM
                 who, fix = "l'orchestrateur a ses sous-agents", ("Placer cette consigne dans les instructions des sous-agents (role, "
-                                                                 "AGENTS.md du dossier) plutot que dans chaque message.")
+                                                                 f"{rules} du dossier) plutot que dans chaque message.")
             findings.append(B.Finding(
                 rule_id=RULE_ID, rule_version=RULE_VERSION, kind=kind,
                 title=(f"Consigne redonnee {n} fois par {who} ({len(g['paragraphs'])} paragraphe(s), {g['chars']} caracteres)"),
@@ -109,7 +121,7 @@ def detect(view: SessionView, cfg: dict[str, Any]) -> list[B.Finding]:
                           "requires_judgment": "Verifier que la consigne vaut pour toutes les taches de ce type."},
                 validation_protocol=[
                     "Retrouver les messages par leur heure dans le client et confirmer qu'il s'agit bien d'une consigne.",
-                    "La deplacer dans AGENTS.md ou la skill, puis verifier qu'elle n'est plus redonnee dans les sessions suivantes (trends).",
+                    f"La deplacer dans {rules} ou la skill, puis verifier qu'elle n'est plus redonnee dans les sessions suivantes (trends).",
                     "Marquer le signalement : agentwatch feedback --finding <id> --mark relevant|false-positive.",
                 ],
             ))

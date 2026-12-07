@@ -3,6 +3,7 @@ from collections import Counter, defaultdict
 
 from agentwatch.detectors.base import MEASURED_SOURCES
 from agentwatch.reports.observed_graph import reference
+from agentwatch.reports.savings import estimate_calls
 
 
 def allocation_coverage(view, calls):
@@ -57,4 +58,5 @@ def allocation_coverage(view, calls):
             "scope": "same_selected_calls; response_counts_are_actor_context_not_attributable_costs",
             "inference": "No temporal nearest-neighbour assignment. A missing emitter link does not establish that its counter was absent in the source.",
             "allocation_semantics": "Numeric completeness does not establish an explicit source link. Codex rollout allocations use log-order rules; unknown provenance stays unknown. Neither marginal tool costs nor measured savings.",
-            "saving_estimate": None}
+            # * Gain ESTIME si ces appels etaient retires (reports.savings) : fourchette et methode, jamais une mesure.
+            "saving_estimate": estimate_calls(view, calls, "remove", basis="appels selectionnes, s'ils etaient retires")}

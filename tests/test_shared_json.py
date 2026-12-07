@@ -24,7 +24,7 @@ class SharedJSONTests(unittest.TestCase):
         self.assertEqual(report, before)
         self.assertEqual(render_markdown(expanded), render_markdown(report))
         self.assertEqual(compact['report_version'], '2.0')
-        self.assertEqual(report['report_version'], '1.1')
+        self.assertEqual(report['report_version'], '1.2')
         self.assertLess(len(json.dumps(compact)), len(json.dumps(report)))
         # La voie compacte peut eviter la copie profonde sans modifier les resultats.
         borrowed = build_report(v, stats, coverage, [f], {}, {}, None, copy_findings=False)

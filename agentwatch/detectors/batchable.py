@@ -76,10 +76,10 @@ def _path_of(c: Call) -> str:
     return (c.target_key or "")[len("path:"):].split("::", 1)[-1]
 
 
-def _independence(run: list[Call], calls: list[Call], case_insensitive: bool) -> tuple[str, str]:
+def _independence(run: list[Call], index: B.CallIndex, case_insensitive: bool) -> tuple[str, str]:
     targets = {_path_of(c) for c in run}
     first = run[0]
-    for prev in reversed(calls[max(0, first.seq - 3): first.seq]):
+    for prev in reversed(index.before(first, 3)):
         if prev.agent_key != first.agent_key or not prev.result_paths:
             continue
         listed = {(p.lower() if case_insensitive else p) for p in prev.result_paths}
@@ -125,6 +125,7 @@ def detect(view: SessionView, cfg: dict[str, Any]) -> list[B.Finding]:
     gap_threshold = int(d.get("same_response_gap_ms", 2000))
     case_insensitive = bool(cfg.get("case_insensitive_paths", False))
     calls = view.calls
+    index = B.CallIndex(calls)
     parallel_seen = any(_overlaps(a, b) or _same_response(a, b, gap_threshold)[0]
                         for a, b in zip(calls, calls[1:]) if _kind(a) == _kind(b) and a.agent_key == b.agent_key)
     findings: list[B.Finding] = []
@@ -134,7 +135,7 @@ def detect(view: SessionView, cfg: dict[str, Any]) -> list[B.Finding]:
     def flush() -> None:
         nonlocal run
         if len(run) >= min_group:
-            findings.append(_finding(run, view, calls, case_insensitive, parallel_seen, gap_threshold))
+            findings.append(_finding(run, view, index, case_insensitive, parallel_seen, gap_threshold))
         run = []
 
     for c in calls:
@@ -161,10 +162,10 @@ def detect(view: SessionView, cfg: dict[str, Any]) -> list[B.Finding]:
     return findings
 
 
-def _finding(run: list[Call], view: SessionView, calls: list[Call], case_insensitive: bool, parallel_seen: bool,
+def _finding(run: list[Call], view: SessionView, index: B.CallIndex, case_insensitive: bool, parallel_seen: bool,
              gap_threshold: int) -> B.Finding:
     first = run[0]
-    indep, indep_why = _independence(run, calls, case_insensitive)
+    indep, indep_why = _independence(run, index, case_insensitive)
     conf = {"high": B.CONFIDENCE_HIGH, "medium": B.CONFIDENCE_MEDIUM, "low": B.CONFIDENCE_LOW}[indep]
     grouped = _grouped_tool(run, view, parallel_seen)
     exact = all(_same_response(a, b, gap_threshold)[1] == "transcript" for a, b in zip(run, run[1:]))

@@ -41,6 +41,9 @@ class Finding:
     finding_id: str = ""
     feedback: dict[str, Any] | None = None
     replacement_analysis: dict[str, Any] | None = None
+    # * Gain ESTIME (contrat A1, `reports.savings.estimate_finding`) : fourchette, unite et methode ; None tant que
+    #   l'estimation n'a pas ete calculee pour la vue analysee.
+    savings: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if not self.finding_id:
@@ -57,7 +60,9 @@ class Finding:
 
 TRANSCRIPT_SOURCE = "claude-code:transcript"
 ROLLOUT_SOURCE = "codex:rollout"
-MEASURED_SOURCES = (TRANSCRIPT_SOURCE, ROLLOUT_SOURCE)
+# * Import complet des transcripts Claude (releves par requete, contrat C1/C2) : memes cles que le rollout Codex.
+CLAUDE_TRANSCRIPT_SOURCE = "claude:transcript"
+MEASURED_SOURCES = (TRANSCRIPT_SOURCE, ROLLOUT_SOURCE, CLAUDE_TRANSCRIPT_SOURCE)
 
 
 def tokens_of(call: Call) -> int | None:
@@ -128,8 +133,11 @@ def cost_tokens(cost: dict[str, Any]) -> int | None:
     return int(t["total"]) if isinstance(t, dict) and isinstance(t.get("total"), int) else None
 
 
-def finding_cost_union(calls: Iterable[Call], findings: Iterable[Finding]) -> dict[str, Any]:
-    """Union des appels d'UNE session ; les alternatives et signalements ne sont pas additifs."""
+def finding_cost_union(calls: Iterable[Call], findings: Iterable[Finding],
+                       savings_estimate: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Union des appels d'UNE session ; les alternatives et signalements ne sont pas additifs. `savings_estimate` : gain
+    estime de cette union, calcule par l'appelant (`reports.savings.estimate_union` : chaque appel et chaque reponse
+    du modele comptes une fois), None sinon."""
     refs = [key for f in findings for key in f.calls]
     selected = set(refs)
     unique = {c.key: c for c in calls if c.key in selected}
@@ -137,12 +145,44 @@ def finding_cost_union(calls: Iterable[Call], findings: Iterable[Finding]) -> di
             "call_references": len(refs), "unique_calls": len(unique),
             "overlapping_references": len(refs) - len(selected),
             "unresolved_call_keys": sorted(selected - unique.keys()),
-            "savings_estimate": None,
-            "note": "Union des couts observes ; parts de tokens par appel deja allouees, aucune somme de gains de scenarios."}
+            "savings_estimate": savings_estimate,
+            "note": ("Union des couts observes ; parts de tokens par appel deja allouees. Le gain estime porte sur l'union "
+                     "des appels retires ou fusionnes, jamais sur une somme de gains de signalements ou de scenarios.")}
 
 
 def refs(calls: Iterable[Call]) -> list[dict[str, Any]]:
     return [c.summary() for c in calls]
+
+
+class CallIndex:
+    """Rang de chaque appel dans la liste analysee.
+
+    # ! `Call.seq` est le rang dans la session ENTIERE : une tranche de temps (core/timeslice.py) garde ce numero
+    #   (references stables) sans garder tous les appels. Il ne sert donc jamais d'indice dans `view.calls` ; les
+    #   appels intercales se lisent par leur position dans la liste analysee.
+    """
+
+    def __init__(self, calls: list[Call]) -> None:
+        self.calls = calls
+        self._pos = {id(c): i for i, c in enumerate(calls)}
+
+    def pos(self, c: Call) -> int:
+        return self._pos[id(c)]
+
+    def between(self, a: Call, b: Call) -> list[Call]:
+        """Appels strictement entre a et b (dans l'ordre de la liste)."""
+        return self.calls[self.pos(a) + 1: self.pos(b)]
+
+    def before(self, c: Call, limit: int | None = None) -> list[Call]:
+        i = self.pos(c)
+        return self.calls[max(0, i - limit) if limit is not None else 0: i]
+
+    def after(self, c: Call) -> list[Call]:
+        return self.calls[self.pos(c) + 1:]
+
+    def span(self, a: Call, b: Call) -> list[Call]:
+        """Appels de a (inclus) a b (exclu)."""
+        return self.calls[self.pos(a): self.pos(b)]
 
 
 def within_window(a: Call, b: Call, window_calls: int, window_seconds: int) -> bool:
@@ -187,7 +227,52 @@ def responses_of(calls: list[Call], gap_threshold_ms: int) -> int:
     return 1 + sum(1 for a, b in zip(calls, calls[1:]) if not same_response(a, b, gap_threshold_ms)[0]) if calls else 0
 
 
-def rank_findings(findings: list[Finding]) -> list[Finding]:
-    """Classement transparent : confiance, nombre d'appels, tokens mesures (si importes), octets observes."""
-    return sorted(findings, key=lambda f: (f.confidence_rank, len(f.calls), cost_tokens(f.observed_cost) or 0,
-                                           f.observed_cost.get("output_bytes_sum") or 0), reverse=True)
+DEFAULT_RESPONSE_GAP_MS = 2000
+
+
+def response_gap_ms(cfg: dict[str, Any] | None) -> int:
+    """Seuil `detectors.batchable.same_response_gap_ms` (2000 ms par defaut) ; une valeur illisible garde le defaut."""
+    det = (cfg or {}).get("detectors") if isinstance(cfg, dict) else None
+    sec = det.get("batchable") if isinstance(det, dict) else None
+    v = sec.get("same_response_gap_ms", DEFAULT_RESPONSE_GAP_MS) if isinstance(sec, dict) else DEFAULT_RESPONSE_GAP_MS
+    return int(v) if type(v) in (int, float) and v == v and 0 <= v < 1e12 else DEFAULT_RESPONSE_GAP_MS
+
+
+def merge_intervals(spans: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Intervalles fusionnes (chevauchants ou contigus), tries et disjoints."""
+    out: list[list[int]] = []
+    for s, e in sorted(spans):
+        if out and s <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], e)
+        else:
+            out.append([s, e])
+    return [(s, e) for s, e in out]
+
+
+RANKINGS = ("recoverable", "confidence")
+RANKING_CRITERIA = {
+    "confidence": ["confiance (high > medium > low)", "nombre d'appels concernes",
+                   "tokens repartis par calcul sur ces appels (a partir des releves par reponse)", "octets de sortie observes"],
+    "recoverable": ["gain estime recuperable, borne basse puis haute (entree non mise en cache + sortie ; estimation)",
+                    "confiance (high > medium > low)", "nombre d'appels concernes",
+                    "tokens repartis par calcul sur ces appels (a partir des releves par reponse)", "octets de sortie observes"],
+}
+
+
+def _confidence_key(f: Finding) -> tuple[int, int, int, int]:
+    return (f.confidence_rank, len(f.calls), cost_tokens(f.observed_cost) or 0, f.observed_cost.get("output_bytes_sum") or 0)
+
+
+def recoverable_key(f: Finding) -> tuple[int, int]:
+    """Gain estime recuperable (`savings`) : borne basse puis haute, en entree non mise en cache + sortie ; 0 si inconnu."""
+    s = f.savings if isinstance(f.savings, dict) else {}
+    return (int(s.get("uncached_low") or 0), int(s.get("uncached_high") or 0))
+
+
+def rank_findings(findings: list[Finding], by: str = "confidence") -> list[Finding]:
+    """Classement transparent. `confidence` : confiance, nombre d'appels, tokens mesures (si importes), octets observes.
+    `recoverable` : gain estime recuperable d'abord (borne basse, puis haute ; `savings` calcule au prealable), puis les
+    memes criteres. Un critere inconnu retombe sur `confidence`."""
+    if by == "recoverable":
+        return sorted(findings, key=lambda f: (*recoverable_key(f), *_confidence_key(f)), reverse=True)
+    return sorted(findings, key=_confidence_key, reverse=True)
