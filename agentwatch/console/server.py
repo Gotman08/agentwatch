@@ -35,13 +35,16 @@ from .aggregates import ALL, Aggregates
 from .chat import ChatManager, prepare_context, providers, prune_contexts
 from .ingest import Reader
 from .maps import MapProcess, VENDOR, map_availability, map_model
-from .storage import SCHEMA_VERSION, ConsoleDB, Project, console_lock, encode, request_reanalysis, unpacked_chunks
+from .storage import SCHEMA_VERSION, ConsoleDB, Project, console_lock, console_lock_held, encode, request_reanalysis, \
+    unpacked_chunks
 from .stream import CLOSED, HEARTBEAT_S, EventBus, SessionWatch, TooManyClients, frame, heartbeat, health_event, \
     health_signature
 from .worker import LANES, SAVINGS, SECTIONS, SHAPES, WORKER_VERSION, AnalysisWorker, optional
 
 STATIC = Path(__file__).parent / "static"
 MAP_IDLE_S = 300
+# * Une console qui s'arrete libere son dossier apres ses analyses en cours (12 s au plus) : un `start` l'attend.
+RESTART_WAIT_S = 20.0
 # * Collecteur integre arrete sur incident : relance apres ce delai, tant que la console tourne.
 COLLECTOR_RETRY_S = 30.0
 # * Contextes de chat prepares sans message : purges a ce rythme (chat.prune_contexts).
@@ -327,7 +330,16 @@ class Console:
             clients = collection(self.home, self.cfg) if collection else None
         except Exception as exc:  # noqa: BLE001
             clients = [{"error": f"{type(exc).__name__}: {exc}"}]
+        # * Reglages ignores : config.json illisible, valeurs `collector.*` invalides (ceux de `console.*` sont dans
+        #   analysis.settings_warnings). Sous pythonw, la console n'a pas de terminal ou les afficher.
+        warn = optional("agentwatch.collector.daemon", "settings_warnings")
+        config_warnings = list(self.cfg.get("_config_warnings") or [])
+        try:
+            config_warnings += warn(self.cfg) if warn else []
+        except Exception:  # noqa: BLE001 - un avertissement ne bloque pas la sante
+            pass
         return {"reader": self.reader.snapshot(), "analysis": self.worker.snapshot(), "collector": collector,
+                "config_warnings": config_warnings,
                 "embedded_collector": self.embedded_collector(collector), "collection": clients,
                 "source_home": str(self.home),
                 "storage": str(self.db.path), "store": self.store_size(), "console_db": self.db_size(),
@@ -748,14 +760,24 @@ def read_instance(root: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) and isinstance(data.get("port"), int) else None
 
 
-def find_console(root: Path, port: int | None = None) -> dict[str, Any] | None:
-    """Console de ce dossier qui repond (identite /whoami, avec son port) : port enregistre, puis `port`."""
+def console_held(root: Path) -> bool:
+    """Une console tient-elle ce dossier (du demarrage a la fin de son arret) ? Ne cree rien."""
+    return console_lock_held(Path(root) / "console")
+
+
+def find_console(root: Path, port: int | None = None, *, timeout: float = 2.0, wait_s: float = 0.0) -> dict[str, Any] | None:
+    """Console de ce dossier qui repond (identite /whoami, avec son port) : port enregistre, puis `port`. Une console
+    occupee (analyse en cours) peut tarder a repondre : tant que son verrou est tenu, nouvel essai pendant `wait_s`."""
     state = (Path(root) / "console").resolve()
-    for p in dict.fromkeys(q for q in ((read_instance(root) or {}).get("port"), port) if q):
-        other = running_console(p)
-        if other and Path(str(other.get("state_dir"))).resolve() == state:
-            return {**other, "port": p}
-    return None
+    deadline = time.monotonic() + wait_s
+    while True:
+        for p in dict.fromkeys(q for q in ((read_instance(root) or {}).get("port"), port) if q):
+            other = running_console(p, timeout)
+            if other and Path(str(other.get("state_dir"))).resolve() == state:
+                return {**other, "port": p}
+        if time.monotonic() >= deadline or not console_held(root):
+            return None
+        time.sleep(0.5)
 
 
 def request_shutdown(port: int, timeout: float = 5.0) -> bool:
@@ -786,8 +808,8 @@ def port_message(port: int) -> str:
     who = (f"une console AgentWatch l'utilise deja (dossier d'etat {other.get('state_dir')})" if other
            else "un autre programme l'utilise")
     free = next_free_port(port)
-    hint = (f"Relancez avec --port {free} (port libre suivant)." if free
-            else "Aucun port libre trouve juste apres : choisissez-en un avec --port.")
+    hint = (f"Relancez avec : agentwatch start --port {free} (port libre suivant)." if free
+            else "Aucun port libre trouve juste apres : choisissez-en un (agentwatch start --port N).")
     return f"Le port {port} n'est pas disponible sur 127.0.0.1 : {who}. {hint}"
 
 
@@ -800,7 +822,7 @@ def _open(url: str) -> None:
 
 
 def run_console(home: Any = None, port: int = 5330, open_browser: bool = True, with_collector: bool = True,
-                cfg: dict[str, Any] | None = None) -> int:
+                cfg: dict[str, Any] | None = None, notice: str | None = None) -> int:
     """Point d'entree de la console (contrat UI1) : serveur 127.0.0.1, collecteur optionnel, navigateur.
 
     Retourne 0 apres un arret propre (Ctrl+C ou /api/shutdown), ou si la console de ce dossier tourne deja (le
@@ -813,26 +835,36 @@ def run_console(home: Any = None, port: int = 5330, open_browser: bool = True, w
         args = home
         home, port, open_browser, with_collector = getattr(args, "home", None), args.port, False, False
     root = home_dir(home)
-    try:
-        with console_lock(root / "console"):
-            return _serve(root, port, open_browser, with_collector, cfg)
-    except ValueError as exc:
-        if "deja ce dossier" not in str(exc):
-            raise
-    # * Une console tient deja ce dossier : on l'ouvre (sur son propre port) au lieu d'echouer.
-    other = find_console(root, port)
-    if other:
-        url = f"http://127.0.0.1:{other['port']}/"
-        print(f"La console AgentWatch tourne deja : {url}", flush=True)
-        if open_browser:
-            _open(url)
-        return 0
-    print(f"Une autre console AgentWatch utilise deja {root / 'console'}. Arretez-la (`agentwatch stop`, ou Ctrl+C "
-          "dans sa fenetre) ou ouvrez-la dans le navigateur.", flush=True)
+    deadline, told = time.monotonic() + RESTART_WAIT_S, False
+    while True:
+        try:
+            with console_lock(root / "console"):
+                return _serve(root, port, open_browser, with_collector, cfg, notice)
+        except ValueError as exc:
+            if "deja ce dossier" not in str(exc):
+                raise
+        # * Une console tient deja ce dossier : on l'ouvre (sur son propre port) au lieu d'echouer.
+        other = find_console(root, port)
+        if other:
+            url = f"http://127.0.0.1:{other['port']}/"
+            print(f"La console AgentWatch tourne deja : {url}", flush=True)
+            if open_browser:
+                _open(url)
+            return 0
+        # * Verrou tenu sans reponse : une console qui s'arrete (fin des analyses en cours) ; on attend qu'elle libere.
+        if time.monotonic() >= deadline:
+            break
+        if not told:
+            print(f"Une console AgentWatch precedente s'arrete : attente ({RESTART_WAIT_S:.0f} s au plus)...", flush=True)
+            told = True
+        time.sleep(0.5)
+    print(f"Une autre console AgentWatch tient {root / 'console'} sans repondre (arret en cours, ou bloquee). "
+          "Reessayez dans un instant ; sinon arretez-la (`agentwatch stop`, ou Ctrl+C dans sa fenetre).", flush=True)
     return 2
 
 
-def _serve(root: Path, port: int, open_browser: bool, with_collector: bool, cfg: dict[str, Any] | None) -> int:
+def _serve(root: Path, port: int, open_browser: bool, with_collector: bool, cfg: dict[str, Any] | None,
+           notice: str | None = None) -> int:
     try:
         server = Server(None, port)
     except OSError as exc:
@@ -847,12 +879,20 @@ def _serve(root: Path, port: int, open_browser: bool, with_collector: bool, cfg:
         url = f"http://127.0.0.1:{server.server_port}/"
         _write_instance(root, server.server_port, url)
         print(f"Console AgentWatch : {url} (Ctrl+C ou `agentwatch stop` pour arreter)", flush=True)
+        if notice:
+            print(notice, flush=True)     # * apres la liaison du port : jamais avant un demarrage qui echoue
         if open_browser:
             _open(url)
         server.serve_forever(poll_interval=.5)
     except KeyboardInterrupt:
         print("Arret de la console...", flush=True)
     finally:
+        # * Plus de nouvelle connexion pendant la fin des analyses : un `start` voit tout de suite le port libre au
+        #   lieu d'attendre une reponse qui ne viendra pas. server_close attend ensuite les requetes en cours.
+        try:
+            server.socket.close()
+        except OSError:
+            pass
         if app is not None:
             app.stop()
         server.server_close()

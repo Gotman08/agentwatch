@@ -145,16 +145,24 @@ def provenance(collection: str, origins: dict[str, int], client: str) -> dict[st
     """D'ou viennent les evenements de la session, en une phrase lisible et des drapeaux pour le rendu."""
     hooks = int(origins.get("hook", 0))
     rollout = int(origins.get("codex:rollout", 0))
+    transcript = int(origins.get("claude:transcript", 0))
     other = {k: v for k, v in origins.items() if k not in ("hook", "codex:rollout")}
+    if collection in ("transcript", "mixed"):
+        other.pop("claude:transcript", None)
     if collection == "rollout":
         text = (f"rollouts Codex lus passivement ({rollout} evenement(s)) ; aucun hook dans cette session : ni surcout de hook, "
                 "ni duree « entre hooks »")
+    elif collection == "transcript":
+        text = (f"transcripts Claude Code lus passivement ({transcript} evenement(s)) ; aucun hook dans cette session : ni "
+                "surcout de hook, ni duree « entre hooks »")
     elif collection == "hooks":
         text = f"hooks du client {client} ({hooks} evenement(s))"
     elif collection == "mixed":
-        text = f"hooks ({hooks} evenement(s)) et rollouts Codex ({rollout} evenement(s))"
+        text = " et ".join(f"{name} ({n} evenement(s))" for name, n in (
+            ("hooks", hooks), ("rollouts Codex", rollout), ("transcripts Claude Code", transcript)) if n)
     else:
         text = "origine des appels non etablie"
     if other:
         text += " ; imports complementaires : " + ", ".join(f"{k} ({v})" for k, v in sorted(other.items()))
-    return {"collection": collection, "hook_events": hooks, "rollout_events": rollout, "other_imports": other, "text": text}
+    return {"collection": collection, "hook_events": hooks, "rollout_events": rollout, "transcript_events": transcript,
+            "other_imports": other, "text": text}

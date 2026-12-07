@@ -232,18 +232,22 @@ class SessionView:
     timing_unreliable_agents: list[str] = field(default_factory=list)
     # * Nombre d'evenements par origine ("hook", "codex:rollout", autre import) : la provenance affichee en depend.
     origins: dict[str, int] = field(default_factory=dict)
+    # * Version du client ecrite dans les lignes des transcripts Claude Code (la plus recente lue), sinon None.
+    client_version_seen: str | None = None
     # * Tranche de temps [debut, fin[ en ns d'une vue restreinte (`timeslice.slice_view`), None pour une session entiere :
     #   les durees se coupent a ses bornes (un appel qui deborde de la tranche n'y compte que pour sa partie interieure).
     window: tuple[int | None, int | None] | None = None
 
     @property
     def collection(self) -> str:
-        """hooks | rollout | mixed | unknown : d'ou viennent les appels de la session."""
+        """hooks | rollout | transcript | mixed | unknown : d'ou viennent les appels de la session."""
         tool = {c.origin for c in self.calls if c.origin}
         if not tool:
-            tool = {o for o in self.origins if o in (ORIGIN_HOOK, ORIGIN_ROLLOUT)}
+            tool = {o for o in self.origins if o in (ORIGIN_HOOK, ORIGIN_ROLLOUT, ORIGIN_TRANSCRIPT)}
         if tool == {ORIGIN_ROLLOUT}:
             return "rollout"
+        if tool == {ORIGIN_TRANSCRIPT}:
+            return "transcript"
         if tool == {ORIGIN_HOOK}:
             return "hooks"
         return "mixed" if len(tool) > 1 else "unknown"
@@ -359,6 +363,8 @@ def build_session(events: list[dict[str, Any]], cfg: dict[str, Any]) -> SessionV
             view.session_id = ev["session_id"]
         origin = event_origin(ev)
         view.origins[origin] = view.origins.get(origin, 0) + 1
+        if origin == ORIGIN_TRANSCRIPT and isinstance(ev.get("client_version"), str) and ev["client_version"]:
+            view.client_version_seen = ev["client_version"]
         timed = _real_time(ev, origin)
         # * Un import date du moment de l'import ne deplace ni le debut ni la fin de la session. Les evenements lus dans
         #   un rollout Codex ou un transcript Claude portent l'heure reelle de l'action ou de la ligne.

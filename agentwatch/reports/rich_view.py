@@ -161,9 +161,10 @@ def render(report: dict[str, Any], console: Any) -> None:
                 f"Evenements : {st['events']}   Appels : {st['calls']}\n")
     from agentwatch.reports.labels import agent_cells, other_tools_row
     prov = s.get("provenance") or {}
-    rollout_only = prov.get("collection") == "rollout"
+    rollout_only = prov.get("collection") in ("rollout", "transcript")
     if rollout_only:
-        version_txt = f"version de {s['client']} ecrite dans le rollout : {s.get('client_version_observed') or 'inconnue'}"
+        where = "le rollout" if prov.get("collection") == "rollout" else "le transcript"
+        version_txt = f"version de {s['client']} ecrite dans {where} : {s.get('client_version_observed') or 'inconnue'}"
     else:
         version_txt = f"executable {s['client']} du PATH a la configuration : {s.get('client_version_at_configure') or 'inconnu'}"
     head.append(f"AgentWatch {report['agentwatch_version']}  schema {report['schema_version']}  {version_txt}", style="dim")

@@ -27,6 +27,17 @@ def load_session(store: EventStore, client: str, skey: str, cfg: dict[str, Any])
     return view
 
 
+def project_matches(needle: str | None, project_dir: Any) -> bool:
+    """Filtre --project : `needle` contenu dans le dossier du projet, sans tenir compte de la casse ni du separateur
+    (barre oblique ou barre inverse : un chemin Windows tape tel quel correspond). Sans filtre : vrai."""
+    if not needle:
+        return True
+
+    def norm(value: Any) -> str:
+        return str(value or "").replace("\\", "/").rstrip("/").lower()
+    return norm(needle) in norm(project_dir)
+
+
 ROWS_CACHE = ("index", "session-rows.json")
 ROWS_VERSION = 1
 
@@ -55,8 +66,11 @@ def list_sessions(store: EventStore, cfg: dict[str, Any], client: str | None = N
     from agentwatch.collector.store import atomic_write_json, longpath
     home = store.home_s
     summaries = SI.store_summaries(home)
+    # * Activite reelle d'abord (derniere heure d'evenement) ; une session sans autre date que celle d'un import
+    #   (import-usage, ancien import) passe apres toutes les autres : elle ne prouve aucune activite.
     keys = sorted((ck for ck in summaries if not client or ck[0] == client),
-                  key=lambda ck: (SI.newest_ns(summaries[ck]) or 0, ck), reverse=True)
+                  key=lambda ck: (summaries[ck].get("last_ns") is not None, SI.newest_ns(summaries[ck]) or 0, ck),
+                  reverse=True)
     if limit:
         keys = keys[:limit]
     path = os.path.join(home, *ROWS_CACHE)
@@ -92,7 +106,9 @@ def list_sessions(store: EventStore, cfg: dict[str, Any], client: str | None = N
             atomic_write_json(path, {"v": ROWS_VERSION, "agentwatch": __version__, "rows": cached}, fsync=False)
         except OSError:
             pass    # ? dossier en lecture seule : lignes recalculees a chaque appel
-    rows.sort(key=lambda r: r.get("last_time") or "", reverse=True)
+    order = {f"{c}/{k}": i for i, (c, k) in enumerate(keys)}
+    rows.sort(key=lambda r: (bool(r.get("last_time")), r.get("last_time") or "",
+                             -order.get(f"{r['client']}/{r['session_key']}", 0)), reverse=True)
     return rows
 
 

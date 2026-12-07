@@ -250,9 +250,14 @@ class CollectionStatusTests(_Base):
         self.assertEqual(set(rows), {CLIENT_CLAUDE_CODE, CLIENT_CODEX})
         for row in rows.values():
             self.assertTrue({"client", "state", "last_event_ns", "last_event_iso", "source", "detail_fr", "fix_fr"} <= set(row))
-        self.assertEqual((rows[CLIENT_CLAUDE_CODE]["state"], rows[CLIENT_CLAUDE_CODE]["source"]), ("off", "transcripts"))
-        self.assertIn("agentwatch start", rows[CLIENT_CLAUDE_CODE]["fix_fr"])
+        # * Reglages par defaut : le collecteur lit les transcripts (source claude), rien encore a lire
+        self.assertEqual((rows[CLIENT_CLAUDE_CODE]["state"], rows[CLIENT_CLAUDE_CODE]["code"],
+                          rows[CLIENT_CLAUDE_CODE]["source"]), ("ok", "no_activity", "transcripts"))
         self.assertEqual((rows[CLIENT_CODEX]["state"], rows[CLIENT_CODEX]["code"]), ("ok", "no_activity"))
+        self.write_config({"collector": {"sources": ["codex", "spool"]}})     # * ni source claude ni auto_import
+        row = self.rows()[CLIENT_CLAUDE_CODE]
+        self.assertEqual((row["state"], row["source"]), ("off", "transcripts"))
+        self.assertIn("agentwatch start", row["fix_fr"])
 
     def test_transcripts_ok_then_stale_and_a_copied_store_stays_stale(self) -> None:
         self.transcript("C--proj", self.now - 2 * 60 * NS)
@@ -280,6 +285,7 @@ class CollectionStatusTests(_Base):
         self.assertEqual((row["state"], row["code"], row["last_event_ns"]), ("stale", "never_received", None))
 
     def test_hooks_for_one_project_is_partial_not_broken(self) -> None:
+        self.write_config({"collector": {"sources": ["codex", "spool"]}})     # * hooks seuls, transcripts non lus
         root = self.root / "work" / "simplexe"
         self.install(CLIENT_CLAUDE_CODE, scope="local", config_path=str(root / ".claude" / "settings.local.json"))
         hooked = H.claude_hook_roots(H.read_install_meta(self.home, CLIENT_CLAUDE_CODE))[0]

@@ -255,12 +255,17 @@ def _claude_row(home: Path, cfg: dict[str, Any], origins: dict[str, int], silenc
     meta = read_install_meta(home, client)
     activity = claude_activity(cfg)
     newest = max(activity.values(), default=None)
-    transcripts = ORIGIN_TRANSCRIPTS in origins
+    # * Lecture des transcripts active : deja des evenements lus, ou lecture prevue (collecteur avec la source claude,
+    #   ou lecture avant sessions/report : transcripts.auto_import). Comme les rollouts pour Codex.
+    sources = _section(cfg, "collector").get("sources", ["claude"])
+    transcripts = (ORIGIN_TRANSCRIPTS in origins or bool(_section(cfg, "transcripts").get("auto_import", True))
+                   or (isinstance(sources, (list, tuple)) and "claude" in sources))
     expected = ORIGIN_TRANSCRIPTS if transcripts or not meta else ORIGIN_HOOKS
     if not meta and not transcripts:
         return _row(client, STATE_OFF, "not_collected", origins, expected, newest,
                     "ni hooks ni lecture des transcripts : rien n'est collecte pour Claude Code ; " + _seen(origins, newest),
-                    _FIX_START + " : lecture des transcripts, sans hooks")
+                    "activer `transcripts.auto_import` (ou la source claude de `collector.sources`) dans config.json puis "
+                    + _FIX_START)
     since = None if transcripts else _parse_iso(meta.get("configured_at"))
     roots = None if transcripts else claude_hook_roots(meta)
     if roots:

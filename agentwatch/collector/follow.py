@@ -88,10 +88,16 @@ class FollowLock:
 
 
 def is_running(home: str) -> bool:
-    """Un collecteur tient-il le verrou ? (essai de prise, aussitot rendu)"""
+    """Un collecteur tient-il le verrou ? (essai de prise, aussitot rendu). Ne cree rien : sans fichier de verrou,
+    personne ne l'a jamais pris ; un fichier illisible (droits) se lit comme « pas de collecteur »."""
+    if not os.path.isfile(longpath(os.path.join(_import_dir(home), LOCK_FILENAME))):
+        return False
     lock = FollowLock(home)
-    if lock.acquire():
-        lock.release()
+    try:
+        if lock.acquire():
+            lock.release()
+            return False
+    except OSError:
         return False
     return True
 

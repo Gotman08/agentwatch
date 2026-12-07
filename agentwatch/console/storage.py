@@ -340,6 +340,20 @@ def console_lock(state: Path):
                 fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
 
+def console_lock_held(state: Path) -> bool:
+    """Une console tient-elle ce dossier d'etat (jusqu'a la fin de son arret) ? Essai de prise aussitot rendu ; ne cree
+    rien quand aucune console n'y a jamais tourne."""
+    if not (Path(state) / "console.lock").is_file():
+        return False
+    try:
+        with console_lock(Path(state)):
+            return False
+    except ValueError:
+        return True
+    except OSError:
+        return False
+
+
 class ConsoleDB:
     """Base globale de la console. Une connexion par operation : sure entre threads, WAL pour les lectures."""
 

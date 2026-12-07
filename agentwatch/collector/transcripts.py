@@ -63,6 +63,7 @@ _HEAD_CACHE: dict[str, tuple[int, str | None]] = {}
 _UUID_CACHE: dict[tuple[tuple[str, int, int], ...], set[str]] = {}
 _INDEX_CACHE: dict[str, tuple[tuple[int, int] | None, dict[str, Any]]] = {}
 _SAVED_AT: dict[str, float] = {}
+_DIRTY: set[str] = set()           # * index modifie en memoire, ecriture differee (`_commit_index`) : `flush_index`
 
 
 def _section(cfg: dict[str, Any], name: str) -> dict[str, Any]:
@@ -464,16 +465,47 @@ def _index_for(home: str) -> dict[str, Any]:
 def _commit_index(home: str, index: dict[str, Any], cfg: dict[str, Any], out: dict[str, Any], force: bool) -> None:
     """Ecrit l'index, au plus toutes les `transcripts.index_save_s` secondes pendant un suivi continu (sinon ~1 Mo
     reecrit a chaque passage de 2 s tant qu'une session est active) ; toujours pour un premier passage du processus,
-    un fichier nouveau ou oublie. Un arret entre deux ecritures fait seulement rouvrir les fichiers modifies."""
+    un fichier nouveau ou oublie. L'ecriture differee est faite a l'arret du collecteur (`flush_index`) : sinon les
+    marqueurs de total d'une session lue entre-temps seraient reecrits au redemarrage."""
     now = time.monotonic()
     if not force and home in _SAVED_AT and now - _SAVED_AT[home] < _setting(cfg, "index_save_s", 10):
+        _DIRTY.add(home)
         return
     try:
         save_index(home, index)
     except OSError as exc:
         out["errors"].append(f"etat de l'import non enregistre : {type(exc).__name__}: {exc}")
         return
+    _DIRTY.discard(home)
     _SAVED_AT[home] = now
+    _INDEX_CACHE[home] = (_index_sig(home), index)
+
+
+def flush_index(home: str | None = None) -> None:
+    """Enregistre l'index garde en memoire dont l'ecriture a ete differee (`home`, ou tous) : a appeler par le
+    collecteur avant de rendre son verrou. Ne leve pas (au pire, les fichiers modifies seront rouverts)."""
+    for h in [h for h in list(_DIRTY) if home is None or h == home]:
+        hit = _INDEX_CACHE.get(h)
+        if hit is None:
+            _DIRTY.discard(h)
+            continue
+        try:
+            save_index(h, hit[1])
+        except OSError:
+            continue
+        _DIRTY.discard(h)
+        _SAVED_AT[h] = time.monotonic()
+        _INDEX_CACHE[h] = (_index_sig(h), hit[1])
+
+
+def mark_reimported(home: str, session_id: str) -> None:
+    """Session relue entierement hors du suivi incremental (`import_session`) : ses prochaines lectures incrementales
+    ecartent les identifiants deja ecrits, jusqu'a avoir lu chacun de ses fichiers jusqu'au bout. Sous le verrou du
+    collecteur (aucun autre processus ne reecrit l'index en meme temps)."""
+    index = load_index(home)
+    index["sessions"].setdefault(session_id, {})["dedupe"] = True
+    save_index(home, index)
+    _DIRTY.discard(home)
     _INDEX_CACHE[home] = (_index_sig(home), index)
 
 
@@ -565,9 +597,13 @@ def session_usage_events(session_id: str, files: list[tuple[dict[str, Any], dict
     if summ.get("copied"):
         # * Historique recopie d'une session anterieure (reprise, bifurcation) : hors du total ci-dessus (contrat C7).
         meta["copied_history"] = summ["copied"]
-    # ! Sans requete (session interrompue), la derniere ligne datee : l'heure de l'import ferait passer une vieille
-    #   session pour la plus recente (liste, `report --latest`, retention).
+    # ! Sans requete (session interrompue), la derniere ligne datee ; sans ligne datee, la date du fichier. L'heure de
+    #   l'import ferait passer une vieille session pour la plus recente (liste, `report --latest`, retention).
     last = max((s.get("last_ns") or s.get("last_line_ns") or 0 for _r, _m, s in files), default=0) or None
+    if last is None:
+        if not summ["requests"] and not agents:
+            return []           # * rien de date ni de compte (resume seul, instantane de fichiers) : pas de session fantome
+        last = max((int(r.get("mtime_ns") or 0) for r, _m, _s in files), default=0) or None
     out = []
     for i, chunk in enumerate(chunks):
         if i == 0:
@@ -818,8 +854,13 @@ def _session_pass(store: EventStore, cfg: dict[str, Any], key: bytes, index: dic
     metas = {r["key"]: (_read_sidecar(r["meta_path"]) if r["key"] in todo or "meta" not in files.get(r["key"], {})
                         else files[r["key"]]["meta"]) for r in rows if r["kind"] == "sub"}
     spawned = {m["tool_use_id"]: r["agent_id"] for r in rows if (m := metas.get(r["key"])) and m.get("tool_use_id")}
-    # * Session jamais vue par l'index : ce qui a deja ete importe autrement n'est pas reecrit.
-    writer = _Writer(store, session_id, None if any(r["key"] in files for r in rows) else _imported_ids(store, session_id))
+    # * Session jamais vue par l'index, ou relue entierement a part (`import_session`) : ce qui est deja ecrit n'est pas
+    #   reecrit. Le filtre reste actif (`dedupe`) tant qu'un de ses fichiers n'est pas lu jusqu'au bout (tranches,
+    #   fichiers reportes a un passage suivant).
+    sess = index["sessions"].setdefault(session_id, {})
+    known = any(r["key"] in files for r in rows)
+    existing = _imported_ids(store, session_id) if not known or sess.get("dedupe") else None
+    writer = _Writer(store, session_id, existing)
     updates: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
     pending = sorted((r for r in rows if r["key"] in todo), key=lambda r: (r["kind"] != "main", r["key"]))
     for i, row in enumerate(pending):
@@ -856,7 +897,6 @@ def _session_pass(store: EventStore, cfg: dict[str, Any], key: bytes, index: dic
                                   "meta": metas.get(k, {}), "summary": reader.summary()})
     entries = [updates[r["key"]][1] if r["key"] in updates else files.get(r["key"], {}) for r in rows]
     summaries = [(r, metas.get(r["key"], {}), e.get("summary")) for r, e in zip(rows, entries)]
-    sess = index["sessions"].setdefault(session_id, {})
     old_ids = list(sess.get("usage_eids") or ([sess["usage_eid"]] if sess.get("usage_eid") else []))
     usage_evs = session_usage_events(session_id, [s for s in summaries if s[2]], key, cfg) if updates else []
     if usage_evs and not _usage_due(sess, entries, now_ns, cfg):
@@ -879,6 +919,10 @@ def _session_pass(store: EventStore, cfg: dict[str, Any], key: bytes, index: dic
         sess["usage_eids"] = [ev["event_id"] for ev in usage_evs]
         sess["usage_ns"] = now_ns
         sess.pop("usage_eid", None)
+    if existing is not None and any((files.get(r["key"]) or {}).get("sig") is None for r in rows):
+        sess["dedupe"] = True
+    else:
+        sess.pop("dedupe", None)
     for name in ("written", "reduced", "dropped"):
         out[f"events_{name}" if name == "written" else f"{name}_events"] += writer.stats[name]
     out["open_files"] += sum(1 for _st, e in updates.values() if e["open"])
@@ -1053,7 +1097,9 @@ def _session_rows(cfg: dict[str, Any], view: SessionView) -> list[dict[str, Any]
 def import_session(store: EventStore, cfg: dict[str, Any], client: str, skey: str, view: SessionView,
                    existing_ids: set[str]) -> dict[str, Any]:
     """Importe la session complete depuis ses transcripts (relecture entiere, sans l'etat incremental) ; idempotent :
-    identifiants derives du contenu, un evenement deja present (`existing_ids`) n'est pas reecrit."""
+    identifiants derives du contenu, un evenement deja present (`existing_ids`) n'est pas reecrit. A appeler sous le
+    verrou du collecteur (`follow.FollowLock`) : la session est marquee pour que le suivi incremental n'en reecrive
+    rien (`mark_reimported`)."""
     summary: dict[str, Any] = {"client": client, "session": skey, "transcript": None, "subagent_transcripts": 0, "requests": 0,
                                "total_tokens": None, "observed_tokens": None, "usage_coverage": None, "copied": None,
                                "calls_matched": 0, "calls_without_hook_events": 0, "written": 0, "skipped": 0,
@@ -1094,6 +1140,9 @@ def import_session(store: EventStore, cfg: dict[str, Any], client: str, skey: st
     writer.add(session_usage_events(view.session_id, summaries, key, cfg))
     try:
         writer.flush()
+        if writer.stats["written"]:
+            # * Le suivi incremental reprendra a ses propres positions : il doit ecarter ce qui vient d'etre ecrit.
+            mark_reimported(store.home_s, view.session_id)
     except OSError as exc:
         summary["warnings"].append(f"ecriture impossible ({type(exc).__name__}: {exc})")
     summary.update({"transcript": main["path"], "subagent_transcripts": len(rows) - 1, "written": writer.stats["written"],

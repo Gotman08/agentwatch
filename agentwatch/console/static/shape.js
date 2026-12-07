@@ -133,6 +133,8 @@ export function healthIssues(health) {
       detail: (reader?.errors || []).join(" ; ") || "La console ne lit plus le store.",
       fix: "Voir la page Santé.",
     });
+  for (const warning of health.config_warnings || [])
+    issues.push({ level: "warn", title: "Réglage ignoré", detail: warning, fix: "Corrigez config.json, puis relancez `agentwatch start`." });
   for (const warning of health.analysis?.settings_warnings || [])
     issues.push({ level: "warn", title: "Réglage de la console ignoré", detail: warning, fix: "Corrigez la clé `console` de config.json." });
   if (health.error) issues.push({ level: "warn", title: "Erreur de la console", detail: health.error, fix: "" });

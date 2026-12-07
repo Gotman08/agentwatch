@@ -657,11 +657,13 @@ def render_markdown(report: dict[str, Any]) -> str:
     findings = report["findings"]
     top_ids = set(report["top_findings"])
     prov = s.get("provenance") or {}
-    rollout_only = prov.get("collection") == "rollout"
+    rollout_only = prov.get("collection") in ("rollout", "transcript")
     if rollout_only:
-        # * Session lue dans ses rollouts : la version est celle que Codex ecrit dans son session_meta, aucun hook en jeu.
+        # * Session lue dans ses journaux (rollouts Codex, transcripts Claude Code) : la version est celle que le client
+        #   y ecrit, aucun hook ni `configure` en jeu.
+        where = "le session_meta du rollout" if prov.get("collection") == "rollout" else "les lignes du transcript"
         version_line = (f"- Version de `{s['client']}` : {s.get('client_version_observed') or 'inconnue'} "
-                        f"(ecrite par le client dans le session_meta du rollout) ; AgentWatch {report['agentwatch_version']} ; "
+                        f"(ecrite par le client dans {where}) ; AgentWatch {report['agentwatch_version']} ; "
                         f"schema {report['schema_version']}")
     else:
         version_line = (f"- Version de l'executable `{s['client']}` du PATH lors de `configure` : "

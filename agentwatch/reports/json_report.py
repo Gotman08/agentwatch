@@ -50,12 +50,18 @@ def build_report(view: SessionView, stats: dict[str, Any], coverage: list[dict[s
     agents = [asdict(a) for a in view.agent_infos]
     observed_version = next((m.meta.get("cli_version") for m in view.markers
                              if m.phase in ("session_start", "subagent_start") and m.meta.get("cli_version")), None)
+    if collection == "transcript":
+        observed_version = observed_version or view.client_version_seen
     if view.model and collection == "rollout":
         model_source = "rollout Codex : turn_context / thread_settings du fil principal"
+    elif view.model and collection == "transcript":
+        model_source = "transcript Claude Code : modele des reponses du fil principal"
     elif view.model:
         model_source = "hook input (SessionStart / events)"
     elif collection == "rollout":
         model_source = "non observe : aucun turn_context avec modele dans les rollouts lus"
+    elif collection == "transcript":
+        model_source = "non observe : aucune reponse avec modele dans les transcripts lus"
     elif not any(m.phase == "session_start" for m in view.markers):
         model_source = "non observe : aucun SessionStart enregistre, hooks installes apres le debut de la session"
     else:

@@ -84,6 +84,33 @@ def settings(cfg: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def settings_warnings(cfg: dict[str, Any]) -> list[str]:
+    """Reglages `collector.*` ecrits dans config.json mais ignores (valeur invalide : defaut utilise), en francais."""
+    sec = cfg.get("collector")
+    if sec is None:
+        return []
+    if not isinstance(sec, dict):
+        return ["collector invalide (objet attendu) : valeurs par defaut utilisees."]
+    used, out = settings(cfg), []
+    for name, value in sec.items():
+        if name not in DEFAULTS:
+            continue
+        default, shown = DEFAULTS[name], str(value)[:60]
+        if isinstance(default, tuple):
+            if not isinstance(value, (list, tuple)):
+                out.append(f"collector.{name} invalide ({shown}) : valeur par defaut {list(default)} utilisee.")
+            elif len(used[name]) != len(value):
+                unknown = [str(v) for v in value if v not in SOURCES]
+                out.append(f"collector.{name} : source(s) inconnue(s) ignoree(s) ({', '.join(unknown)[:60]}) ; "
+                           f"lues : {list(used[name])}.")
+        elif isinstance(default, bool):
+            if not isinstance(value, bool):
+                out.append(f"collector.{name} invalide ({shown}) : lu comme {used[name]}.")
+        elif used[name] == default and value != default:
+            out.append(f"collector.{name} invalide ({shown}) : valeur par defaut {default} utilisee.")
+    return out
+
+
 def _with_dirs(cfg: dict[str, Any], claude_projects_dir: str | os.PathLike[str] | None,
                codex_dir: str | os.PathLike[str] | None) -> dict[str, Any]:
     """Copie de la configuration ou les dossiers sources donnes au constructeur remplacent ceux du fichier."""
@@ -386,8 +413,11 @@ class Collector:
         with self._exclusive() as mine:
             if not mine:
                 return self._busy()
-            with background_thread(self.settings["background_priority"]):
-                return self._pass(budget_s, spool=True)
+            try:
+                with background_thread(self.settings["background_priority"]):
+                    return self._pass(budget_s, spool=True)
+            finally:
+                T.flush_index()
 
     def backfill(self, progress: Callable[[dict[str, Any]], None] | None = None) -> dict[str, Any]:
         """Premier passage : tout l'historique (rollouts `.jsonl` / `.jsonl.zst` et transcripts, quel que soit leur
@@ -424,6 +454,7 @@ class Collector:
                 out["reason"] = "interruption clavier"
             finally:
                 RIO.close_parked()
+                T.flush_index()          # * index des transcripts a ecriture espacee : enregistre avant le verrou
                 self._end(out["reason"] or "interrompu")
             out.update(totals, duration_ms=round((time.perf_counter() - t0) * 1000, 1))
             return out
@@ -484,6 +515,7 @@ class Collector:
             reason = "interruption clavier"
         finally:
             RIO.close_parked()
+            T.flush_index()              # * index des transcripts a ecriture espacee : enregistre avant le verrou
             self._end(reason)
         return {"started": True, "ticks": ticks, "reason": reason}
 
@@ -639,6 +671,8 @@ def _accumulate(totals: dict[str, dict[str, Any]], res: dict[str, Any]) -> None:
             acc[k] += row[k]
         acc["errors"] += row["errors"]
         acc["pending"] = row["pending"]
+        if row.get("skipped_zstd"):          # * memes fichiers revus a chaque passage : le maximum, pas la somme
+            acc["skipped_zstd"] = max(int(acc.get("skipped_zstd") or 0), int(row["skipped_zstd"]))
 
 
 # --------------------------------------------------------------------------- etat (contrat K1)

@@ -300,7 +300,7 @@ Les valeurs absentes prennent leur defaut. Seule `AGENTWATCH_HOME` est lue dans 
 | `size_thresholds` | `[2000,10000]` | Bornes des tailles (en appels). |
 | `retry_base_s` / `retry_max_s` | 5 / 600 | Nouvel essai apres une erreur d'analyse. |
 | `focus_s` | 60 | Priorite de la session ouverte dans l'interface. |
-| `analysis_event_limit` | 50000 | Derniers evenements d'appel analyses par session (minimum 100 ; marqueurs et releves de tokens tous gardes). L'ancienne cle `console_analysis_event_limit` est encore lue. |
+| `analysis_event_limit` | 50000 | Derniers evenements d'appel analyses par session (minimum 100 ; marqueurs et releves de tokens tous gardes). L'ancienne cle `console_analysis_event_limit` (premier niveau) est encore lue tant que `console.analysis_event_limit` n'est pas ecrite. |
 
 **`report`**
 

@@ -54,7 +54,7 @@ Une seule console pour tous les projets. Les projets sont déduits du dossier de
 | **Tokens** | Tokens non cachés + sortie, entrée lue en cache, écriture en cache, taux de lecture du cache, coût estimé, sessions mesurées. Répartitions, « Sorties les plus relues », reconstructions du cache, sessions les plus consommatrices. |
 | **MCP** | Tableaux « Serveurs » et « Outils » : appels, p95, erreurs dures et douces, tokens, octets envoyés au modèle, définitions, outils utilisés sur outils chargés, appels lancés depuis un script. « Conseils » avec gain estimé. |
 | **Répétitions** | Motifs classés par gain estimé, avec leurs étapes (mécaniques ou de jugement). Bouton « Générer un brouillon » : skill, outil MCP ou extrait de CLAUDE.md / AGENTS.md, écrit sous `<home>/exports/proposals`. Rien n'est installé ni activé. |
-| **Santé** | Collecteur, collecte par client, lecture du store, analyse en arrière-plan, stockage, flux en direct, agrégats, versions. Avancement du premier rattrapage. Réglages invalides signalés ici. |
+| **Santé** | Collecteur, collecte par client, lecture du store, analyse en arrière-plan, stockage, flux en direct, agrégats, versions. Avancement du premier rattrapage. Réglages ignorés signalés ici : `config.json` illisible, valeurs `collector.*` ou `console.*` invalides. |
 | **Chat** | Consulter Codex ou Claude sur une session ou un projet. Vous choisissez le contexte (sections, appels récents, budget en caractères) ; « Préparer le contexte » montre le JSON exact avant l'envoi. Consultation seule, sans outil d'exécution. |
 | **Carte** | Carte AgentTrail du projet : plan, composants, fichiers touchés. Demande Node.js 20+. Son état vit sous `<home>/console`, jamais dans le projet. |
 
@@ -146,7 +146,7 @@ Détails : [docs/detectors.md](docs/detectors.md#estimations-et-classement) et [
 ## Confidentialité
 
 - **Local** : collecte, analyse et console restent sur la machine. La console n'écoute que sur 127.0.0.1.
-- **Lecture seule** : rien n'est jamais écrit dans les projets observés, ni dans `~/.claude` ou `~/.codex`. Tout l'état est sous `~/.agentwatch`.
+- **Lecture seule** : rien n'est jamais écrit dans les projets observés, ni dans `~/.claude` ou `~/.codex`, sauf les entrées de hooks (et leur sauvegarde `.bak-agentwatch-*`) quand vous lancez vous-même `configure --apply`. Tout l'état est sous `~/.agentwatch`.
 - **Pas de texte conservé** : des transcripts et rollouts, seuls des nombres, des identifiants et des empreintes HMAC locales sont gardés. Les prompts de délégation (Agent) ne laissent qu'une empreinte et des longueurs. Les motifs répétés sont reconnus par empreintes, sans texte.
 - **Chat** : poser une question envoie au fournisseur choisi (Codex ou Claude) le message et le contexte que vous avez prévisualisé.
 - **Exports détaillés** : `inspect` et les brouillons peuvent contenir du texte en clair. Relisez-les avant de les partager ; le masquage des secrets est heuristique.
@@ -170,7 +170,7 @@ agentwatch doctor
 | Collecteur `busy` | Un import ponctuel (avant un rapport) tient le verrou : attendre la fin. |
 | Client `stale` | Le client a été actif mais aucun événement récent : vérifier que le collecteur tourne. |
 | Client `partial` | Hooks installés pour un seul projet et transcripts non lus : `agentwatch start`, ou hooks en portée `user`. |
-| Client `off` | Rien n'est collecté pour ce client : `agentwatch start`. |
+| Client `off` | Ni hooks ni lecture des journaux pour ce client (`transcripts.auto_import` ou `rollouts.auto_import` désactivé, source retirée de `collector.sources`) : réactiver dans `config.json`, puis `agentwatch start`. |
 | « Le port 5330 n'est pas disponible » | Un autre programme l'utilise. Le message propose le port libre suivant : `agentwatch start --port 5331`. |
 | Le disque se remplit | `prune` est toujours manuel. Lancez d'abord `agentwatch prune --dry-run` : sur un vrai historique, 30 jours de rétention suppriment souvent la plupart des sessions. Augmentez `retention_days` si besoin. |
 

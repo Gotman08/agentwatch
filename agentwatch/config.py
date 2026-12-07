@@ -147,6 +147,12 @@ def load_config(home: str | os.PathLike[str]) -> dict[str, Any]:
         if not isinstance(raw, dict):
             raise ValueError("config.json doit contenir un objet JSON")
         cfg = _deep_merge(cfg, raw)
+        # * Ancienne cle de premier niveau : reprise tant que la nouvelle (console.analysis_event_limit) n'est pas
+        #   ecrite dans le fichier ; sinon la valeur par defaut de `console` la masquerait.
+        legacy = raw.get("console_analysis_event_limit")
+        user_console = raw.get("console") if isinstance(raw.get("console"), dict) else {}
+        if legacy is not None and "analysis_event_limit" not in user_console and isinstance(cfg.get("console"), dict):
+            cfg["console"]["analysis_event_limit"] = legacy
     except (OSError, ValueError) as exc:  # ! Ne jamais lever depuis un hook
         cfg["_config_warnings"].append(f"config.json ignore : {type(exc).__name__}: {exc}")
     cfg["_config_warnings"] = config_warnings(cfg)

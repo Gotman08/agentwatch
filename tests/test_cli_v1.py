@@ -67,7 +67,7 @@ class CliV1Tests(unittest.TestCase):
         kw = run.call_args.kwargs
         self.assertEqual((kw["port"], kw["open_browser"], kw["with_collector"]), (5330, True, True))
         self.assertEqual(Path(kw["home"]), self.home)
-        self.assertIn("Premier lancement", out)
+        self.assertIn("Premier lancement", kw["notice"])     # * affiche par la console, apres son adresse
 
     def test_start_and_console_flags(self) -> None:
         with mock.patch("agentwatch.console.server.run_console", return_value=0) as run:

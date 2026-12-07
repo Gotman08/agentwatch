@@ -926,7 +926,7 @@ def mine_patterns(shapes_iter: Iterable[dict[str, Any]], min_sessions: int = 3,
 def collect_shapes(store: Any, cfg: dict[str, Any], *, client: str | None = None, project: str | None = None,
                    since_ns: int | None = None) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Formes de chaque session du magasin dans la fenetre (dernier evenement apres `since_ns`), filtrees."""
-    from agentwatch.core.session import load_session
+    from agentwatch.core.session import load_session, project_matches
     rows: list[dict[str, Any]] = []
     skipped = {"client_filter": 0, "empty": 0, "out_of_window": 0, "project_filter": 0}
     from agentwatch.collector import session_index as SI
@@ -944,7 +944,7 @@ def collect_shapes(store: Any, cfg: dict[str, Any], *, client: str | None = None
             skipped["empty"] += 1
         elif since_ns is not None and (view.last_ns or 0) < since_ns:
             skipped["out_of_window"] += 1
-        elif project and project.lower() not in (view.project_dir or "").replace("\\", "/").lower():
+        elif not project_matches(project, view.project_dir):
             skipped["project_filter"] += 1
         else:
             rows.append(session_shapes(view, cfg))

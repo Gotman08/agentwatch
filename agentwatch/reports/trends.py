@@ -21,7 +21,7 @@ from agentwatch import __version__
 from agentwatch.collector.store import EventStore
 from agentwatch.config import config_warnings
 from agentwatch.core import schema as S
-from agentwatch.core.session import load_session
+from agentwatch.core.session import load_session, project_matches
 from agentwatch.detectors import run_detectors
 from agentwatch.detectors.base import Finding, cost_tokens, finding_cost_union, observed_cost
 from agentwatch.reports.proposals import mine_patterns, pattern_lines, session_shapes
@@ -145,7 +145,7 @@ def _collect_sessions(store: EventStore, cfg: dict[str, Any], client: str | None
         if since_ns is not None and (view.last_ns or 0) < since_ns:
             skipped["out_of_window"] += 1
             continue
-        if project and project.lower() not in (view.project_dir or "").replace("\\", "/").lower():
+        if not project_matches(project, view.project_dir):
             skipped["project_filter"] += 1
             continue
         if importer is not None:
