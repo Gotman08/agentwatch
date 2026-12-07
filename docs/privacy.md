@@ -5,13 +5,21 @@
 - La collecte et les analyses passives restent locales. La console propose aussi un chat
   explicite : le contexte choisi est transmis au fournisseur selectionne lors de l'envoi
   (voir la section Console ci-dessous).
+- Tout l'etat vit sous le dossier de donnees (`~/.agentwatch` par defaut). Rien n'est jamais
+  ecrit dans les projets observes, ni dans `~/.claude` ou `~/.codex`, sauf les entrees de hooks
+  quand vous lancez `configure --apply` (avec sauvegarde).
 - Liste de champs autorises : seuls les parametres enumeres par outil sont conserves en
   clair (voir `docs/events.md`). Les autres cles ne sont gardees que sous forme
   `nom + empreinte de la valeur`.
 - Jamais conserves par defaut : prompts (seule la longueur), reponses du modele, contenus
   de fichiers lus ou ecrits (seules longueur et empreinte), sorties de commandes, variables
   d'environnement. `transcript_path` (Claude Code) est conserve masque par `~` : il ne sert
-  qu'a retrouver le transcript pour `import-transcripts`.
+  qu'a retrouver le transcript a lire.
+- Consigne d'une delegation a un sous-agent (outil Agent/Task) : seulement une empreinte HMAC
+  (`params.prompt_fp`, texte aux espaces normalises) et des longueurs (`prompt_chars`,
+  `description_chars`). Elle sert a reconnaitre une meme delegation d'une session a l'autre.
+- Notifications et demandes de permission (hooks Claude Code) : type, longueurs, outil et
+  empreinte de l'entree ; jamais le message.
 - Les extraits de sortie (`detailed_excerpts`) sont bornes (`detailed_excerpt_chars`) et
   desactives par defaut ; ils passent aussi par le masquage.
 
@@ -54,20 +62,22 @@ rapports avant de les partager.
 `mask_home_dir` (defaut : vrai) remplace le prefixe du dossier utilisateur par `~` dans
 les chemins conserves. Les chemins relatifs au projet sont stockes relatifs.
 
-## Console par projet et chat explicite
+## Console et chat explicite
 
-La console conserve les observations attribuees dans le `.agentwatch/` de la racine du
-travail, exclu de Git. Ces copies reprennent les empreintes deja calculees par le collecteur
-source ; elles ne les recalculent pas avec une nouvelle cle. Le registre central conserve
-les racines et les references de lecture/attribution, pas les observations des projets.
+La console garde son etat sous `<home>/console/` (base `console.sqlite3`, etat des cartes
+sous `projects/<cle>/map`), jamais dans un dossier de projet. Les observations y sont des
+copies du store, deja masquees : les empreintes ne sont pas recalculees. Elle n'ecoute que
+sur 127.0.0.1 (en-tete Host limite a `127.0.0.1` et `localhost`, cookie de session, CSP).
+Les anciens dossiers `<racine>/.agentwatch/` et `~/.agentwatch-console` de la console par
+projet ne sont plus lus ; ils peuvent etre supprimes a la main.
 
-Sur **Lire et conserver la sortie**, la source native est relue en lecture seule et son
-identite est verifiee. Un extrait borne, avec ses motifs connus de secrets masques, est
-conserve dans la base du projet. Ce stockage explicite est distinct de la collecte
-normalisee qui ne conserve pas les sorties par defaut.
+Relire la sortie d'un appel (detail d'un appel, "capture output") : la source native est
+relue en lecture seule et son identite est verifiee. Un extrait borne, avec ses motifs connus
+de secrets masques, est conserve dans la base de la console. Ce stockage explicite est
+distinct de la collecte normalisee qui ne conserve pas les sorties par defaut.
 
-Le **Chat** conserve les messages saisis, les reponses et le contexte exact joint dans ce
-meme projet. Le contexte peut contenir le plan, les observations, les rapports, les appels
+Le **Chat** conserve les messages saisis, les reponses et le contexte exact joint, dans la
+base de la console, rattaches au projet. Le contexte peut contenir le plan, les observations, les rapports, les appels
 et les extraits choisis. Sa previsualisation indique les sections, reductions et omissions.
 Il est transmis au fournisseur Codex ou Claude choisi, via sa CLI et son authentification
 existantes, uniquement lors de l'envoi. Le prompt n'est pas ecrit dans le journal du serveur.
@@ -80,13 +90,19 @@ Voir [le fonctionnement et les bornes de la console](console.md).
 
 ## Journaux natifs des clients
 
-- Transcripts Claude Code (collecte d'usage) : lus par `agentwatch import-transcripts` ou si
-  `transcripts.auto_import` est vrai, a l'analyse, jamais par le hook. Seuls des nombres et
-  des identifiants en sont extraits (usage par requete, `requestId`, `tool_use_id`,
-  horodatage, modele) ; ni prompt, ni reponse, ni resultat d'outil. Le fichier n'est jamais
-  modifie ni copie.
-- Rollouts Codex : lus par `agentwatch import-rollouts` et, par defaut, avant `sessions`,
-  `report` et `trends` (`rollouts.auto_import`), jamais par le hook, en lecture seule. Chaque
+- Transcripts Claude Code : lus en continu par le collecteur (`agentwatch start`), par
+  `import-transcripts` et par le rattrapage avant les commandes (`transcripts.auto_import`),
+  jamais par le hook, en lecture seule. Toute la session en est tiree (appels, tours,
+  compactions, sous-agents, usage par requete), mais chaque appel passe par l'adaptateur et le
+  masquage du hook : memes champs conserves qu'un evenement de hook. Messages et invites :
+  role, longueurs, empreintes HMAC des paragraphes et signatures MinHash (comme pour les
+  rollouts ci-dessous), jamais le texte. Inventaire du contexte (definitions d'outils, outils
+  differes, liste des skills) : nombres, tailles et empreinte des noms. L'etat de lecture
+  (`<home>/import/claude-transcripts*`) ne garde aucun texte : l'entree d'un appel encore ouvert
+  est relue dans le transcript au passage suivant. Le fichier n'est jamais modifie ni copie.
+- Rollouts Codex (`.jsonl` et `.jsonl.zst`) : lus en continu par le collecteur, par
+  `agentwatch import-rollouts` et, par defaut, avant `sessions`, `report`, `trends` et `compare`
+  (`rollouts.auto_import`), jamais par le hook, en lecture seule. Chaque
   action passe par l'adaptateur et le masquage du hook : memes champs conserves qu'un evenement
   de hook (commande normalisee et masquee, parametres de la liste blanche, resume d'erreur borne
   et masque, empreintes). Ni prompt, ni reponse, ni raisonnement, ni code `exec`, ni sortie
@@ -120,6 +136,19 @@ Voir [le fonctionnement et les bornes de la console](console.md).
 - Sante de la collecte : seules les dates de modification des transcripts Claude Code et
   des rollouts Codex sont lues (jamais leur contenu) pour reperer un client actif sans
   evenement recu.
+
+- Taches repetitives (`agentwatch proposals`, page Repetitions) : les motifs sont reconnus par
+  empreintes courtes et signatures MinHash, sans texte. Les commandes y sont libellees
+  `<programmes> #<empreinte>`. Les brouillons generes (`--draft`, bouton de la console) sont des
+  fichiers locaux sous `<home>/exports/proposals` : a relire avant usage ou partage.
+
+## Hooks en arriere-plan
+
+Par defaut, les hooks Claude Code sont installes en arriere-plan (`"async": true`) : Claude Code
+ne les attend pas. Les donnees collectees sont les memes qu'en mode bloquant. Stop et SessionEnd
+restent bloquants, parce qu'en mode non interactif (`-p`) Claude Code tue a la fermeture les hooks
+d'arriere-plan encore actifs. Un chien de garde termine tout hook apres 60 s. `--blocking-hooks`
+rend tous les hooks bloquants. Les hooks sont optionnels : la lecture des transcripts suffit.
 
 ## Donnees collectees = donnees non fiables
 

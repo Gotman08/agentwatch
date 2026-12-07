@@ -1,175 +1,235 @@
-# Console AgentWatch par projet
+# Console AgentWatch
 
-La console utilise AgentTrail **Map**, repris sous licence MIT a la revision
-`e4ba2daa270abd7ecb51565bbfb12386f47ea418`. Elle possede sa selection de projet,
-son historique, ses analyses, sa chronologie et son chat. Le renderer et la licence
-d'origine sont livres dans `agentwatch/console/vendor/agenttrail/`.
+Une seule console locale pour tous les projets et les deux clients (Claude Code, Codex). Elle lit le store du
+collecteur, analyse chaque session en arriere-plan et se met a jour en direct. Elle n'ecrit jamais dans un dossier de
+projet observe.
 
-## Demarrer et choisir le dossier
+## Demarrer
 
-```powershell
-python -m agentwatch console
+```bash
+python -m agentwatch            # ou : agentwatch start
 ```
 
-La page locale est `http://127.0.0.1:5330/`. Choisir le dossier racine du travail,
-avec le champ de chemin ou le navigateur de dossiers. Le bouton **+** ajoute un autre
-projet. Les projets enregistres restent suivis lorsque l'on change la vue ou le projet actif.
-Un dossier sans depot Git fonctionne aussi. Deux racines imbriquees sont distinctes :
-une observation explicite est attribuee a la racine enregistree la plus precise.
+Collecteur continu + console sur `http://127.0.0.1:5330/`, puis ouverture du navigateur.
 
-```powershell
-python -m agentwatch --home C:\Observations\AgentWatch console --project-dir C:\Projets\Exemple --state-dir C:\Etat\Console --port 5330
-```
+| Option | Effet |
+|---|---|
+| `--port N` | Port local (defaut 5330, 127.0.0.1 seulement). |
+| `--no-browser` | Ne pas ouvrir le navigateur. |
+| `--no-collector` | Console seule : lit le store sans lancer le collecteur. |
+| `--home D` (option globale) | Dossier de donnees (defaut `$AGENTWATCH_HOME` ou `~/.agentwatch`). |
 
-`--home` designe le stockage **source** du collecteur AgentWatch existant. La console le
-lit sans compaction, sans modification et sans rejouer de commande. Elle lit aussi les
-observations normalisees presentes dans le `.agentwatch` d'un projet. Elle ne configure
-pas de hooks automatiquement. Le suivi natif reste soumis a la configuration et a
-l'intervalle du collecteur existant ; son etat est visible dans le bouton de suivi.
+`agentwatch console` est l'ancien nom de `start`. Ses anciennes options `--state-dir` et `--project-dir` sont
+acceptees mais sans effet. `examples/console.ps1` lance la console au premier plan sous Windows.
 
-`examples/console.ps1` fournit le meme lancement au premier plan sous Windows.
-L'arret par Ctrl+C termine les observateurs Map et les reponses de chat appartenant
-a cette console. Le collecteur preexistant reste independant.
+Codes de sortie :
 
-## Stockage et attribution
+- `0` : arret propre (Ctrl+C, `agentwatch stop` ou `POST /api/shutdown`), ou console de ce dossier deja lancee (sur
+  son port, enregistre dans `<home>/console/console.json`) : elle est simplement
+  ouverte dans le navigateur ;
+- `2` : port occupe (le message dit qui l'occupe et propose le port libre suivant, a passer avec `--port`), ou une
+  autre console tient deja ce dossier de donnees.
 
-Chaque racine possede :
+Le collecteur integre redemarre 30 s apres un echec. Ses etats, visibles sur la page Sante : running, standby,
+starting, stopped, disabled.
 
-- `.agentwatch/history.sqlite3` : observations dedupliquees, appels correles, sessions,
-  analyses, changements de fichiers, extraits natifs conserves et conversations ;
-- `.agentwatch/reports/` : derniers rapports de session Markdown/JSON et instantanes
-  de tendances/comparaisons, relisibles dans Analyses apres redemarrage ;
-- `.agentwatch/file-events.jsonl` : journal des notifications de fichiers du watcher Map,
-  y compris les rafales depassant son apercu de douze fichiers ;
-- `.agentwatch/map-state.json` et `map.log` : etat et diagnostic de l'observateur ;
-- `.agentwatch/feedback.json` : avis pertinents/faux positifs, compatibles avec AgentWatch.
+## Etat sous `<home>/console`
 
-Le dossier est exclu via `git info/exclude`, y compris pour les worktrees. Aucun fichier
-de configuration suivi par Git n'est reecrit. Pour un depot sans Git, aucune exclusion
-n'est necessaire. Le dossier d'etat central conserve seulement la liste des racines et
-des references de lecture/attribution, pas les traces ou les conversations des projets.
-Un verrou empeche deux consoles de consommer simultanement les memes curseurs.
+| Element | Contenu |
+|---|---|
+| `console/console.sqlite3` | Base unique (WAL, schema version 3) : observations copiees du store et dedoublonnees par `event_id` (compressees), appels, agents, requetes, resultats d'analyse par session, agregats, contextes et conversations du chat, sorties relues. |
+| `console/projects/<cle>/map` | Etat, journal et log de la carte AgentTrail d'un projet. |
+| `console/console.json` | Processus et port de la console en marche (ecrit au demarrage, retire a l'arret) : `agentwatch start` et `agentwatch stop` la retrouvent sur son port. |
+| `exports/proposals/` | Brouillons generes depuis la page Repetitions (un dossier neuf par brouillon). |
 
-Le routage utilise le workdir/projectPath explicite, puis le cwd, la cible ou le project_dir.
-Une fin d'appel revient au dossier de son debut. Une session native dont le cwd est
-ailleurs peut fournir un workdir explicite : les appels suivants sans dossier exploitable
-sont alors attribues a ce workdir **a la date de l'observation**. Ce cas porte la mention
-`inferred_session_workdir` dans les preuves ; le cwd original est conserve. Une observation
-qui ne peut pas etre attribuee reste non attribuee, jamais rattachee au projet affiche.
+Les projets sont deduits du dossier de travail de chaque session (`project_dir`, sinon `cwd`), sans registre de
+racines. Une session sans dossier va dans "Sans projet".
 
-Le bouton de suivi permet **Arreter ce suivi** : il retire la racine de la console et
-arrete son observateur. Toutes les donnees du `.agentwatch` restent dans ce dossier.
-Ajouter de nouveau la meme racine retrouve l'historique. Il n'y a pas de purge automatique.
-Au demarrage, une racine temporairement indisponible est signalee dans le suivi et reste enregistree,
-meme si un autre projet est ajoute pendant son absence.
+Une session supprimee du store (`agentwatch prune`, purge manuelle) disparait de la console au rescan complet suivant
+(toutes les 60 s).
 
-## Map, MCP, Timeline et Analyses
+**Migration depuis la console par projet.** Les anciens dossiers `<racine>/.agentwatch/` et `~/.agentwatch-console`
+ne sont plus lus. Les observations sont relues depuis le store. En revanche, les avis, conversations et changements de
+fichiers enregistres par racine ne sont pas repris. Ces dossiers peuvent etre supprimes a la main.
 
-Map associe le `PLAN.md` du projet aux changements observes et presente les derniers
-appels ainsi que les MCP utilises. Les APIs de setup, hooks, lancement d'agents et
-decouverte de projets voisins du fork Map sont desactivees. Sans `PLAN.md`, l'arbre et
-les appels restent disponibles. Aucun plan ou fichier AGENTS/CLAUDE n'est genere au demarrage.
+Au premier demarrage d'une nouvelle version de l'analyse (`WORKER_VERSION` 5), toutes les sessions sont recalculees
+en arriere-plan.
 
-La page **MCP** presente tous les serveurs et outils observes dans la racine, avec
-filtrage par periode, session, client, resultat, serveur et texte. Elle donne le nombre
-d'appels, les resultats, le temps outils, la mediane, le P95, les tailles de sortie,
-les troncatures et la couverture des mesures. La mediane est calculee exactement ;
-le P95 utilise le rang `ceil(0.95*n)` des durees fiables observees, erreurs incluses.
-Les quantiles d'un serveur sont calcules sur ses appels, pas a partir des quantiles
-de ses outils. Le taux d'echec utilise seulement les reussites et echecs connus ;
-les appels ouverts ou de statut inconnu restent distincts. Une absence de mesure
-ne devient pas un zero. Les cartes et la liste sont actualisees lorsque l'analyse
-avance ; les outils sont affiches par groupes de 50, avec tri et export JSON de la
-selection. **Appels** ouvre la timeline sur le serveur et l'outil exacts.
-Les appels sans horaire sont conserves et comptes, mais ne fixent pas les bornes
-de la timeline. Ils ne sont pas artificiellement places a l'epoque Unix (1970).
+## Pages
 
-Timeline filtre par session, client, resultat, MCP, outil exact, texte et dates. Le pas peut aller
-d'une seconde a une semaine. Lire/Pause et la vitesse rejouent les intervalles : **Cet
-intervalle** montre les appels qui le traversent, **Cumul depuis le debut** montre
-l'accumulation. Le curseur et **Tous les appels** permettent de revenir a la plage complete.
-Une duree conserve sa source ; la taille de sortie est en octets, pas en tokens.
+Navigation : Accueil, Sessions, Tokens, MCP, Repetitions, Sante, Chat, Carte. Accueil, Tokens et MCP ont un selecteur
+de portee : periode (aujourd'hui, 7 j, 30 j, tout ; 30 j par defaut dans l'interface) et projet.
 
-**Suivre en direct** transforme la plage affichee en une fenetre glissante de meme
-duree, actualisee toutes les trois secondes tant que l'onglet est visible. Elle
-conserve les filtres et indique l'heure du dernier calcul. Les observations restent
-soumises au delai du collecteur et de l'analyse. Choisir un intervalle, lancer la
-lecture, changer de page ou arreter le direct fige la selection pour l'inspection.
-Ouvrir un detail arrete le direct pour figer ses preuves. Une reponse de requete
-ancienne ne peut pas remplacer les filtres plus recents ou les donnees d'une autre racine.
-Le calcul de la timeline lit les colonnes utiles en flux et calcule l'union de temps
-sans conserver une liste d'intervalles par appel ; ses structures Python sont bornees
-par le nombre de cases. Le tri et l'extraction des colonnes restent executes par SQLite.
+**Accueil**
 
-Le **temps actif** est l'union des intervalles observes. Le **temps outils** est leur
-somme et peut etre plus grand a cause du parallelisme. Les appels ouverts, les durees
-inconnues et les horaires juges non fiables ne sont pas transformes en temps mesure.
-Le detail expose les observations et la provenance. **Lire et conserver la sortie**
-relit un extrait de la source native verifiee, masque les motifs de secrets connus, puis
-l'enregistre dans ce projet ; aucune commande historique n'est executee.
+- Cartes : "Tokens non caches + sortie", "Cout estime", "Gain possible estime", sessions, appels d'outils, erreurs.
+- "Ce qui consomme le plus" : par famille d'outils, serveur MCP, agent et modele.
+- "Gains possibles" (signalements et taches repetees) et "Sessions en direct".
+- Bandeau de sante quand la collecte d'un client n'est pas a jour.
 
-Analyses reprend les calculs AgentWatch : detecteurs A-G, statistiques, agents,
-couverture, echanges/contexte, graphe observe, remplacements sous conditions, tendances
-et comparaisons. Les avis peuvent etre marques pertinents ou faux positifs, puis effaces.
-Les exports de session sont complets pour la revision analysee. L'export d'une tendance
-ou comparaison correspond au resultat choisi. Un rapport en cours de recalcul est signale.
+**Sessions**
 
-## Chat et contexte
+- Recherche et filtres : projet, client, periode, en direct. Pagination par curseur.
+- Colonnes : Session, Client, Debut, Duree, Appels, Tokens, Erreurs, Gain possible, Etat.
 
-Choisir Codex ou Claude et, si souhaite, un modele accepte par la CLI installee.
-La connexion est celle de la CLI du fournisseur. La detection de l'executable ne prouve
-pas que son authentification est valide ; une erreur de connexion est affichee et conservee.
+**Detail d'une session**
 
-Le chat fonctionne en consultation : repertoire d'execution neutre, outils de shell,
-MCP, hooks et personnalisations de projet desactives. Codex utilise le sandbox read-only
-avec la configuration utilisateur ignoree ; Claude utilise safe-mode et une liste
-d'outils vide. Les traces sont traitees comme des preuves, pas comme des instructions.
+- Cartes : tokens, cout, gain possible, duree, appels, agents.
+- Boutons : "Discuter de cette session", "Recalculer", telechargement JSON et Markdown.
+- "Chronologie" : Gantt sur canvas, une ligne par agent. Appels colores par categorie (Lecture, Recherche, Liste,
+  Modification, Ecriture, Shell, MCP, Sous-agent, Web, Autre, Inconnu), echecs marques, requetes du modele dans une
+  bande. Zoom jusqu'a 100 ms (molette), deplacement par glisser, double-clic pour revenir.
+- "Agents et sous-agents" : arbre de delegation.
+- "Ou part le temps" : par ligne, budget Modele / Outils / Attente / Echecs / Avant execution / Inactif.
+- "Tokens" : non caches, sortie, lecture et ecriture du cache, cout, taux de lecture du cache ; par famille, MCP,
+  modele et agent ; "Sorties les plus relues" ; reconstructions du cache.
+- "Gains possibles" : une carte par signalement (confiance, proposition, contre-indications, preuves, methode).
+  Boutons Utile, Faux positif, Effacer l'avis.
+- "Appels" : tableau filtrable (texte, agent, outil, MCP, statut, modele, ordre, fenetre visible du Gantt), detail
+  d'un appel, et relecture de sa sortie depuis le journal natif (masquee, gardee sous `<home>/console`).
+- Si la session depasse la limite d'analyse, une note l'indique : "Analyse limitee aux N derniers evenements...".
 
-Choisir les sections de contexte, la plage et le nombre d'appels. Depuis Analyses, la
-session affichee sert de perimetre ; depuis Timeline, les filtres de la page sont repris.
-Depuis MCP, les filtres de la selection peuvent aussi etre repris. La section MCP du
-contexte joint contient les mesures et leur methode sur ce perimetre ; la synthese
-generale conserve explicitement son perimetre de projet entier. Au plus 100 serveurs
-et 100 outils sont joints dans cette section, avec les omissions indiquees.
-**Preparer le contexte** montre le JSON exact, le budget, les omissions et son empreinte.
-Envoyer conserve cet instantane immuable avec le message. **Voir le contexte** sur un
-ancien message retrouve ce qui a ete transmis a ce moment-la, meme si de nouvelles
-observations sont arrivees. Les conversations precedentes du meme projet peuvent etre reprises.
+**Tokens**
 
-Les sorties natives ne sont jointes que si elles ont ete conservees et si leur section
-est selectionnee. Le masque protege des motifs connus de secrets ; il ne garantit pas
-la detection de toute information sensible. Le contexte choisi est transmis au fournisseur
-uniquement lors de l'envoi. Aucun agent n'est autorise a agir dans le dossier depuis ce chat.
+- Cartes : Tokens non caches + sortie, Entree lue en cache, Ecriture en cache, Lecture du cache, Cout estime,
+  Sessions mesurees.
+- Repartitions, "Sorties les plus relues", "Cache", "Sessions les plus consommatrices".
 
-## Bornes visibles et interpretation
+**MCP**
 
-- Les observations attribuees sont conservees sans limite de retention. Le backfill est
-  incremental, avec une passe prioritaire pour les arrivees recentes. Un historique volumineux
-  peut prendre du temps ; les analyses indiquent leur revision et leur perimetre.
-- L'analyse d'une session utilise par defaut les 50 000 dernieres observations. Le rapport
-  annonce le nombre conserve, analyse et la troncature. Ce plafond peut etre configure dans
-  `.agentwatch/config.json` avec `console_analysis_event_limit` ; augmenter le plafond augmente
-  le cout des detecteurs. Le stockage brut reste disponible pour une analyse ulterieure.
-- La timeline contient au plus 720 intervalles ; une plage trop grande exige un pas plus
-  large. Les appels sont pages, avec un curseur stable. Les selecteurs de session affichent
-  les 500 plus recentes ; les autres restent en stockage.
-- Les tendances examinent par defaut les 100 sessions recentes, jusqu'a 1 000 sur choix.
-  Les 100 instantanes historiques les plus recents sont proposes dans le selecteur ; tous
-  les fichiers de resultats restent dans reports. Les arbres structures affichent 120
-  elements par niveau et signalent cette borne ; le JSON permet de lire le reste.
-- La carte affiche un arbre borne a 4 000 fichiers et huit niveaux. Les notifications
-  de fichiers reposent sur le watcher du systeme, qui peut fusionner des ecritures. Elles
-  ne constituent pas un historique du contenu ou des diffs. Le mode du watcher est expose
-  dans ses donnees ; sur une plateforme sans watcher recursif, le suivi se limite au plan.
-- La relecture d'une sortie est bornee a 20 000 caracteres dans l'interface ; l'API permet
-  jusqu'a 200 000. Le resultat annonce sa completude et sa source. Un journal deplace ou
-  une identite qui ne correspond plus produit une erreur explicite. Le contexte joint
-  possede lui aussi un budget et une estimation de tokens, jamais une mesure de facturation.
-- Les tokens natifs sont des releves de session. Pour une session traversant plusieurs
-  racines, ils ne deviennent pas un cout mesure par projet. Les comparaisons descriptives
-  et les scenarios de remplacement ne prouvent pas un gain causal.
+- Tableaux "Serveurs" et "Outils" : Appels, p95, Erreurs dures / douces, Tokens, Octets vers le modele, Definitions,
+  Utilises / charges, En script.
+- "Conseils" avec gain estime : serveur inutilise, definitions lourdes, appels lents, contrat d'erreur, pagination,
+  sorties trop grosses.
 
-La verification comprend des tests de routage, deduplication/reprise, ecritures concurrentes,
-durations paralleles, pagination, contexte immuable, sorties natives, isolation HTTP et
-deux vrais observateurs Node. Un passage sur ces scenarios ne prouve pas les performances
-d'un depot arbitrairement grand ou l'acceptation de l'interface par son proprietaire.
+**Repetitions**
+
+- Cartes : Motifs, Gain possible estime, Etapes mecaniques.
+- "Motifs classes par gain estime", avec leurs etapes.
+- Bouton "Generer un brouillon" : ecrit SKILL.md, mcp_tool.json et/ou un extrait CLAUDE.md / AGENTS.md dans un dossier
+  neuf sous `<home>/exports/proposals`. Brouillons a relire : rien n'est installe ni active.
+
+**Sante**
+
+- Panneaux : Collecteur, Collecte par client, Lecture du store, Analyse en arriere-plan, Stockage, Flux en direct,
+  Agregats, Versions.
+- Badges de collecte : ok "Collecte a jour", stale "En retard", partial "Partielle", off "Desactivee".
+- Avancement du rattrapage de l'historique au premier lancement.
+- Reglages `console.*` invalides : remplaces par leur valeur par defaut et signales ici.
+
+**Chat**
+
+- Consulter Codex ou Claude (CLI installees) sur une session ou un projet.
+- Choix du contexte : sections, appels recents, budget en caracteres. "Preparer le contexte" montre le JSON exact
+  avant l'envoi ; ce contexte est garde avec le message et relisible plus tard.
+- Contextes prepares supprimes apres 24 h, ou au-dela de 100.
+- Consultation seule : Codex en sandbox read-only avec la configuration utilisateur ignoree ; Claude en safe-mode avec
+  une liste d'outils vide. Les traces sont traitees comme des preuves, pas comme des instructions.
+
+**Carte**
+
+- Carte AgentTrail du projet (plan, composants, fichiers touches), lancee a la demande. Node.js 20+ requis.
+- Renderer repris sous licence MIT a la revision `e4ba2daa270abd7ecb51565bbfb12386f47ea418`, livre dans
+  `agentwatch/console/vendor/agenttrail/`.
+- La carte observe le dossier du projet sans y ecrire : son etat vit sous `<home>/console/projects/<cle>/map`. Si ce
+  dossier d'etat tombait dans le projet, la carte est refusee avec un message.
+
+## Mises a jour en direct
+
+Le navigateur ouvre un flux Server-Sent Events (`/api/stream`) et se reconnecte seul, avec un delai croissant.
+
+| Evenement | Sens |
+|---|---|
+| `hello` | Connexion etablie, avec l'etat de sante. |
+| `session` | Une session a change (lecture ou analyse). |
+| `sessions` | Beaucoup de sessions ont change : une liste d'identifiants (au plus 50). |
+| `health` | L'etat de sante a change. Pousse seulement si au moins un client est connecte. |
+| `resync` | Des evenements ont ete perdus (client lent, reconnexion) : la page recharge ses donnees. |
+
+Un commentaire de battement part toutes les 15 s. Au plus 16 flux ouverts a la fois.
+
+Rythme des mises a jour :
+
+- Une session est "en direct" si elle a recu un evenement depuis moins de 600 s (`console.live_window_s`).
+- Une session vivante est reanalysee au plus toutes les 2 s sous 2 000 appels, 10 s de 2 000 a 10 000, 30 s au-dela
+  (`console.intervals_s`, `console.size_thresholds`). Une session inactive est analysee une fois, quand sa lecture
+  n'a pas bouge depuis 2 s (`console.settle_s`).
+- La session ouverte dans l'interface passe en premier pendant 60 s (`console.focus_s`). Une seconde boucle d'analyse
+  traite les petites sessions pendant qu'une grosse est en cours.
+- Agregats recalcules au plus toutes les 5 s (Accueil), 10 s (Tokens), 15 s (MCP), 60 s (Repetitions). Une portee
+  (projet, periode) non consultee depuis 6 h est retiree du cache.
+- Une erreur d'analyse ne fige pas une session : nouvel essai avec delai croissant de 5 s a 600 s
+  (`console.retry_base_s`, `console.retry_max_s`).
+
+## API locale
+
+Toutes les routes sont sur `127.0.0.1`. Les reponses sont en JSON sauf mention.
+
+Vues multi-sessions :
+
+| Route | Role |
+|---|---|
+| `GET /api/bootstrap` | Donnees de demarrage de l'interface. |
+| `GET /api/projects` | Projets deduits des sessions. |
+| `GET /api/health` | Sante (collecteur, clients, store, analyse). `?refresh=1` force le calcul ; sinon cache de 5 s. Ne liste plus les projets. |
+| `GET /api/stream` | Flux SSE (voir plus haut). |
+| `GET /api/overview`, `/api/tokens`, `/api/mcp` | Agregats. `?period=today\|7d\|30d\|all&project=`. Renvoient `stale`, `generation`, `duration_ms`. Projet inconnu : 404. |
+| `GET /api/repetitions` | Taches repetees entre sessions. |
+| `POST /api/repetitions/<cle>/draft` | Ecrire un brouillon sous `<home>/exports/proposals`. |
+
+Sessions :
+
+| Route | Role |
+|---|---|
+| `GET /api/sessions` | Liste. Filtres `project`, `client`, `text`, `period`, `live`, `ids` ; `limit` (200 au plus), `cursor`. |
+| `GET /api/sessions/<id>` | Detail d'une session (donne aussi la priorite d'analyse a cette session). |
+| `GET /api/sessions/<id>/calls` | Appels. Filtres `agent`, `tool`, `mcp`, `status` (`failure` = tous les echecs), `model`, `text`, `since_ns`, `until_ns`, `ids` (200 au plus) ; `limit` (500 au plus), `order`, `cursor`, `fields=lite`, `facets=1`. |
+| `GET /api/sessions/<id>/calls/<ref>` | Detail d'un appel. |
+| `GET /api/sessions/<id>/lanes` | Intervalles du Gantt. `since_ns`, `until_ns`, `limit` (20 000 au plus), `cursor`. |
+| `GET /api/sessions/<id>/findings/<fid>` | Detail d'un signalement. |
+| `POST /api/sessions/<id>/analyse` | Recalcul immediat, hors debounce. |
+
+Carte, chat et projet :
+
+| Route | Role |
+|---|---|
+| `GET /api/map?project=` | Disponibilite de la carte et sa raison si elle est refusee. |
+| `GET /p/<projet>/map` | Page de la carte. |
+| `POST /api/context` | Preparer un contexte de chat : `{session}` ou `{project}`. |
+| `POST /api/chat` | Envoyer un message avec un contexte prepare. |
+| `GET /api/projects/<p>/report/<sid>` | Rapport complet a telecharger. JSON envoye en flux par defaut ; `?format=md` pour le Markdown, refuse au-dela de 32 Mo de JSON. |
+| `GET /api/projects/<p>/conversations`, `/conversation/<id>`, `/message-context/<id>` | Conversations du chat et contexte exact d'un message. |
+| `POST /api/projects/<p>/source` | Relire la sortie d'un appel depuis le journal natif (20 000 caracteres par defaut, 200 000 au plus). |
+| `POST /api/projects/<p>/cancel` | Annuler une reponse de chat en cours. |
+| `POST /api/projects/<p>/feedback` | Marquer un signalement : pertinent, faux positif, ou effacer. |
+| `POST /api/shutdown` | Arreter la console. |
+| `GET /whoami` | Identite de la console (sert a reconnaitre une console deja lancee sur le port). |
+
+Retirees : `/api/aggregates` et l'ancienne API par racine.
+
+Securite : liaison sur 127.0.0.1 seulement, en-tete Host limite a `127.0.0.1` et `localhost`, cookie de session,
+politique CSP.
+
+## Limites
+
+- **Grosses sessions.** Au-dela de 2 000 appels, une session vivante se rafraichit toutes les 10 a 30 s, plus le
+  temps d'analyse (3,3 s mesurees a 5 300 appels, 9 s a 12 000). Les evenements de hooks et les sessions de moins de
+  2 000 appels apparaissent en 2,33 s au plus.
+- **Limite d'analyse.** L'analyse d'une session garde les 50 000 derniers evenements d'appel
+  (`console.analysis_event_limit`, minimum 100). Les marqueurs de session et les releves de tokens sont tous gardes.
+  L'ancienne cle `console_analysis_event_limit` (au premier niveau de config.json) est encore acceptee. Augmenter la
+  limite augmente le cout des detecteurs et la memoire.
+- **Taille.** La base de la console peut depasser la taille du store. Le detail d'une session de 14 000 appels peut
+  peser environ 3,1 Mo ; son rapport JSON complet, 113 Mo (d'ou le refus du Markdown au-dela de 32 Mo).
+- **Projets.** Des espaces de travail Codex imbriques (workers) apparaissent comme des projets distincts.
+- **Sous-agents.** Les sous-agents des workflows Claude sont souvent sans parent connu : ils apparaissent sans
+  rattachement dans l'arbre.
+- **Erreurs douces.** Le comptage des erreurs "douces" (sortie qui ressemble a une erreur) est une heuristique ; il
+  peut surestimer sur des outils qui lisent des journaux.
+- **Analyse partielle.** Une section d'analyse absente de cette version s'affiche "indisponible" ; le reste est
+  publie.
+- **Tokens.** Les tokens sont des releves du client. Chaque session appartient a un seul projet (son dossier de
+  travail) : ses tokens ne sont pas repartis entre plusieurs projets. Les couts et gains sont des estimations (voir
+  [detectors.md](detectors.md#estimations-et-classement)).
+- **Chat.** Le contexte choisi est envoye au fournisseur uniquement a l'envoi. Le masquage des secrets suit des motifs
+  connus et ne garantit pas de tout detecter.

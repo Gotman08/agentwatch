@@ -6,7 +6,7 @@ champ ajoute en 1.1, `content_fingerprint`, vaut alors `null`).
 
 | Champ | Type | Sens |
 |---|---|---|
-| `schema_version` | str | `"1.0"` |
+| `schema_version` | str | `"1.1"` |
 | `event_id` | str | 32 hex ; aleatoire pour un hook, derive du contenu pour un rejeu |
 | `source` | str | `hook`, `replay`, `import` |
 | `client` | str | `claude-code`, `codex` |
@@ -14,13 +14,13 @@ champ ajoute en 1.1, `content_fingerprint`, vaut alors `null`).
 | `model` | str/null | tel que fourni par le client (Codex : sur chaque evenement ; Claude Code : `SessionStart` seulement) |
 | `session_id`, `turn_id`, `agent_id`, `agent_type` | str/null | identifiants du client |
 | `call_id` | str/null | `tool_use_id` |
-| `phase` | str | `start`, `end`, `failure`, `interrupt`, `observation`, `usage` (usage de session importe : un marqueur, jamais un appel), `session_start`, `session_end`, `turn_start`, `turn_end`, `compact_start`, `compact_end`, `subagent_start`, `subagent_stop`, `message` (import de rollout : role, longueurs, empreintes ; jamais le texte), `activity` (import de rollout : fait de session sans appel ni message, `session_meta.kind` = `settings`, `subagent_activity`, `reasoning`, `compaction_item`, `realtime`, `quota` ; types, identifiants, tailles), `unknown` |
+| `phase` | str | `start`, `end`, `failure`, `interrupt`, `observation`, `usage` (usage de session importe : un marqueur, jamais un appel), `session_start`, `session_end`, `turn_start`, `turn_end`, `compact_start`, `compact_end`, `subagent_start`, `subagent_stop`, `context_inventory` (inventaire des definitions d'outils presentes dans le contexte : un marqueur, jamais un appel ; voir plus bas), `message` (import de rollout ou de transcript : role, longueurs, empreintes ; jamais le texte), `activity` (import de rollout : fait de session sans appel ni message, `session_meta.kind` = `settings`, `subagent_activity`, `reasoning`, `compaction_item`, `realtime`, `quota` ; hooks Claude Code : `notification`, `permission_request` ; types, identifiants, tailles), `unknown` |
 | `hook_event_name` | str | nom d'origine (`PreToolUse`, ...) |
 | `event_time` | str/null | horodatage fourni par le client (aucun des deux clients n'en fournit en V1) |
 | `received_time`, `received_time_ns` | str, int | horodatage de reception par le hook (base d'ordre) |
 | `tool_name` | str/null | nom d'origine |
 | `tool_category` | str | `read`, `search`, `list`, `edit`, `write`, `shell`, `mcp`, `agent`, `web`, `other`, `unknown` |
-| `mcp_server`, `mcp_tool` | str/null | pour `mcp__<serveur>__<outil>` |
+| `mcp_server`, `mcp_tool` | str/null | pour `mcp__<serveur>__<outil>`. La cle du serveur est toujours le prefixe du nom d'outil (ex. `plugin_data_amplitude`), seul connu des transcripts et de l'inventaire : une seule cle par serveur, quelle que soit la source. Le nom fourni par Claude Code 2.1.274+ (objet `mcp_server` du payload, ex. `plugin:data:amplitude`) est garde en preuve : `evidence.mcp_server_name`, `mcp_server_source`, `mcp_server_basis` = `payload.mcp_server` |
 | `project_dir`, `cwd` | str/null | dossier utilisateur remplace par `~` |
 | `target`, `target_kind` | str/null | cible normalisee : `path` (relative au projet), `command` (texte normalise, masque), `pattern`, `url` (sans requete), `mcp`, `patch`, `unknown` |
 | `params` | objet | parametres autorises (liste par outil) ; autres cles : `_fp` = empreinte courte de la valeur |
@@ -31,13 +31,13 @@ champ ajoute en 1.1, `content_fingerprint`, vaut alors `null`).
 | `error_signature`, `error_summary` | str/null | signature normalisee (nombres, chemins, hex remplaces) ; resume masque et borne |
 | `output_size_bytes`, `output_size_source` | int/null, str | taille du `tool_response` serialise tel que recu |
 | `output_truncated` | bool/null | si le client le signale, ou si stdin a ete tronque |
-| `duration_ms`, `duration_source` | int/null, str | `client`, `client_mcp_durationMs` ; la reconstruction entre hooks est faite a l'analyse |
+| `duration_ms`, `duration_source` | int/null, str | `client`, `client_mcp_durationMs`, `reconstructed_between_transcript_timestamps` (transcript Claude lu sans hook : ecart entre les horodatages des lignes) ; la reconstruction entre hooks est faite a l'analyse |
 | `resource_state` | {revision, source, freshness}/null | pour `Read` (Claude Code) : empreinte du contenu lu |
 | `result_paths` | liste/null | chemins retournes par un listage/recherche (borne) |
 | `usage` | objet/null | tokens rapportes par le client (Claude Code : reponse de l'outil `Agent`, portee `agent`, observe en 2.1.270), lus dans le transcript (`import-transcripts`, source `claude-code:transcript`, portee `call` ou `session`) ou importes (`import-usage`) ; jamais deduits |
-| `session_meta` | objet/null | `start_type`, `end_type`, `compact_type`, `transcript_path` (Claude Code, masque par `~`), ... |
+| `session_meta` | objet/null | `start_type`, `end_type`, `compact_type`, `transcript_path` (Claude Code, masque par `~`), `inventory` (marqueur `context_inventory`), ... ; cles ajoutees en 1.0.0 : voir plus bas |
 | `warnings` | liste | limites rencontrees pour cet evenement |
-| `evidence` | objet | `payload_keys`, `tool_response_keys`, `stdin_bytes`, `hook_ms`, indices (`error_hint`, `status_basis`, ...) |
+| `evidence` | objet | `payload_keys`, `tool_response_keys`, `stdin_bytes`, `hook_ms`, indices (`error_hint`, `status_basis`, ...), `import_source`, `source` (fichier, ligne), `inherited_from_parent` (historique recopie d'une session parente : hors des totaux) ; cles ajoutees en 1.0.0 : voir plus bas |
 
 ## Sous-agents (Claude Code)
 
@@ -65,13 +65,60 @@ Les detecteurs ne comparent jamais deux agents entre eux. La cle `duration_ms` d
 | Claude Code | UserPromptSubmit / Stop | turn_start / turn_end |
 | Claude Code | PreCompact / PostCompact | compact_start / compact_end |
 | Claude Code | SubagentStart / SubagentStop | subagent_start / subagent_stop |
+| Claude Code | Notification / PermissionRequest | activity (`session_meta.kind` = `notification` / `permission_request`) |
+| Claude Code | PermissionDenied (2.1.88+) | failure (statut `denied`) |
 | Codex | PreToolUse / PostToolUse | start / end |
 | Codex | SessionStart / SessionEnd | session_start / session_end |
 | Codex | UserPromptSubmit / Stop / Interrupt | turn_start / turn_end / interrupt |
 | Codex | PreCompact / PostCompact | compact_start / compact_end |
 | Codex | SubagentStart / SubagentStop | subagent_start / subagent_stop |
 
-Le contenu des prompts n'est jamais conserve (seulement `evidence.prompt_chars`).
+Le contenu des prompts n'est jamais conserve (seulement `evidence.prompt_chars`). La consigne d'une delegation
+(outil Agent/Task) ne laisse qu'une empreinte HMAC et des longueurs (`params.prompt_fp`, voir plus bas).
+
+## Cles ajoutees en 1.0.0
+
+Toutes optionnelles : absentes, elles valent "non observe". Jamais de texte, seulement des nombres, des
+identifiants, des categories courtes et des empreintes.
+
+| Ou | Cle | Sens |
+|---|---|---|
+| `params` (Agent/Task) | `prompt_fp`, `prompt_chars`, `description_chars` | Empreinte HMAC de la consigne transmise au sous-agent et longueurs. |
+| `evidence` | `effort` | Niveau d'effort du modele fourni par Claude Code. |
+| `evidence` | `mcp_server_name`, `mcp_server_source`, `mcp_server_basis` | Nom et source du serveur MCP donnes par Claude Code 2.1.274+ (la cle `mcp_server` reste le prefixe). |
+| `evidence` | `denial_category` | PermissionDenied : categorie du refus du classifieur du mode auto. |
+| `evidence` | `stdin_limit`, `stdin_cut_key`, `stdin_cut_key_bytes` | Payload de hook plus gros que `max_stdin_bytes` : evenement reduit (identifiants et tailles lus au debut et a la fin du flux), cle coupee et sa taille. |
+| `evidence` | `stop_hook_active` | Claude Code (Stop, SubagentStop) : vrai quand l'agent continue deja a cause d'un hook Stop. |
+| `evidence` | `inherited_from_parent` | Ligne recopiee de la session parente (reprise, bifurcation) : hors des totaux. |
+| `session_meta` (SessionStart d'une reprise) | `context_tokens`, `seconds_since_last_response`, `estimated_cache_write_usd`, `prompt_cache_likely_expired` | Contexte a renvoyer, silence depuis la derniere reponse, cout de reecriture du cache estime par le client, cache probablement expire (Claude Code 2.1.251+, documente). |
+| `session_meta` (PostCompact) | `summary_chars` | Longueur du resume de compaction (jamais le texte). |
+| `session_meta` (Stop, SubagentStop) | `background_tasks`, `background_task_types`, `session_crons`, `last_message_chars`, `effort` | Taches de fond encore actives (nombre, types), reveils programmes, longueur du dernier message. |
+| `session_meta` (SubagentStop) | `agent_transcript_path` | Chemin du transcript du sous-agent, relatif au dossier des projets Claude. |
+| marqueur `activity`, `kind` = `notification` | `notification_type`, `message_chars`, `title_chars` | Notification de Claude Code (permission en attente, inactivite, formulaire MCP). |
+| marqueur `activity`, `kind` = `permission_request` | `tool_name`, `tool_category`, `mcp_server`, `mcp_tool`, `input_fp`, `suggestions` | Debut d'une demande de permission ; `input_fp` la rattache a l'appel ouvert du meme agent. |
+| marqueur `usage` de session (transcripts) | `agents_part`, `copied_history` | Totaux par sous-agent en paquets de 32 (`agents_part` = [rang, nombre] ; les paquets suivants ont `requests` 0) ; historique recopie, hors total. |
+
+**Marqueurs d'inventaire du contexte** (`phase` = `context_inventory`, `hook_event_name` =
+`rollout:context_inventory` ou `transcript:context_inventory`). Un marqueur a chaque changement de l'inventaire.
+`session_meta.inventory` :
+
+| Cle | Sens |
+|---|---|
+| `kind` | `tool_definitions` (definitions envoyees), `deferred_tools` (outils differes), `skill_listing` (liste des skills). |
+| `source` | Source de lecture (rollout ou transcript). |
+| `by_server` | Par serveur MCP : `tools` (nombre), `bytes` (JSON compact UTF-8), `tool_names_sha` (empreinte des noms). |
+| `total_bytes` | Taille totale. |
+| `builtin` | Outils integres : `tools`, `bytes`. |
+
+Ces tailles servent au cout des definitions (octets / 4 : estimation), relu par chaque requete du modele.
+
+**Incidents de collecte** (`diagnostics/`, en rotation a `max_diagnostics_files`) : en plus des types existants,
+`oversized` (payload au-dela de `max_stdin_bytes`), `hook_watchdog` (hook arrete par son chien de garde apres 60 s),
+`transcript_bad_line` et `rollout_bad_line` (ligne illisible, comptee et sautee). Les resultats d'import comptent
+aussi `files_opened` et `bad_lines`.
+
+**Sante** : nouveau code d'avertissement `hooks_outdated` (hooks installes par une version precedente, sans
+Notification, PermissionRequest et PermissionDenied).
 
 ## Parametres conserves par outil (Claude Code)
 
@@ -79,7 +126,9 @@ Read : offset, limit, pages. Grep : pattern, path, glob, type, output_mode, opti
 pattern, path. Bash : commande normalisee et masquee, timeout, run_in_background, classe
 `shell_kind` (read/write/run/unknown), tetes de commande, chemins reconnus. Edit/Write :
 chemin, longueurs et empreintes des contenus (jamais les contenus). WebFetch : URL sans
-requete. Agent/Task : type de sous-agent, modele. MCP : cles de la liste
+requete. Agent/Task : type de sous-agent, modele, `prompt_fp` (empreinte HMAC de la consigne, espaces normalises,
+16 hex : reconnait une meme delegation d'une session a l'autre), `prompt_chars`, `description_chars` ; jamais le
+texte. MCP : cles de la liste
 `mcp_param_allowlist` en clair (bornees), les autres en empreinte.
 
 ## Parametres conserves par outil (Codex)
@@ -102,14 +151,36 @@ Les compteurs sont pris tels quels (jamais convertis depuis des octets) et affic
 leur source et leur perimetre. Sans import, le rapport affiche « non mesure ». Une ligne
 sans `tool_use_id` devient un marqueur `usage` de session, jamais un appel fictif.
 
-## Import des transcripts Claude Code (`agentwatch import-transcripts`)
+## Lecture des transcripts Claude Code (collecteur, `agentwatch import-transcripts`)
 
-Format observe en direct (Claude Code 2.1.275) dans `~/.claude/projects/<projet>/<session>.jsonl`,
-ou `<projet>` est le dossier du projet avec tout caractere non alphanumerique remplace par
-`-` (`G:\UnrealEngine\Unearthed` -> `G--UnrealEngine-Unearthed`) ; le chemin exact est
-aussi transmis par le hook `SessionStart` (`session_meta.transcript_path`, prioritaire).
-Les sous-agents ont leur propre fichier `<session>/subagents/**/agent-<id>.jsonl`
-(`agentId` sur chaque ligne, `isSidechain: true`).
+Les transcripts sont lus en continu par le collecteur (`agentwatch start` ou `collect`), sans hooks, et par
+`import-transcripts --all` (incremental). Avant `sessions`, `report`, `trends` et `compare`, un rattrapage lit les
+transcripts nouveaux ou modifies ; un fichier jamais vu n'y est lu que s'il a change dans les `transcripts.days`
+(7) derniers jours, alors que le collecteur lit tout. `--session` et `--latest` relisent une session en entier.
+
+Format observe sur Claude Code 2.1.260 a 2.1.334 (957 transcripts, 2,5 Go, releves du 2026-12-07) dans
+`~/.claude/projects/<projet>/<session>.jsonl`, ou `<projet>` est le dossier du projet avec tout caractere non
+alphanumerique remplace par `-` (`G:\UnrealEngine\Unearthed` -> `G--UnrealEngine-Unearthed`) ; le chemin exact est
+aussi transmis par le hook `SessionStart` (`session_meta.transcript_path`, prioritaire). Les sous-agents ont leur
+propre fichier `<session>/subagents/**/agent-<id>.jsonl` (`agentId` sur chaque ligne, `isSidechain: true`).
+
+Ce qui est produit : appels (debut, fin ou echec, sans hook), debuts de session, tours, compactions, sous-agents,
+marqueurs `message` (role, longueurs, empreintes et signatures MinHash des paragraphes), releves d'usage par requete
+et par session, et marqueurs d'inventaire du contexte. Etat de lecture : `<home>/import/claude-transcripts.json`
+(index) et `<home>/import/claude-transcripts/<sha>.json` (un fichier par transcript) ; segments
+`segment-*-transcript.jsonl`.
+
+- Session aussi suivie par des hooks : rien n'est compte deux fois. Un debut ou une fin d'appel que les hooks n'ont
+  pas encore ecrit est retenu `transcripts.hook_grace_s` (30 s), puis ecrit seulement si le hook ne l'a toujours pas
+  fourni.
+- Reprise ou bifurcation : le nouveau transcript commence par l'historique du parent recopie ligne a ligne. Ces
+  lignes sont marquees `evidence.inherited_from_parent` et leurs requetes ne comptent pas dans les totaux
+  (`SessionView.counts.inherited_events`, avec un avertissement). Constate le 2026-12-07 : 7 sessions sur 114
+  recopient 1 064 requetes d'une autre.
+- Duree d'un appel lu sans hook : ecart entre les horodatages des lignes (`duration_source` =
+  `reconstructed_between_transcript_timestamps`).
+- Ligne au format inattendu : comptee (`bad_lines`, incident `transcript_bad_line`) et sautee. Ligne plus longue
+  que `transcripts.max_line_bytes` (64 Mio) : sautee.
 
 - Une reponse API = plusieurs lignes `assistant` (un bloc de contenu par ligne) avec le
   meme `requestId` et le meme `message.usage` (`input_tokens`, `cache_creation_input_tokens`,
@@ -127,8 +198,8 @@ Les sous-agents ont leur propre fichier `<session>/subagents/**/agent-<id>.jsonl
 - Chaque observation a un identifiant derive de son contenu : reimporter un transcript qui
   a grandi n'ajoute que le nouveau. Les evenements importes ne changent pas les dates de
   debut et de fin de la session.
-- Rien d'autre que des nombres et des identifiants n'est lu : ni prompt, ni reponse, ni
-  resultat d'outil.
+- Rien d'autre que des nombres, des identifiants, des empreintes et des signatures MinHash n'est garde : ni
+  prompt, ni reponse, ni resultat d'outil en clair.
 
 Les releves incomplets conservent `null` pour les champs et totaux non etablis. Les sommes
 des seules valeurs presentes (`observed_totals`, `observed_tokens`) sont partielles et
@@ -145,14 +216,24 @@ L'entree complete d'une requete Claude est la somme des entrees nouvelles, creat
 cache et lectures de cache ; les parts attribuees aux outils restent un calcul. Un historique
 recopie dans une autre session n'est pas une nouvelle depense mesuree.
 
-## Import des rollouts Codex (`agentwatch import-rollouts`)
+## Lecture des rollouts Codex (collecteur, `agentwatch import-rollouts`)
 
-Sans effet sur Codex : lecture seule de `~/.codex/sessions/AAAA/MM/JJ/rollout-*.jsonl` (ou
-`health.codex_sessions_dir`), incrementale (etat par fichier dans `<home>/import/codex-rollouts.json` :
-octets deja lus et contexte en cours ; seules les lignes completes nouvelles sont lues), en priorite
-d'arriere-plan (processeur et disque sous Windows). Faite automatiquement avant `sessions`, `report` et
-`trends` (`rollouts.auto_import`, fenetre `rollouts.days` = 7 jours) ; `--follow` suit en direct.
-Un fil repris ecrit dans le rollout de son jour de creation : la fenetre porte sur l'activite du fichier,
+Sans effet sur Codex : lecture seule de `~/.codex/sessions/AAAA/MM/JJ/rollout-*.jsonl` et `rollout-*.jsonl.zst` (ou
+`health.codex_sessions_dir`), incrementale (etat par fichier dans `<home>/import/codex-rollouts.json` : octets deja
+lus et contexte en cours ; seules les lignes completes nouvelles sont lues), en priorite d'arriere-plan (processeur
+et disque sous Windows). Le collecteur (`agentwatch start`, `collect`) lit en continu, par tranches de
+`collector.chunk_bytes` (16 Mio), et lit tout rollout jamais lu, quel que soit son age. Le rattrapage avant
+`sessions`, `report`, `trends` et `compare` (`rollouts.auto_import`) ne lit un rollout jamais vu que s'il a change
+dans les `rollouts.days` (7) derniers jours : cette fenetre ne borne que la premiere decouverte. Un passage sans
+rien de nouveau coute environ 20 ms pour 251 rollouts.
+
+**Rollouts compresses `.jsonl.zst`.** Constate le 2026-12-07 : les 251 rollouts du poste etaient compresses. Ils sont
+lus avec `compression.zstd` (Python 3.14+) ou le paquet optionnel `zstandard` (Python 3.11 a 3.13, extra `zstd`).
+Sans l'un ni l'autre, le fichier est ignore et compte (`skipped_zstd`), avec une raison lisible dans `doctor`
+(remede : `pip install zstandard` ou Python 3.14). Un `.jsonl.zst` endommage garde ses lignes lisibles, est marque
+`damaged` dans l'etat et n'est signale qu'une fois.
+
+Pour le rattrapage des commandes : un fil repris ecrit dans le rollout de son jour de creation : la fenetre porte sur l'activite du fichier,
 pas sur le dossier. Sous Windows, la date de modification d'un rollout que Codex garde ouvert reste celle de
 sa creation (constate le 2026-09-19 : 16:36:20 alors que Codex ecrivait a 17:18:49) : un fichier plus ancien
 que la fenetre y entre quand meme s'il a grandi depuis la derniere lecture, si sa derniere ligne lue est

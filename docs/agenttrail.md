@@ -87,7 +87,7 @@ car Map ne dedoublonne pas ces hooks ; un avertissement indique cette lacune.
 
 Ne pas doubler les hooks natifs Map et le relais pour les memes sessions.
 Le connecteur n'exporte pas de todos et ne transforme pas un appel termine
-en tache terminee. Les detecteurs A-G, les couts et les gains restent dans
+en tache terminee. Les detecteurs A-H, les couts et les gains restent dans
 les rapports AgentWatch ; ils ne sont pas ajoutes au tableau Map.
 
 ## Verification
