@@ -122,6 +122,47 @@ def home_dir(explicit: str | os.PathLike[str] | None = None) -> Path:
     return _Path(home_str(explicit))
 
 
+# * Commandes conseillees a l'utilisateur (« lancer `agentwatch start` ») : copiees telles quelles, elles doivent viser
+#   le MEME dossier de donnees que la commande en cours. `--home` donne a la ligne de commande est donc repris ;
+#   AGENTWATCH_HOME, lui, vaut aussi pour la commande copiee.
+_HINT: dict[str, str | None] = {"home": None}
+_UNSAFE_WIN = ('"', "$", "`", "%", "!")
+
+
+def set_hint_home(home: str | os.PathLike[str] | None) -> None:
+    """Dossier donne par `--home` (None : dossier par defaut), repris dans les commandes conseillees."""
+    _HINT["home"] = os.fspath(home) if home else None
+
+
+def quote_arg(value: str) -> str | None:
+    """Argument pret a copier dans le terminal de cette plateforme ; None si aucune ecriture ne convient a la fois a
+    cmd, PowerShell et Git Bash (`$`, `%`, accent grave, guillemet, point d'exclamation dans le chemin)."""
+    if os.name != "nt":
+        import shlex
+        return shlex.quote(value)
+    if any(c in value for c in _UNSAFE_WIN):
+        return None
+    if value.endswith("\\"):
+        value += "\\"           # * `"C:\"` : la barre finale echapperait le guillemet
+    return f'"{value}"'
+
+
+def command(rest: str) -> str:
+    """Commande AgentWatch a conseiller : `agentwatch [--home <dossier>] <rest>` (`python -m agentwatch` quand la commande
+    en cours a ete lancee ainsi, sans installation)."""
+    import sys
+    argv0 = (sys.argv[0] if sys.argv else "") or ""
+    head, tail = os.path.split(os.path.abspath(argv0)) if argv0 else ("", "")
+    prog = "python -m agentwatch" if tail == "__main__.py" and os.path.basename(head) == "agentwatch" else "agentwatch"
+    home = _HINT["home"]
+    if not home:
+        return f"{prog} {rest}"
+    quoted = quote_arg(home)
+    if quoted is None:
+        return f"{prog} --home <dossier> {rest} (dossier : {home}, a citer selon votre terminal)"
+    return f"{prog} --home {quoted} {rest}"
+
+
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
     out = dict(base)
     for key, value in override.items():

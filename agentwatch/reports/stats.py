@@ -79,6 +79,28 @@ CAPABILITIES_ROLLOUT: dict[str, tuple[str, str]] = {
 }
 
 
+# * Session Claude Code lue dans ses transcripts (lecture passive, sans hook) : ce que le lecteur des transcripts sait
+#   lire (collector/claude_reader.py). Format non documente par l'editeur : colonne « import », pas « documente ».
+CAPABILITIES_TRANSCRIPT: dict[str, tuple[str, str]] = {
+    "tool_start": ("supported", "bloc tool_use d'une ligne assistant du transcript"),
+    "tool_end": ("supported", "bloc tool_result d'une ligne user (reponse de l'outil)"),
+    "tool_failure": ("supported", "tool_result is_error=true (erreur, refus) ; interruption : « Request interrupted by user »"),
+    "exit_code": ("absent", "le transcript donne stdout/stderr/interrupted pour Bash, pas de code de sortie"),
+    "client_duration": ("partial", "durationMs dans la reponse de certains outils ; sinon ecart entre les horodatages du transcript"),
+    "output_size": ("supported", "taille du contenu du bloc tool_result, ce que le modele lit"),
+    "result_fingerprint": ("supported", "empreinte HMAC de la reponse lue dans le transcript (toolUseResult, sinon contenu du bloc)"),
+    "mcp_calls": ("supported", "outils nommes mcp__<serveur>__<outil>"),
+    "subagents": ("supported", "un transcript par sous-agent (subagents/agent-<id>.jsonl et son .meta.json : type, appel parent)"),
+    "compaction": ("supported", "ligne system compact_boundary (declencheur, tokens avant et apres)"),
+    "interrupts": ("partial", "message « Request interrupted by user » : interruption du tour, statut de l'appel en cours"),
+    "turn_boundaries": ("supported", "invites de l'utilisateur et stop_reason final de chaque requete au modele"),
+    "background_commands": ("partial", "run_in_background : la fin reelle passe par BashOutput, non correlee"),
+    "hosted_tools": ("partial", "WebFetch/WebSearch sont des outils locaux du transcript ; pas de detail reseau"),
+    "long_commands_polling": ("partial", "un appel long = un tool_use puis un tool_result ; le sondage interne n'est pas visible"),
+    "token_usage": ("supported", "usage de chaque requete au modele (message.usage), sous-agents compris ; la part par appel est calculee, pas mesuree"),
+}
+
+
 def compute_stats(view: SessionView, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     calls = view.calls
     by_tool: dict[str, dict[str, Any]] = defaultdict(lambda: {
@@ -555,8 +577,9 @@ def coverage_matrix(view: SessionView) -> list[dict[str, Any]]:
     # * La base citee est celle de la SOURCE reelle des appels : une session Codex lue dans ses rollouts ne cite
     #   aucun hook (constate le 2026-09-20 : la table annoncait PreToolUse / PostToolUse pour une session sans hook).
     """
-    rollout = view.collection == "rollout"
-    caps = CAPABILITIES_ROLLOUT if rollout else CAPABILITIES.get(view.client, {})
+    source = {"rollout": "rollout", "transcript": "transcript"}.get(view.collection or "", "hooks")
+    tables = {"rollout": CAPABILITIES_ROLLOUT, "transcript": CAPABILITIES_TRANSCRIPT}
+    caps = tables.get(source) or CAPABILITIES.get(view.client, {})
     calls = view.calls
     marker_phases = {m.phase for m in view.markers}
     observed: dict[str, bool] = {
@@ -580,6 +603,6 @@ def coverage_matrix(view: SessionView) -> list[dict[str, Any]]:
     rows = []
     for cap, (status, basis) in caps.items():
         seen = observed.get(cap, False)
-        rows.append({"capability": cap, "documented": status, "basis": basis, "source": "rollout" if rollout else "hooks",
+        rows.append({"capability": cap, "documented": status, "basis": basis, "source": source,
                      "observed_in_session": "observed" if seen else ("absent" if status == "absent" else "not_observed")})
     return rows

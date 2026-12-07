@@ -250,7 +250,9 @@ class CollectionStatusTests(_Base):
         self.assertEqual(set(rows), {CLIENT_CLAUDE_CODE, CLIENT_CODEX})
         for row in rows.values():
             self.assertTrue({"client", "state", "last_event_ns", "last_event_iso", "source", "detail_fr", "fix_fr"} <= set(row))
-        # * Reglages par defaut : le collecteur lit les transcripts (source claude), rien encore a lire
+        # * Reglages par defaut du produit (import automatique actif ; coupe par tests/__init__) : rien encore a lire
+        self.write_config({"transcripts": {"auto_import": True}, "rollouts": {"auto_import": True}})
+        rows = self.rows()
         self.assertEqual((rows[CLIENT_CLAUDE_CODE]["state"], rows[CLIENT_CLAUDE_CODE]["code"],
                           rows[CLIENT_CLAUDE_CODE]["source"]), ("ok", "no_activity", "transcripts"))
         self.assertEqual((rows[CLIENT_CODEX]["state"], rows[CLIENT_CODEX]["code"]), ("ok", "no_activity"))
@@ -319,7 +321,7 @@ class CollectionStatusTests(_Base):
         p.write_text("{}\n", encoding="utf-8")
         row = self.rows()[CLIENT_CODEX]
         self.assertEqual((row["state"], row["code"], row["source"]), ("stale", "never_received", "rollouts"))
-        self.assertIn("import-rollouts", row["fix_fr"])
+        self.assertIn("agentwatch start", row["fix_fr"])
         self.assertEqual(H.check_collection(self.home, self.cfg), [], "ni hooks installes ni evenement : rien a surveiller")
         R.write_events(self.store, "x", [_event(CLIENT_CODEX, "x", self.now, "codex:rollout")])
         self.assertEqual(self.rows()[CLIENT_CODEX]["state"], "ok")

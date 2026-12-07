@@ -21,6 +21,7 @@ import time
 from pathlib import Path
 from typing import Any, NamedTuple
 
+from agentwatch.collector.store import ORIGIN_IMPORT, event_origin
 from agentwatch.core.schema import PHASE_SESSION_START, validate_event
 
 from .storage import ConsoleDB, NO_PROJECT, compress_event, drop_sessions, normalize_project, session_key
@@ -84,7 +85,9 @@ class SessionDelta:
         self.count += 1
         if self.native is None and isinstance(ev.get("session_id"), str):
             self.native = ev["session_id"]
-        if ns > 0:
+        # * Comme session_index : un import date au moment de l'import (`import-usage`) ne prouve aucune activite ; il
+        #   ne date pas la session (sinon classee en tete et dite « en direct »).
+        if ns > 0 and event_origin(ev) != ORIGIN_IMPORT:
             self.first = ns if self.first is None else min(self.first, ns)
             self.last = ns if self.last is None else max(self.last, ns)
         rank, path = project_basis(ev)

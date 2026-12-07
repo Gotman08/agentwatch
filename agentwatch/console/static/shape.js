@@ -134,7 +134,7 @@ export function healthIssues(health) {
       fix: "Voir la page Santé.",
     });
   for (const warning of health.config_warnings || [])
-    issues.push({ level: "warn", title: "Réglage ignoré", detail: warning, fix: "Corrigez config.json, puis relancez `agentwatch start`." });
+    issues.push({ level: "warn", title: "Réglage ignoré", detail: warning, fix: "Corrigez config.json, puis `agentwatch stop` et `agentwatch start` : la config n'est lue qu'au lancement." });
   for (const warning of health.analysis?.settings_warnings || [])
     issues.push({ level: "warn", title: "Réglage de la console ignoré", detail: warning, fix: "Corrigez la clé `console` de config.json." });
   if (health.error) issues.push({ level: "warn", title: "Erreur de la console", detail: health.error, fix: "" });

@@ -465,8 +465,8 @@ def _index_for(home: str) -> dict[str, Any]:
 def _commit_index(home: str, index: dict[str, Any], cfg: dict[str, Any], out: dict[str, Any], force: bool) -> None:
     """Ecrit l'index, au plus toutes les `transcripts.index_save_s` secondes pendant un suivi continu (sinon ~1 Mo
     reecrit a chaque passage de 2 s tant qu'une session est active) ; toujours pour un premier passage du processus,
-    un fichier nouveau ou oublie. L'ecriture differee est faite a l'arret du collecteur (`flush_index`) : sinon les
-    marqueurs de total d'une session lue entre-temps seraient reecrits au redemarrage."""
+    un fichier nouveau ou oublie, un import ponctuel ou un total de session ecrit. L'ecriture differee est faite au
+    passage suivant (meme sans lecture) une fois le delai ecoule, et a l'arret du collecteur (`flush_index`)."""
     now = time.monotonic()
     if not force and home in _SAVED_AT and now - _SAVED_AT[home] < _setting(cfg, "index_save_s", 10):
         _DIRTY.add(home)
@@ -482,8 +482,9 @@ def _commit_index(home: str, index: dict[str, Any], cfg: dict[str, Any], out: di
 
 
 def flush_index(home: str | None = None) -> None:
-    """Enregistre l'index garde en memoire dont l'ecriture a ete differee (`home`, ou tous) : a appeler par le
-    collecteur avant de rendre son verrou. Ne leve pas (au pire, les fichiers modifies seront rouverts)."""
+    """Enregistre l'index garde en memoire dont l'ecriture a ete differee (`home`, ou tous) : a appeler avant de rendre
+    le verrou. Ne leve pas. L'ecriture differee ne couvre que les signatures et positions de lecture (un fichier
+    rouvert est relu sans doublon, par identifiant) : un total de session ecrit est enregistre aussitot."""
     for h in [h for h in list(_DIRTY) if home is None or h == home]:
         hit = _INDEX_CACHE.get(h)
         if hit is None:
@@ -919,8 +920,17 @@ def _session_pass(store: EventStore, cfg: dict[str, Any], key: bytes, index: dic
         sess["usage_eids"] = [ev["event_id"] for ev in usage_evs]
         sess["usage_ns"] = now_ns
         sess.pop("usage_eid", None)
-    if existing is not None and any((files.get(r["key"]) or {}).get("sig") is None for r in rows):
-        sess["dedupe"] = True
+        out["usage_written"] = True      # * index a enregistrer sans delai : sinon un redemarrage reecrirait ce total
+    if existing is not None:
+        # * Filtre garde tant qu'un fichier de la session n'est pas lu jusqu'a sa fin ACTUELLE (tranche, fichier
+        #   reporte, fichier qui a grandi depuis sa derniere lecture) ou garde des evenements en attente des hooks :
+        #   ils seraient sinon ecrits une seconde fois au passage suivant.
+        done = all((e := files.get(r["key"]) or {}).get("sig") == [r["size"], r["mtime_ns"]] and e.get("held_ns") is None
+                   for r in rows)
+        if done:
+            sess.pop("dedupe", None)
+        else:
+            sess["dedupe"] = True
     else:
         sess.pop("dedupe", None)
     for name in ("written", "reduced", "dropped"):
@@ -1053,7 +1063,13 @@ def import_changed(home: str, cfg: dict[str, Any], days: float | None = None, pr
                           "events_written": out["events_written"]})
     if todo or out["forgotten"]:
         _record_run(index, out)
-        _commit_index(home, index, cfg, out, force=bool(out["forgotten"]) or len(index["files"]) != known)
+        # * Ecriture differee seulement pour le collecteur continu (`deadline`) ; un import ponctuel enregistre tout
+        #   avant de finir, et un total de session ecrit l'est aussitot (sinon reecrit au redemarrage).
+        _commit_index(home, index, cfg, out, force=bool(out["forgotten"]) or len(index["files"]) != known
+                      or deadline is None or bool(out.pop("usage_written", False)))
+    elif home in _DIRTY:
+        _commit_index(home, index, cfg, out, force=False)     # * session au repos : l'ecriture differee ne traine pas
+    out.pop("usage_written", None)
     out["duration_ms"] = round((time.perf_counter() - t0) * 1000, 1)
     return out
 

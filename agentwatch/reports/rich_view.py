@@ -240,7 +240,9 @@ def render(report: dict[str, Any], console: Any) -> None:
     console.print(Text(f"Statuts : {st['status']}   Correlation : {st['correlation']}", style="dim"))
     ho = st["hook_overhead_ms"]
     if rollout_only and not ho.get("n"):
-        console.print(Text("Surcharge des hooks : sans objet, aucun hook dans cette session (lecture passive des rollouts)", style="dim"))
+        passive = ("lecture passive des transcripts Claude Code" if prov.get("collection") == "transcript"
+                   else "lecture passive des rollouts Codex")
+        console.print(Text(f"Surcharge des hooks : sans objet, aucun hook dans cette session ({passive})", style="dim"))
     else:
         console.print(Text(f"Surcharge des hooks (dans le processus) : mediane {ho.get('median')} ms, p90 {ho.get('p90')} ms, max {ho.get('max')} ms sur {ho.get('n')} evenements", style="dim"))
     console.print(Text(f"Tokens, releves mesures : {st['usage']['status']}", style="dim"))

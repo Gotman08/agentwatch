@@ -149,12 +149,13 @@ def provenance(collection: str, origins: dict[str, int], client: str) -> dict[st
     other = {k: v for k, v in origins.items() if k not in ("hook", "codex:rollout")}
     if collection in ("transcript", "mixed"):
         other.pop("claude:transcript", None)
-    if collection == "rollout":
-        text = (f"rollouts Codex lus passivement ({rollout} evenement(s)) ; aucun hook dans cette session : ni surcout de hook, "
-                "ni duree « entre hooks »")
-    elif collection == "transcript":
-        text = (f"transcripts Claude Code lus passivement ({transcript} evenement(s)) ; aucun hook dans cette session : ni "
-                "surcout de hook, ni duree « entre hooks »")
+    if collection in ("rollout", "transcript"):
+        text = (f"rollouts Codex lus passivement ({rollout} evenement(s))" if collection == "rollout"
+                else f"transcripts Claude Code lus passivement ({transcript} evenement(s))")
+        # * Appels tous lus dans les journaux, mais des hooks ont pu ecrire des marqueurs (debut de session, invites,
+        #   fin de tour) : les dire, jamais « aucun hook ».
+        text += (f" ; {hooks} evenement(s) de hooks sans appel d'outil (debut de session, invites, fin de tour)" if hooks
+                 else " ; aucun hook dans cette session : ni surcout de hook, ni duree « entre hooks »")
     elif collection == "hooks":
         text = f"hooks du client {client} ({hooks} evenement(s))"
     elif collection == "mixed":

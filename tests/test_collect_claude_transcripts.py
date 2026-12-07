@@ -15,6 +15,7 @@ import shutil
 import tempfile
 import time
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -265,20 +266,45 @@ class StreamedRequests(_Base):
         self.assertEqual(summary["skipped"], n)
 
     def test_active_session_does_not_rewrite_the_index_every_pass(self) -> None:
+        # * Collecteur continu (`deadline`) sans total de session du (session active, total recent) : rien n'oblige a
+        #   enregistrer l'index a chaque passage. Un total ecrit l'est aussitot (test suivant).
+        tx = self.build()
+        self.run_import(deadline=time.monotonic() + 60)
+        sig = T._index_sig(str(self.home))
+        tx.prompt("encore", prompt_id="p2")
+        tx.text("rC", "ok", _usage(0, 1, 1400, 2))
+        self.put(f"{SID}.jsonl", tx.text_bytes())
+        with mock.patch.object(T, "_usage_due", return_value=False):
+            self.assertEqual(self.run_import(deadline=time.monotonic() + 60)["files_read"], 1)
+            self.assertEqual(T._index_sig(str(self.home)), sig, "index ecrit au plus toutes les index_save_s secondes")
+            self.assertEqual(self.run_import(deadline=time.monotonic() + 60)["files_read"], 0, "index a jour en memoire")
+        self.write_config({"index_save_s": 0.001})
+        tx.prompt("fin", prompt_id="p3")
+        self.put(f"{SID}.jsonl", tx.text_bytes())
+        self.run_import(deadline=time.monotonic() + 60)
+        self.assertNotEqual(T._index_sig(str(self.home)), sig)
+
+    def test_one_shot_import_saves_the_index_at_once(self) -> None:
         tx = self.build()
         self.run_import()
         sig = T._index_sig(str(self.home))
         tx.prompt("encore", prompt_id="p2")
+        tx.text("rC", "ok", _usage(0, 1, 1400, 2))
+        self.put(f"{SID}.jsonl", tx.text_bytes())
+        with mock.patch.object(T, "_usage_due", return_value=False):
+            self.run_import()
+        self.assertNotEqual(T._index_sig(str(self.home)), sig, "import ponctuel : rien de differe")
+
+    def test_collector_pass_saves_the_index_when_it_writes_a_session_total(self) -> None:
+        tx = self.build()
+        self.run_import(deadline=time.monotonic() + 60)
+        sig = T._index_sig(str(self.home))
+        tx.prompt("encore", prompt_id="p2")
         tx.text("rC", "ok", _usage(0, 1, 1400, 2), stop="end_turn")
         self.put(f"{SID}.jsonl", tx.text_bytes())
-        self.assertEqual(self.run_import()["files_read"], 1)
-        self.assertEqual(T._index_sig(str(self.home)), sig, "index ecrit au plus toutes les index_save_s secondes")
-        self.assertEqual(self.run_import()["files_read"], 0, "index a jour en memoire")
-        self.write_config({"index_save_s": 0.001})
-        tx.prompt("fin", prompt_id="p3")
-        self.put(f"{SID}.jsonl", tx.text_bytes())
-        self.run_import()
-        self.assertNotEqual(T._index_sig(str(self.home)), sig)
+        with mock.patch.object(T, "_usage_due", return_value=True):
+            self.run_import(deadline=time.monotonic() + 60)
+        self.assertNotEqual(T._index_sig(str(self.home)), sig, "sinon un redemarrage reecrirait ce total")
 
     def test_oversized_line_is_skipped_and_counted(self) -> None:
         tx = Tx()

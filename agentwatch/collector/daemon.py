@@ -266,6 +266,7 @@ class Collector:
         self._lock: F.FollowLock | None = None
         self._logged: dict[str, float] = {}
         self._spool_next = 0.0
+        self._history_logged = False
 
     # ------------------------------------------------------------------ chemins
     @property
@@ -303,12 +304,13 @@ class Collector:
 
     # ------------------------------------------------------------------ verrou
     @contextmanager
-    def _exclusive(self) -> Iterator[bool]:
-        """Verrou du collecteur pour un passage isole (deja tenu par `run_forever` : rien a faire)."""
+    def _exclusive(self, kind: str = "oneshot") -> Iterator[bool]:
+        """Verrou du collecteur pour un passage isole (deja tenu par `run_forever` : rien a faire). `kind` : `oneshot`
+        (un passage, ne lit pas les demandes d'arret) ou `collector` (rattrapage, arretable)."""
         if self._lock is not None:
             yield True
             return
-        lock = F.FollowLock(self.home)
+        lock = F.FollowLock(self.home, kind)
         if not lock.acquire():
             yield False
             return
@@ -415,7 +417,10 @@ class Collector:
                 return self._busy()
             try:
                 with background_thread(self.settings["background_priority"]):
-                    return self._pass(budget_s, spool=True)
+                    res = self._pass(budget_s, spool=True)
+                if not res["pending"] and budget_s is None:
+                    mark_history_read(self.home, self.sources, "collect --once")
+                return res
             finally:
                 T.flush_index()
 
@@ -425,7 +430,7 @@ class Collector:
         Codex lu, chaque session Claude, et chaque passage ({"source": "pass", passes, files_read, events_written,
         pending}). Une demande d'arret (`--stop-follow`) ou Ctrl+C l'interrompt entre deux passages ; la suite reprend
         au passage suivant, sans doublon. Rend les totaux par source, `passes`, `complete`, `reason`."""
-        with self._exclusive() as mine:
+        with self._exclusive("collector") as mine:
             if not mine:
                 return self._busy()
             totals = {s: _source_stats() for s in self.sources}
@@ -485,7 +490,7 @@ class Collector:
     # ------------------------------------------------------------------ boucle
     def _acquire(self, stop_event: threading.Event, standby: bool) -> F.FollowLock | None:
         while True:
-            lock = F.FollowLock(self.home)
+            lock = F.FollowLock(self.home, "collector")
             if lock.acquire():
                 return lock
             if not standby or stop_event.wait(STANDBY_S):
@@ -565,13 +570,17 @@ class Collector:
     def _begin(self, mode: str, base: float) -> None:
         from agentwatch import __version__
         now = time.time()
+        # * Historique deja lu en entier une fois : un redemarrage ne refait pas croire a un rattrapage interrompu.
+        done = history_read(self.home)
+        self._history_logged = False
         self.status = {"kind": "collector", "mode": mode, "pid": os.getpid(), "started_at": F.now_iso(now),
                        "started": F.now_iso(now), "started_epoch": now, "last_tick_at": None, "last_tick": None,
                        "last_tick_epoch": None, "ticks": 0, "cycles": 0, "interval_s": base, "base_interval_s": base,
                        "sources": list(self.sources), "dirs": {"claude_projects": self.claude_dir, "codex_sessions": self.codex_dir},
                        "repo": str(Path(__file__).resolve().parent.parent.parent), "version": __version__,
                        "stats": {}, "totals": {s: {"files_read": 0, "events_written": 0} for s in self.sources},
-                       "backlog": None, "backfill": {"done": False, "done_at": None}, "last_import": None,
+                       "backlog": None, "backfill": {"done": bool(done), "done_at": (done or {}).get("time")},
+                       "last_import": None,
                        "last_error": None, "errors": [], "stopped": None}
         self._write_status()
         self._log(f"collecteur demarre ({mode} ; pid {os.getpid()}, sources {', '.join(self.sources)}, "
@@ -590,10 +599,16 @@ class Collector:
                     st["totals"][s][k] += res[s][k]
         if res["events_written"]:
             st["last_import"] = {"time": st["last_tick"], "files": res["files_read"], "events": res["events_written"]}
-        if not res["pending"] and not st["backfill"]["done"]:
-            st["backfill"] = {"done": True, "done_at": st["last_tick"]}
+        if not res["pending"] and not self._history_logged:
+            self._history_logged = True
+            skipped = int((res.get("codex") or {}).get("skipped_zstd") or 0)
+            if not st["backfill"]["done"]:
+                st["backfill"] = {"done": True, "done_at": st["last_tick"]}
+            mark_history_read(self.home, self.sources, "collecteur")
             self._log(f"rattrapage termine : {sum(t['events_written'] for t in st['totals'].values())} evenement(s) "
-                      f"importe(s) depuis le demarrage")
+                      f"importe(s) depuis le demarrage"
+                      + (f" ; {skipped} rollout(s) .zst non lu(s) faute de decompresseur (voir agentwatch doctor)"
+                         if skipped else ""))
         for s in SOURCES:
             for e in (res.get(s) or {}).get("errors") or []:
                 self._note_error(s, e)
@@ -675,26 +690,68 @@ def _accumulate(totals: dict[str, dict[str, Any]], res: dict[str, Any]) -> None:
             acc["skipped_zstd"] = max(int(acc.get("skipped_zstd") or 0), int(row["skipped_zstd"]))
 
 
+# --------------------------------------------------------------------------- historique lu (premier rattrapage)
+HISTORY_FILENAME = "history.json"
+
+
+def history_path(home: str | os.PathLike[str]) -> str:
+    return os.path.join(os.fspath(home), "import", HISTORY_FILENAME)
+
+
+def history_read(home: str | os.PathLike[str]) -> dict[str, Any] | None:
+    """Trace du premier passage complet sur tout l'historique ({time, by, sources}), sinon None. A defaut de trace, un
+    battement d'une version precedente qui dit son rattrapage termine compte aussi."""
+    data = F.read_json(history_path(home))
+    if data.get("time"):
+        return data
+    backfill = F.read_json(F.collector_status_path(os.fspath(home))).get("backfill")
+    if isinstance(backfill, dict) and backfill.get("done") is True:
+        return {"time": backfill.get("done_at"), "by": "collecteur"}
+    return None
+
+
+def mark_history_read(home: str | os.PathLike[str], sources: tuple[str, ...] | list[str], by: str) -> None:
+    """Tout l'historique a ete lu une fois (passage sans fenetre de jours ni reste a lire) : ecrit une seule fois.
+    Les lectures avant un rapport, bornees a quelques jours, ne l'ecrivent jamais."""
+    if F.read_json(history_path(home)).get("time"):
+        return
+    try:
+        os.makedirs(longpath(os.path.dirname(history_path(home))), exist_ok=True)
+        atomic_write_json(history_path(home), {"time": F.now_iso(), "by": by, "sources": list(sources)}, fsync=False)
+    except OSError:
+        pass              # ? au pire, l'avertissement « historique pas entierement lu » reste jusqu'au passage suivant
+
+
 # --------------------------------------------------------------------------- etat (contrat K1)
-def _state(running: bool, current: dict[str, Any], unified: bool, fresh: bool) -> str:
+def _state(running: bool, current: dict[str, Any], unified: bool, fresh: bool, kind: str | None = None,
+           holder_pid: Any = None) -> str:
     if not running:
         return "stopped" if current else "never"
-    if fresh:
+    if kind == "oneshot":
+        return "busy"       # * import ponctuel (avant un rapport, collect --once) : se termine seul
+    same = holder_pid is None or current.get("pid") == holder_pid
+    if fresh and same:
         return "running" if unified else "follow"
+    if kind in ("collector", "follow"):
+        # * Detenteur connu : battement d'un autre processus (il demarre, premier passage en cours) ou trop ancien.
+        return "stalled" if same else "starting"
     if unified and current and not current.get("stopped"):
         return "stalled"
-    return "busy"           # * verrou tenu par un import ponctuel (avant un rapport), ou un collecteur qui demarre
+    return "busy"           # * verrou tenu sans trace de detenteur (version precedente) : import ponctuel suppose
 
 
 def collector_status(home: str | os.PathLike[str], now: float | None = None) -> dict[str, Any]:
-    """Etat du collecteur d'apres son verrou et son battement. `state` : running (verrou tenu, battement recent),
-    follow (verrou tenu par `import-rollouts --follow`, Codex seul), stalled (verrou tenu, battement ancien), busy
-    (verrou tenu par un import ponctuel), stopped, never. `alive` : running ou follow. Plus le dernier passage, la
-    derniere erreur, les statistiques du dernier passage et `detail_fr`."""
+    """Etat du collecteur d'apres son verrou, la trace de son detenteur et son battement. `state` : running (verrou
+    tenu, battement recent), follow (`import-rollouts --follow`, Codex seul), starting (collecteur qui demarre ou fait
+    son premier passage), stalled (battement ancien), busy (import ponctuel), unknown (verrou illisible), stopped,
+    never. `alive` : running ou follow. Plus le dernier passage, la derniere erreur, les statistiques du dernier
+    passage et `detail_fr`."""
     home_s = os.fspath(home)
     hb = F.read_json(F.collector_status_path(home_s))
     legacy = F.read_json(F.status_path(home_s))
-    running = F.is_running(home_s)
+    lock = F.lock_state(home_s)
+    running = lock != "free"
+    who = F.holder(home_s) if lock == "held" else {}
     now = time.time() if now is None else now
     unified = bool(hb) and F.status_stamp(hb) >= F.status_stamp(legacy)
     current = hb if unified else legacy
@@ -702,10 +759,12 @@ def collector_status(home: str | os.PathLike[str], now: float | None = None) -> 
     beat = F.status_stamp(current)
     fresh = (running and beat > 0 and not current.get("stopped")
              and now - beat <= max(STALE_S, 4 * float(current.get("interval_s") or 0) + 30))
-    state = _state(running, current, unified, fresh)
+    state = "unknown" if lock == "unknown" else _state(running, current, unified, fresh, who.get("kind"), who.get("pid"))
     mine = hb if unified else {}
+    pid = who.get("pid") or current.get("pid")
     out = {"alive": state in ("running", "follow"), "running": running, "state": state,
-           "pid": current.get("pid") if state in ("running", "follow", "stalled") else None,
+           "holder": who.get("kind"),
+           "pid": pid if state in ("running", "follow", "stalled", "starting") else None,
            "started_at": current.get("started_at") or current.get("started"),
            "last_tick_at": current.get("last_tick_at") or current.get("last_tick"),
            "last_tick_age_s": None if age is None else round(age, 1), "interval_s": current.get("interval_s"),
@@ -715,12 +774,16 @@ def collector_status(home: str | os.PathLike[str], now: float | None = None) -> 
            "stopped": current.get("stopped") if state in ("stopped", "busy") else None,
            "sources": mine.get("sources") or (["codex"] if current else []),
            "log": F.log_path(home_s, F.COLLECTOR_LOG_FILENAME if unified or not legacy else F.LOG_FILENAME),
-           "status_file": F.collector_status_path(home_s) if unified or not legacy else F.status_path(home_s)}
+           "status_file": F.collector_status_path(home_s) if unified or not legacy else F.status_path(home_s),
+           "lock_file": os.path.join(home_s, "import", F.LOCK_FILENAME)}
+    if state == "starting" and who.get("kind") == "follow":
+        out["sources"] = ["codex"]
     out["detail_fr"] = _detail_fr(out)
     return out
 
 
 def _detail_fr(st: dict[str, Any]) -> str:
+    from agentwatch.config import command
     age = st["last_tick_age_s"]
     since = f", dernier passage il y a {age:.0f} s" if age is not None else ""
     if st["state"] == "running":
@@ -728,16 +791,22 @@ def _detail_fr(st: dict[str, Any]) -> str:
         return f"collecteur en marche (pid {st['pid']}{since}){work}"
     if st["state"] == "follow":
         return (f"suivi des rollouts Codex seul (import-rollouts --follow, pid {st['pid']}{since}) : les transcripts "
-                "Claude Code ne sont pas lus ; l'arreter (import-rollouts --stop-follow) puis lancer `agentwatch start`")
+                f"Claude Code ne sont pas lus ; l'arreter (`{command('stop')}`) puis lancer `{command('start')}`")
+    if st["state"] == "starting":
+        what = "suivi des rollouts (import-rollouts --follow)" if st.get("holder") == "follow" else "collecteur"
+        return f"{what} en demarrage (pid {st['pid']}) : premier passage en cours"
     if st["state"] == "stalled":
         return f"collecteur bloque : verrou tenu (pid {st['pid']}) mais aucun passage recent{since} ; voir {st['log']}"
     if st["state"] == "busy":
-        return "un import AgentWatch ponctuel tient le verrou (rapport en cours, ou collecteur qui demarre)"
+        return "un import AgentWatch ponctuel tient le verrou (rapport en cours, collect --once) : il se termine seul"
+    if st["state"] == "unknown":
+        return (f"etat inconnu : verrou du collecteur illisible ({st['lock_file']}, droits ?) ; verifier les droits "
+                "sur ce fichier")
     if st["state"] == "stopped":
         stop = st.get("stopped") or {}
         why = f"arrete le {stop.get('time')} : {stop.get('reason')}" if stop else "arret non consigne (processus tue ?)"
-        return f"collecteur arrete ({why}) ; relance : `agentwatch start`"
-    return "collecteur jamais lance avec ce dossier ; lancer `agentwatch start`"
+        return f"collecteur arrete ({why}) ; relance : `{command('start')}`"
+    return f"collecteur jamais lance avec ce dossier ; lancer `{command('start')}`"
 
 
 # --------------------------------------------------------------------------- `import-rollouts --follow`
@@ -748,6 +817,7 @@ def run_follow(home: str | os.PathLike[str], cfg: dict[str, Any], interval_s: fl
     Codex de `LiveDigest`, evenements Claude), les erreurs sur `err`. Rend 0 a l'arret (Ctrl+C, `--stop-follow`), 3 si
     un autre collecteur tient le verrou. `lock` : verrou deja pris par l'appelant."""
     digest = R.LiveDigest(os.fspath(home))
+    warned = [False]
 
     def on_tick(res: dict[str, Any]) -> None:
         stamp = time.strftime("%H:%M:%S ")
@@ -757,6 +827,10 @@ def run_follow(home: str | os.PathLike[str], cfg: dict[str, Any], interval_s: fl
         claude = res.get("claude") or {}
         if claude.get("events_written"):
             out(f"{stamp}Claude Code : +{claude['events_written']} evenement(s), {claude['files_read']} transcript(s) lu(s)")
+        skipped = int((res.get("codex") or {}).get("skipped_zstd") or 0)
+        if skipped and not warned[0]:
+            warned[0] = True      # * memes fichiers revus a chaque passage : dit une fois
+            err(f"  ! {skipped} rollout(s) Codex .zst non lu(s) : {RIO.zstd_support()[1]}")
         for e in res["errors"]:
             err(f"  ! {e}")
 

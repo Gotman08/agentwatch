@@ -207,7 +207,7 @@ d'analyse et agregats y sont conserves). L'arborescence complete est decrite dan
 - la console n'ecoute que sur 127.0.0.1 : aucune interface exposee sur le reseau ;
 - aucune modification des parametres d'appel, aucun blocage, aucun cache substitue ;
 - aucune ecriture dans les projets observes ni dans `~/.claude` ou `~/.codex`, sauf les
-  entrees de hooks posees par `configure --apply` (avec sauvegarde) ;
+  entrees de hooks posees par `configure --apply` (avec sauvegarde) et retirees par `uninstall --apply` ;
 - aucune generation automatique ni execution des scripts proposes : les brouillons de
   `proposals --draft` sont des fichiers a relire ;
 - lecture des journaux natifs toujours en lecture seule et jamais dans le hook : transcripts

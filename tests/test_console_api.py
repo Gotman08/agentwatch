@@ -458,12 +458,15 @@ class HttpApiTests(ApiFixture):
 
     def test_read_routes_need_the_local_session_cookie(self):
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
-        for path in ("/api/sessions", "/api/stream", "/api/tokens"):
+        for path in ("/api/sessions", "/api/stream", "/api/tokens", "/api/csrf"):
             connection.request("GET", path)
             response = connection.getresponse()
             response.read()
             self.assertEqual(response.status, 403, path)
         connection.close()
+
+    def test_csrf_route_gives_the_token_alone_for_agentwatch_stop(self):
+        self.assertEqual(self.get("/api/csrf"), {"csrf": self.csrf})
 
     def test_draft_route_needs_csrf_and_reports_missing_api(self):
         import urllib.request

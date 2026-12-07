@@ -469,23 +469,39 @@ class Status(_Base):
     def test_states_from_lock_and_heartbeat(self) -> None:
         home = str(self.home)
         self.assertEqual(D.collector_status(home)["state"], "never")
+        pid = os.getpid()
         lock = F.FollowLock(home)
         self.assertTrue(lock.acquire())
         try:
-            self.assertEqual(D.collector_status(home)["state"], "busy", "verrou tenu sans battement : import ponctuel")
+            self.assertEqual(D.collector_status(home)["state"], "busy", "import ponctuel")
+            os.remove(F.holder_path(home))
+            self.assertEqual(D.collector_status(home)["state"], "busy", "verrou sans trace ni battement : import suppose")
+        finally:
+            lock.release()
+        lock = F.FollowLock(home, "follow")
+        self.assertTrue(lock.acquire())
+        try:
             now = time.time()
-            F.write_status(home, {"pid": 7, "started": "x", "last_tick_epoch": now - 5, "interval_s": 30, "stopped": None})
+            F.write_status(home, {"pid": pid, "started": "x", "last_tick_epoch": now - 5, "interval_s": 30, "stopped": None})
             st = D.collector_status(home, now=now)
-            self.assertEqual((st["state"], st["alive"], st["pid"], st["sources"]), ("follow", True, 7, ["codex"]))
+            self.assertEqual((st["state"], st["alive"], st["pid"], st["sources"]), ("follow", True, pid, ["codex"]))
             os.remove(F.status_path(home))
-            atomic = {"kind": "collector", "mode": "continu", "pid": 9, "started_epoch": now - 400, "last_tick_epoch": now - 300,
+        finally:
+            lock.release()
+        lock = F.FollowLock(home, "collector")
+        self.assertTrue(lock.acquire())
+        try:
+            atomic = {"kind": "collector", "mode": "continu", "pid": pid, "started_epoch": now - 400, "last_tick_epoch": now - 300,
                       "interval_s": 10, "stopped": None, "sources": ["codex", "claude"]}
             os.makedirs(self.home / "import", exist_ok=True)
             (self.home / "import" / "collector.json").write_text(json.dumps(atomic), encoding="utf-8")
             st = D.collector_status(home, now=now)
-            self.assertEqual((st["state"], st["alive"], st["pid"]), ("stalled", False, 9))
+            self.assertEqual((st["state"], st["alive"], st["pid"]), ("stalled", False, pid))
             self.assertIn("bloque", st["detail_fr"])
             self.assertEqual(D.collector_status(home, now=now - 280)["state"], "running")
+            (self.home / "import" / "collector.json").write_text(json.dumps({**atomic, "pid": 9}), encoding="utf-8")
+            st = D.collector_status(home, now=now)
+            self.assertEqual((st["state"], st["pid"]), ("starting", pid), "battement d'un autre processus : il demarre")
         finally:
             lock.release()
         st = D.collector_status(home, now=time.time())

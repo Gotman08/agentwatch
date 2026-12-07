@@ -21,7 +21,7 @@ from typing import Any
 from agentwatch import CLIENT_CLAUDE_CODE, CLIENT_CODEX, SUPPORTED_CLIENTS, __version__
 from agentwatch.collector.health import install_meta_path as _install_meta_path
 from agentwatch.collector.health import read_install_meta as _read_install_meta
-from agentwatch.config import home_dir, load_config, write_default_config
+from agentwatch.config import command, home_dir, load_config, set_hint_home, write_default_config
 
 # * `agentwatch stop` : une console occupee peut tarder a repondre (recherche tant qu'elle tient son dossier), puis
 #   finit ses analyses en cours (12 s au plus) avant de rendre son dossier.
@@ -40,14 +40,6 @@ def _err(msg: str) -> None:
         print(msg, file=sys.stderr)
 
 
-def _quote_arg(value: str) -> str:
-    """Argument pret a copier dans le terminal de cette plateforme (guillemets si espace ou caractere special)."""
-    if os.name == "nt":
-        return subprocess.list2cmdline([value])
-    import shlex
-    return shlex.quote(value)
-
-
 def _under_appdata(path: Path) -> bool:
     """Vrai si `path` est sous %APPDATA% ou %LOCALAPPDATA% (zones redirigees pour les applications MSIX)."""
     try:
@@ -63,11 +55,11 @@ def _under_appdata(path: Path) -> bool:
     return False
 
 
-def _health(home: Path, cfg: dict[str, Any], store: Any = None) -> list[dict[str, Any]]:
-    """Avertissements de collecte (panne silencieuse) ; jamais d'exception."""
+def _health(home: Path, cfg: dict[str, Any], store: Any = None, write: bool = True) -> list[dict[str, Any]]:
+    """Avertissements de collecte (panne silencieuse) ; jamais d'exception. `write` False : aucun cache ecrit."""
     from agentwatch.collector.health import check_collection
     try:
-        return check_collection(home, cfg, store)
+        return check_collection(home, cfg, store, write=write)
     except Exception as exc:  # noqa: BLE001 - un diagnostic ne doit pas empecher un rapport
         return [{"client": "?", "code": "health_failed", "level": "warn", "message": f"verification de la collecte impossible ({exc})"}]
 
@@ -224,17 +216,24 @@ def _follow_state_lines(home: Path) -> list[str]:
         return [f"suivi continu : ARRETE (dernier demarrage {st.get('started')}, dernier passage {st.get('last_tick')}"
                 + (f", arret consigne {stopped.get('time')} : {stopped.get('reason')}" if stopped else
                    ", aucun arret consigne : cause inconnue") + ") ; sans collecteur, sessions, report et trends ne lisent "
-                "que les nouveautes recentes ; relance : agentwatch start"]
-    return ["suivi continu : jamais lance avec ce dossier (agentwatch start)"]
+                f"que les nouveautes recentes (si l'import automatique est actif) ; relance : {command('start')}"]
+    return [f"suivi continu : jamais lance avec ce dossier ({command('start')})"]
 
 
-def _unfinished_backfill(cst: dict[str, Any]) -> str | None:
-    """Message si le dernier rattrapage du collecteur a ete interrompu (historique pas entierement lu), sinon None.
-    `cst` : collector_status, ou le battement collector.json lu par qui tient le verrou. Rien tant qu'il tourne."""
-    backfill = cst.get("backfill")
-    if not cst.get("running") and isinstance(backfill, dict) and backfill.get("done") is False:
-        return ("historique pas encore entierement lu (rattrapage du collecteur interrompu) : `agentwatch start` ou "
-                "`agentwatch collect --backfill` le termine")
+def _unfinished_backfill(home: Path, cst: dict[str, Any] | None = None) -> str | None:
+    """Message si le premier rattrapage de l'historique a ete commence par un collecteur puis interrompu, et que tout
+    l'historique n'a jamais ete lu depuis ; sinon None. Rien tant qu'un collecteur tourne (il le termine).
+    `cst` : collector_status deja calcule."""
+    from agentwatch.collector import daemon as D
+    from agentwatch.collector import follow as F
+    if cst is None:
+        cst = D.collector_status(home)
+    if cst.get("alive") or cst.get("state") in ("starting", "unknown") or D.history_read(home):
+        return None
+    backfill = F.read_json(F.collector_status_path(str(home))).get("backfill")
+    if isinstance(backfill, dict) and backfill.get("done") is False:
+        return (f"historique pas encore entierement lu (rattrapage du collecteur interrompu) : `{command('start')}` ou "
+                f"`{command('collect --backfill')}` le termine")
     return None
 
 
@@ -244,6 +243,14 @@ def _catch_up(home: Path, cfg: dict[str, Any], store: Any, client: str | None = 
     collecteur continu tourne : il tient le verrou et lit deja. Jamais d'exception."""
     codex = client in (None, CLIENT_CODEX) and bool(_rollouts_cfg(cfg).get("auto_import", True))
     claude = client in (None, CLIENT_CLAUDE_CODE) and bool(_transcripts_cfg(cfg).get("auto_import", True))
+    try:
+        # * Avant tout : sans import automatique, le collecteur est le seul lecteur ; un rapport sur un historique lu a
+        #   moitie doit le dire, quel que soit le reglage.
+        unread = _unfinished_backfill(home)
+    except OSError:
+        unread = None
+    if unread:
+        _err(f"! {unread}")
     if not (codex or claude):
         return
     from agentwatch.collector import follow as F
@@ -253,9 +260,6 @@ def _catch_up(home: Path, cfg: dict[str, Any], store: Any, client: str | None = 
         #   concurrent reecrirait le meme etat.
         return
     try:
-        unread = _unfinished_backfill(F.read_json(F.collector_status_path(str(home))))   # * verrou tenu : rien ne tourne
-        if unread:
-            _err(f"! {unread}")
         if codex:
             out = _import_rollouts(home, cfg, store)
             if out["files"]:
@@ -290,6 +294,8 @@ def _import_claude(home: Path, cfg: dict[str, Any], store: Any, days: float | No
     except Exception as exc:  # noqa: BLE001 - un import rate ne doit pas empecher un rapport
         return {"files_checked": 0, "files_read": 0, "events_written": 0, "sessions": 0,
                 "errors": [f"{type(exc).__name__}: {exc}"]}
+    finally:
+        T.flush_index(str(home))     # * import ponctuel : index enregistre avant de rendre le verrou
 
 
 def _codex_version_from_rollouts(cfg: dict[str, Any] | None = None) -> str | None:
@@ -879,8 +885,7 @@ def cmd_prune(args: argparse.Namespace) -> int:
         _out(line)
     if args.dry_run and rows:
         # * Meme dossier que l'apercu : sans --home, la commande copiee viserait le dossier par defaut.
-        where = f"--home {_quote_arg(str(home))} " if args.home else ""
-        _out(f"pour supprimer : agentwatch {where}prune --days {days} (dossier {home})")
+        _out(f"pour supprimer : {command(f'prune --days {days}')} (dossier {home})")
     return 0
 
 
@@ -946,7 +951,7 @@ def cmd_import_transcripts(args: argparse.Namespace) -> int:
     lock = F.FollowLock(str(home))
     if not lock.acquire():
         _err("le collecteur AgentWatch lit deja les transcripts (verrou tenu) : il importe cette session lui-meme ; pour "
-             "une relecture complete, `agentwatch stop` puis relancer cette commande")
+             f"une relecture complete, `{command('stop')}` puis relancer cette commande")
         return 3
     try:
         return _import_targets(store, cfg, targets)
@@ -1018,16 +1023,14 @@ def cmd_import_rollouts(args: argparse.Namespace) -> int:
         sess = " ; ".join(f"{sid[:13]} : {s['threads']} fil(s), {s['events']} evenement(s)" for sid, s in out["sessions"].items())
         _out(f"{prefix}rollouts Codex : {out['files']} fichier(s) lu(s), {out['lines']} ligne(s), {out['events']} evenement(s), "
              f"{round(out['bytes'] / 1e6, 1)} Mo" + (f" ; {sess}" if sess else ""))
-        if out.get("skipped_zstd"):
-            from agentwatch.collector import rollout_io as RIO
-            _err(f"  ! {out['skipped_zstd']} rollout(s) .zst non lu(s) : {RIO.zstd_support()[1]}")
+        _warn_zstd(out)
         for e in out["errors"]:
             _err(f"  ! {e}")
 
     from agentwatch.collector import follow as F
     if getattr(args, "stop_follow", False):
         return _stop_follow(home, args.reason or "demande de l'operateur")
-    lock = F.FollowLock(str(home))
+    lock = F.FollowLock(str(home), "follow" if args.follow else "oneshot")
     if not lock.acquire():
         # * Un collecteur tient deja le verrou (suivi continu) : ni second suivi, ni import concurrent du meme etat.
         st = F.describe(str(home))
@@ -1046,13 +1049,23 @@ def cmd_import_rollouts(args: argparse.Namespace) -> int:
         lock.release()
 
 
+def _warn_zstd(out: dict[str, Any]) -> None:
+    if out.get("skipped_zstd"):
+        from agentwatch.collector import rollout_io as RIO
+        _err(f"  ! {out['skipped_zstd']} rollout(s) .zst non lu(s) : {RIO.zstd_support()[1]}")
+
+
 def _stop_follow(home: Path, reason: str, timeout: float = 90.0) -> int:
-    """Demande au suivi continu de s'arreter apres son cycle, et attend qu'il ait rendu le verrou. 0 : arrete (ou deja
-    arrete, ou seul un import ponctuel tient le verrou) ; 4 : toujours en marche apres le delai (suivi anterieur a
-    cette demande : il ne la lit pas)."""
+    """Demande au collecteur (ou au suivi `import-rollouts --follow`) de s'arreter apres son passage en cours, et
+    attend qu'il ait rendu le verrou. 0 : arrete (ou deja arrete, ou seul un import ponctuel tient le verrou) ; 4 :
+    toujours en marche apres le delai (la demande reste posee : il s'arretera a la fin de son passage), ou verrou
+    illisible."""
     from agentwatch.collector import daemon as D
     from agentwatch.collector import follow as F
     st = D.collector_status(home)
+    if st["state"] == "unknown":
+        _err(f"collecteur : {st['detail_fr']}")
+        return 4
     if not st["running"]:
         _out("suivi continu : deja arrete, rien a faire")
         return 0
@@ -1063,16 +1076,16 @@ def _stop_follow(home: Path, reason: str, timeout: float = 90.0) -> int:
         return 0
     F.request_stop(str(home), reason)
     deadline = time.time() + timeout
-    try:
-        while time.time() < deadline:
-            if not F.is_running(str(home)):
-                stopped = (D.collector_status(home).get("stopped") or F.read_status(str(home)).get("stopped") or {})
-                _out(f"suivi continu : arrete ({stopped.get('reason') or 'arret non consigne'})")
-                return 0
-            time.sleep(0.5)
-    finally:
-        F.clear_stop(str(home))      # * demande lue (deja retiree) ou restee sans lecteur : rien ne doit trainer
-    _err(f"suivi continu : toujours en marche apres {timeout:g} s (un suivi anterieur a cette commande ne lit pas la demande)")
+    while time.time() < deadline:
+        if not F.is_running(str(home)):
+            F.clear_stop(str(home))      # * deja retiree par le collecteur ; jamais laissee derriere soi
+            stopped = (D.collector_status(home).get("stopped") or F.read_status(str(home)).get("stopped") or {})
+            _out(f"suivi continu : arrete ({stopped.get('reason') or 'arret non consigne'})")
+            return 0
+        time.sleep(0.5)
+    # * La demande reste posee : le collecteur la lit a la fin de son passage en cours (un premier passage peut durer).
+    _err(f"collecteur : toujours en marche apres {timeout:g} s (pid {st.get('pid') or 'inconnu'}) ; l'arret est demande, "
+         "il s'arretera a la fin de son passage en cours (sinon : Ctrl+C dans sa fenetre, ou arreter ce processus)")
     return 4
 
 
@@ -1095,6 +1108,8 @@ def _follow(home: Path, args: argparse.Namespace, once: Any, show: Any, digest: 
             line = digest.line()
             _out(time.strftime("%H:%M:%S ") + line)
             F.append_log(str(home), line)
+            if status["cycles"] == 1:
+                _warn_zstd(out)
         elif status["cycles"] == 1:
             show(out, True)
         for e in out["errors"]:
@@ -1105,6 +1120,12 @@ def _follow(home: Path, args: argparse.Namespace, once: Any, show: Any, digest: 
         F.write_status(str(home), status)
 
     F.clear_stop(str(home))          # * une demande restee d'un suivi precedent ne doit pas arreter celui-ci
+    # * Etat ecrit avant le premier passage (qui peut durer) : doctor et `stop` voient ce suivi des son demarrage.
+    status["started_epoch"] = time.time()
+    try:
+        F.write_status(str(home), status)
+    except OSError:
+        pass
     F.append_log(str(home), f"suivi demarre (pid {os.getpid()}, toutes les {interval:g} s, depot {status['repo']}, AgentWatch {__version__})")
     reason = "interruption clavier"
     try:
@@ -1152,24 +1173,25 @@ def cmd_start(args: argparse.Namespace) -> int:
         ok, detail = RIO.zstd_support()
         if not ok:
             _err(f"! {detail}")
-    notice = None
-    if collect and _nothing_read_yet(home):
-        notice = ("Premier lancement : le collecteur lit tout l'historique de Claude Code et de Codex en arriere-plan "
-                  "(quelques minutes) ; la console est utilisable pendant ce temps (page Sante : avancement).")
+    notice = _history_notice(home) if collect else None
     return run_console(home=home, port=args.port, open_browser=not getattr(args, "no_browser", False),
-                       with_collector=collect, cfg=cfg, notice=notice)
+                       with_collector=collect, cfg=cfg, notice=notice, no_collector=not collect)
 
 
-def _nothing_read_yet(home: Path) -> bool:
-    """Aucun historique encore lu dans ce dossier : ni collecteur lance, ni transcript ni rollout suivi."""
-    from agentwatch.collector import rollouts as R
-    from agentwatch.collector import transcripts as T
-    if (home / "import" / "collector.json").is_file():
-        return False
+def _history_notice(home: Path) -> str | None:
+    """Message du premier lancement (ou de la reprise d'une premiere lecture interrompue) : tout l'historique n'a encore
+    jamais ete lu en entier. Les lectures avant un rapport, bornees a quelques jours, ne comptent pas."""
+    from agentwatch.collector import daemon as D
     try:
-        return not (T.load_index(str(home)).get("files") or R.load_state(str(home)).get("files"))
-    except (OSError, ValueError, TypeError, AttributeError):
-        return False
+        if D.history_read(home):
+            return None
+        resumed = (home / "import" / "collector.json").is_file()
+    except OSError:
+        return None
+    what = ("Reprise de la premiere lecture : le collecteur termine de lire l'historique" if resumed else
+            "Premier lancement : le collecteur lit tout l'historique")
+    return (f"{what} de Claude Code et de Codex en arriere-plan (quelques minutes) ; la console est utilisable pendant "
+            "ce temps (page Sante : avancement).")
 
 
 def cmd_stop(args: argparse.Namespace) -> int:
@@ -1183,13 +1205,17 @@ def cmd_stop(args: argparse.Namespace) -> int:
     other = SV.find_console(home, args.port, wait_s=STOP_FIND_S)
     if other:
         port = other["port"]
-        if not SV.request_shutdown(port):
+        if not _ask_console_stop(home, port):
             _err(f"la console (http://127.0.0.1:{port}/, processus {other.get('pid')}) ne repond pas a la demande "
                  "d'arret : Ctrl+C dans sa fenetre, ou arreter ce processus")
             return 4
         # * Arretee quand elle a rendu son dossier : apres la fin de ses analyses en cours, pas a la fermeture du port.
+        #   Une console relancee entre-temps (`start` qui attendait) tient le dossier a son tour : seule celle-ci compte.
+        mine = (SV.read_instance(home) or {}).get("pid") == other.get("pid")
         deadline, told = time.time() + STOP_CONSOLE_S, False
         while SV.console_held(home):
+            if mine and (SV.read_instance(home) or {}).get("pid") != other.get("pid"):
+                break
             if time.time() >= deadline:
                 _err(f"la console (http://127.0.0.1:{port}/, processus {other.get('pid')}) tourne toujours apres "
                      f"{STOP_CONSOLE_S:g} s : Ctrl+C dans sa fenetre, ou arreter ce processus")
@@ -1213,6 +1239,21 @@ def cmd_stop(args: argparse.Namespace) -> int:
     if not did:
         _out(f"rien a arreter : aucune console ni collecteur AgentWatch en marche pour {home}")
     return 0
+
+
+def _ask_console_stop(home: Path, port: int) -> bool:
+    """Demande d'arret a la console, retentee tant qu'elle tient son dossier (occupee, elle peut tarder a repondre).
+    Vrai aussi si elle s'arrete deja (une demande precedente arrivee malgre un delai depasse)."""
+    from agentwatch.console import server as SV
+    deadline = time.time() + STOP_FIND_S
+    while True:
+        if SV.request_shutdown(port):
+            return True
+        if not SV.console_held(home) or SV.port_free(port):
+            return True          # * partie, ou port deja ferme : elle finit son arret (verifie ensuite)
+        if time.time() >= deadline:
+            return False
+        time.sleep(0.5)
 
 
 def cmd_collect(args: argparse.Namespace) -> int:
@@ -1251,6 +1292,11 @@ def cmd_collect(args: argparse.Namespace) -> int:
                 done = "termine sans les rollouts .zst (voir agentwatch doctor)"
             _out(f"rattrapage {done} en {res.get('duration_ms', 0) / 1000:.0f} s")
         return 0
+    for w in cfg["_config_warnings"]:
+        _err(f"! {w}")
+    ok, detail = RIO.zstd_support()
+    if not ok and "codex" in collector.sources:
+        _err(f"! {detail}")
     _out(f"Collecteur AgentWatch : {home} (Ctrl+C pour arreter)")
     return D.run_follow(home, cfg, 2.0, _out, _err)
 
@@ -1288,7 +1334,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     cfg = load_config(home)
     _out(f"AgentWatch {__version__} - diagnostic")
     _out(f"- Python : {sys.version.split()[0]} ({sys.executable}) ; plateforme {sys.platform}")
-    _out(f"- Dossier de donnees : {home} ({'present' if home.is_dir() else 'absent, sera cree'})")
+    not_dir = home.exists() and not home.is_dir()
+    _out(f"- Dossier de donnees : {home} ("
+         + ("existe mais n'est pas un dossier : rien ne peut y etre enregistre" if not_dir else
+            "present" if home.is_dir() else "absent, sera cree") + ")")
     if _under_appdata(home):
         _out("    ! ce dossier est sous AppData : une application de bureau empaquetee (MSIX, ex. Claude) redirige ses "
              "ecritures AppData vers un dossier prive, donc les hooks et votre terminal ne verraient pas les memes fichiers. "
@@ -1304,6 +1353,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     else:
         _out(f"- Affichage Rich (optionnel) : absent pour cet interpreteur ; installer avec : {rich_view.install_command()}")
     # * doctor ne cree rien : le test d'ecriture ne se fait que si le dossier existe deja.
+    issues: list[str] = []
+    if not_dir:
+        issues.append(f"{home} n'est pas un dossier : rien ne peut etre enregistre (choisir un autre --home)")
     if home.is_dir():
         try:
             probe = home / f".probe-{os.getpid()}"
@@ -1312,6 +1364,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             _out("- Ecriture dans le dossier de donnees : ok")
         except OSError as exc:
             _out(f"- Ecriture dans le dossier de donnees : ECHEC ({exc})")
+            issues.append(f"dossier de donnees non inscriptible ({home}) : rien ne peut etre enregistre ; verifier ses droits")
     else:
         _out("- Ecriture dans le dossier de donnees : non testee (dossier cree par `configure --apply` ou au premier evenement)")
     store = EventStore(home, cfg)
@@ -1326,9 +1379,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     try:
         cst = D.collector_status(home)
         _out(f"- Collecteur continu : {cst['state']} ; {cst['detail_fr']}")
-        unread = _unfinished_backfill(cst)
+        unread = _unfinished_backfill(home, cst)
         if unread:
             _out(f"    ! {unread}")
+            issues.append(unread)
     except OSError as exc:
         _out(f"- Collecteur continu : etat illisible ({exc})")
     diags = store.read_diagnostics()
@@ -1432,7 +1486,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 _out(f"    ! erreur de collecte du {e.get('time')} : {e.get('error')}")
     from agentwatch.collector.health import collection_status
     try:
-        rows = collection_status(home, cfg, store)
+        rows = collection_status(home, cfg, store, write=False)      # * doctor n'ecrit rien, pas meme un cache
     except Exception as exc:  # noqa: BLE001 - un diagnostic ne doit pas s'arreter
         rows = []
         _out(f"- Collecte par client : verification impossible ({exc})")
@@ -1441,15 +1495,17 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         for r in rows:
             _out(f"    {r['client']} : {r['state']} ({r.get('source') or '?'}) ; {r['detail_fr']}"
                  + (f" ; correction : {r['fix_fr']}" if r.get("fix_fr") else ""))
-    health = trust_alerts + _health(home, cfg, store)
-    todo = [r for r in rows if r.get("state") != "ok"]
-    if health:
-        _out("- Sante de la collecte (panne silencieuse) :")
-        for h in health:
-            _out(f"    ! {h['client']} : {h['message']}")
-    elif todo:
-        _out("- Sante de la collecte : a corriger pour " + ", ".join(f"{r['client']} ({r['state']})" for r in todo)
-             + " : voir « Collecte par client » ci-dessus")
+    health = trust_alerts + _health(home, cfg, store, write=False)
+    # * Resume = tout ce qui est signale plus haut : alertes de sante, lignes par client pas ok (sans alerte deja
+    #   ecrite pour ce client), historique interrompu, dossier inutilisable.
+    issues += [f"{h['client']} : {h['message']}" for h in health]
+    warned = {h["client"] for h in health}
+    issues += [f"{r['client']} ({r['state']}) : {r['detail_fr']}" + (f" ; correction : {r['fix_fr']}" if r.get("fix_fr") else "")
+               for r in rows if r.get("state") != "ok" and r["client"] not in warned]
+    if issues:
+        _out("- Sante de la collecte : a corriger" + (" (panne silencieuse)" if health else "") + " :")
+        for line in issues:
+            _out(f"    ! {line}")
     else:
         # * Ne pas dire « hooks presents » pour un client qui n'en a pas : Codex est lu dans ses rollouts, sans hook.
         _out("- Sante de la collecte : rien a signaler (interpreteur et point d'entree en place ; pour chaque client, la voie "
@@ -1463,9 +1519,14 @@ def cmd_doctor(args: argparse.Namespace) -> int:
          + f" ; dossier {T.claude_projects_dir(cfg)} ; {len(tindex.get('files') or {})} fichier(s) suivi(s)"
          + (f" ; derniere lecture {tlr.get('time')} ({tlr.get('files_read')} lu(s), {tlr.get('events')} evenement(s), "
             f"{tlr.get('errors')} erreur(s))" if tlr else ""))
-    _out("Rappel : AgentWatch lit passivement les transcripts Claude Code et les rollouts Codex (hooks optionnels) et ne "
-         "lance jamais Codex sans --codex-trust ; seule la version de Claude Code est lue (`claude --version`, doctor et "
-         "configure) ; voir docs/compatibility.md pour les limites par client.")
+    probe_on = bool(getattr(args, "codex_trust", False)) or (isinstance(cfg.get("health"), dict)
+                                                           and cfg["health"].get("codex_trust_probe") is True)
+    _out("Rappel : la collecte lit passivement les transcripts Claude Code et les rollouts Codex (hooks optionnels) et ne "
+         "lance aucun client ; doctor et configure lisent `claude --version` ; doctor ne lance `codex app-server` "
+         "qu'avec --codex-trust ou health.codex_trust_probe"
+         + (" (demande ici)" if probe_on and not args.no_codex_trust else "")
+         + " ; le chat de la console lance le client choisi (`codex exec` ou `claude --print`) quand vous lui envoyez "
+         "une question ; limites par client : docs/compatibility.md.")
     return 0
 
 
@@ -1806,6 +1867,7 @@ def main(argv: list[str] | None = None) -> int:
     if getattr(args, "func", None) is None:
         # * `agentwatch` seul : collecteur + console, comme `agentwatch start`.
         args = parser.parse_args([*(argv if argv is not None else sys.argv[1:]), "start"])
+    set_hint_home(getattr(args, "home", None))      # * commandes conseillees : meme dossier que celle-ci
     try:
         return int(args.func(args) or 0)
     except SystemExit:
@@ -1819,3 +1881,5 @@ def main(argv: list[str] | None = None) -> int:
         if os.environ.get("AGENTWATCH_DEBUG"):
             raise
         return 2
+    finally:
+        set_hint_home(None)         # * main appele dans un meme processus (tests, outils) : rien ne reste d'un appel

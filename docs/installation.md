@@ -204,6 +204,8 @@ bureau empaquetee (MSIX) y redirige ses ecritures (`doctor` le signale).
                                  etat de lecture des transcripts
   import/collector.json          battement du collecteur (porte aussi les cles de l'ancien follow.json)
   import/follow.lock             verrou du collecteur (un seul a la fois)
+  import/follow.holder.json      qui tient le verrou : pid, collecteur / suivi Codex / import ponctuel, depuis quand
+  import/history.json            date de la premiere lecture complete de l'historique (avis de premier lancement)
   import/follow.stop             demande d'arret ecrite par `agentwatch stop` ou --stop-follow
   logs/collector.log             journal du collecteur (une meme erreur au plus toutes les 10 min)
   console/console.sqlite3        base de la console
@@ -216,7 +218,7 @@ bureau empaquetee (MSIX) y redirige ses ecritures (`doctor` le signale).
 ```
 
 Rien n'est jamais ecrit dans les projets observes, ni dans `~/.claude` ou `~/.codex`, sauf les entrees de hooks quand
-vous lancez `configure --apply`.
+vous lancez `configure --apply`, et leur retrait par `uninstall --apply`.
 
 ## Reglages (config.json)
 
@@ -238,7 +240,7 @@ Les valeurs absentes prennent leur defaut. Seule `AGENTWATCH_HOME` est lue dans 
 | `detailed_excerpts` / `detailed_excerpt_chars` | false / 240 | Extraits bornes de sortie (a activer explicitement). |
 | `store_tool_descriptions` | false | Descriptions libres des appels. |
 | `mcp_param_allowlist` / `mcp_param_value_max_chars` | liste / 300 | Parametres MCP gardes en clair ; les autres : cle + empreinte. |
-| `case_insensitive_paths` | true sous Windows | Comparaison des chemins. |
+| `case_insensitive_paths` | true sous Windows, false ailleurs | Comparaison des chemins (absent de l'exemple : depend de la plateforme). |
 | `error_trailer_patterns` | null | Lignes de fin de sortie retirees avant de lire un diagnostic (null = motifs par defaut). |
 
 **`collector`** (`agentwatch start`, `agentwatch collect`)

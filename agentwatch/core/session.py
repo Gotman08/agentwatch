@@ -29,13 +29,20 @@ def load_session(store: EventStore, client: str, skey: str, cfg: dict[str, Any])
 
 def project_matches(needle: str | None, project_dir: Any) -> bool:
     """Filtre --project : `needle` contenu dans le dossier du projet, sans tenir compte de la casse ni du separateur
-    (barre oblique ou barre inverse : un chemin Windows tape tel quel correspond). Sans filtre : vrai."""
+    (barre oblique ou barre inverse : un chemin Windows tape tel quel correspond). Les dossiers sous le dossier
+    utilisateur sont enregistres en `~/...` (mask_home_dir) : un chemin complet tape est ramene a la meme forme. Sans
+    filtre, ou filtre vide une fois normalise (barre oblique ou inverse seule) : vrai."""
     if not needle:
         return True
+    import os
+    from agentwatch.collector.privacy import mask_home
+    home = os.path.expanduser("~")
 
     def norm(value: Any) -> str:
-        return str(value or "").replace("\\", "/").rstrip("/").lower()
-    return norm(needle) in norm(project_dir)
+        text = str(value or "")
+        return (mask_home(text, home) or text).replace("\\", "/").rstrip("/").lower()
+    want = norm(needle)
+    return not want or want in norm(project_dir)
 
 
 ROWS_CACHE = ("index", "session-rows.json")

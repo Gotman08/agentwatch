@@ -13,7 +13,6 @@
   "store_tool_descriptions": false,
   "detailed_excerpts": false,
   "detailed_excerpt_chars": 240,
-  "case_insensitive_paths": true,
   "mcp_param_allowlist": [
     "path",
     "file_path",

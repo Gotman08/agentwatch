@@ -7,7 +7,7 @@
   (voir la section Console ci-dessous).
 - Tout l'etat vit sous le dossier de donnees (`~/.agentwatch` par defaut). Rien n'est jamais
   ecrit dans les projets observes, ni dans `~/.claude` ou `~/.codex`, sauf les entrees de hooks
-  quand vous lancez `configure --apply` (avec sauvegarde).
+  quand vous lancez `configure --apply` (avec sauvegarde), et leur retrait par `uninstall --apply`.
 - Liste de champs autorises : seuls les parametres enumeres par outil sont conserves en
   clair (voir `docs/events.md`). Les autres cles ne sont gardees que sous forme
   `nom + empreinte de la valeur`.

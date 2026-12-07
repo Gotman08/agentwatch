@@ -40,7 +40,7 @@ Codex écrit ses rollouts compressés (`.jsonl.zst`). Sous Python 3.11 à 3.13 s
 
 **Rien à configurer.** Les transcripts Claude Code (`~/.claude/projects`) et les rollouts Codex (`~/.codex/sessions`) sont lus en lecture seule. Les hooks sont optionnels : ils ajoutent des événements absents des journaux, comme les notifications et les demandes de permission (voir [l'installation](docs/installation.md#hooks-optionnels)).
 
-Options de `start` : `--port N` (5330 par défaut), `--no-browser`, `--no-collector`. Dossier de données : `~/.agentwatch`, ou `--home` / `AGENTWATCH_HOME`.
+Options de `start` : `--port N` (5330 par défaut), `--no-browser`, `--no-collector`. Dossier de données : `~/.agentwatch`, ou `--home` / `AGENTWATCH_HOME`. Les commandes conseillées dans les messages reprennent votre `--home`.
 
 ## La console page par page
 
@@ -146,7 +146,7 @@ Détails : [docs/detectors.md](docs/detectors.md#estimations-et-classement) et [
 ## Confidentialité
 
 - **Local** : collecte, analyse et console restent sur la machine. La console n'écoute que sur 127.0.0.1.
-- **Lecture seule** : rien n'est jamais écrit dans les projets observés, ni dans `~/.claude` ou `~/.codex`, sauf les entrées de hooks (et leur sauvegarde `.bak-agentwatch-*`) quand vous lancez vous-même `configure --apply`. Tout l'état est sous `~/.agentwatch`.
+- **Lecture seule** : rien n'est jamais écrit dans les projets observés, ni dans `~/.claude` ou `~/.codex`, sauf les entrées de hooks (et leur sauvegarde `.bak-agentwatch-*`) quand vous lancez vous-même `configure --apply`, et leur retrait par `uninstall --apply`. Tout l'état est sous `~/.agentwatch`.
 - **Pas de texte conservé** : des transcripts et rollouts, seuls des nombres, des identifiants et des empreintes HMAC locales sont gardés. Les prompts de délégation (Agent) ne laissent qu'une empreinte et des longueurs. Les motifs répétés sont reconnus par empreintes, sans texte.
 - **Chat** : poser une question envoie au fournisseur choisi (Codex ou Claude) le message et le contexte que vous avez prévisualisé.
 - **Exports détaillés** : `inspect` et les brouillons peuvent contenir du texte en clair. Relisez-les avant de les partager ; le masquage des secrets est heuristique.
@@ -170,7 +170,7 @@ agentwatch doctor
 | Collecteur `busy` | Un import ponctuel (avant un rapport) tient le verrou : attendre la fin. |
 | Client `stale` | Le client a été actif mais aucun événement récent : vérifier que le collecteur tourne. |
 | Client `partial` | Hooks installés pour un seul projet et transcripts non lus : `agentwatch start`, ou hooks en portée `user`. |
-| Client `off` | Ni hooks ni lecture des journaux pour ce client (`transcripts.auto_import` ou `rollouts.auto_import` désactivé, source retirée de `collector.sources`) : réactiver dans `config.json`, puis `agentwatch start`. |
+| Client `off` | Ni hooks ni lecture des journaux pour ce client (`transcripts.auto_import` ou `rollouts.auto_import` désactivé, source retirée de `collector.sources`) : réactiver dans `config.json`, puis `agentwatch stop` et `agentwatch start` (la config n'est lue qu'au lancement). |
 | « Le port 5330 n'est pas disponible » | Un autre programme l'utilise. Le message propose le port libre suivant : `agentwatch start --port 5331`. |
 | Le disque se remplit | `prune` est toujours manuel. Lancez d'abord `agentwatch prune --dry-run` : sur un vrai historique, 30 jours de rétention suppriment souvent la plupart des sessions. Augmentez `retention_days` si besoin. |
 

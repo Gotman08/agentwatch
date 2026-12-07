@@ -737,8 +737,10 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines += ["## Statistiques descriptives", "",
               f"- Evenements : {st['events']} ; appels correles : {st['calls']} ; statuts : {st['status']}",
               f"- Correlation : {st['correlation']}"]
+    passive = ("lecture passive des transcripts Claude Code" if prov.get("collection") == "transcript"
+               else "lecture passive des rollouts Codex")
     if rollout_only and not (st.get("hook_overhead_ms") or {}).get("n"):
-        lines.append("- Surcharge des hooks : sans objet, aucun hook dans cette session (lecture passive des rollouts)")
+        lines.append(f"- Surcharge des hooks : sans objet, aucun hook dans cette session ({passive})")
     else:
         lines.append(f"- Surcharge des hooks (dans le processus, hors demarrage de l'interpreteur) : {st['hook_overhead_ms']}")
     lines.append(f"- Tokens, releves mesures : {st['usage']['status']} ({st['usage']['note']})")
@@ -759,8 +761,8 @@ def render_markdown(report: dict[str, Any]) -> str:
                          f"{t['input_tokens']} ({t['cached_input_tokens']}) | {t['output_tokens']} ({t['reasoning_output_tokens']}) | "
                          f"{_fmt(t.get('windows'))} |")
         lines.append("")
-    recon_header = ("Duree reconstruite entre horodatages du rollout, mediane (n)" if rollout_only
-                    else "Duree reconstruite mediane (n)")
+    recon_header = (f"Duree reconstruite entre horodatages du {'transcript' if prov.get('collection') == 'transcript' else 'rollout'}"
+                    ", mediane (n)" if rollout_only else "Duree reconstruite mediane (n)")
     client_header = "Duree ecrite par le client, mediane (n)" if rollout_only else "Duree client mediane (n)"
     lines += [
               f"| Outil | Appels | Erreurs | Statut inconnu | Ouverts | Sortie brute de l'outil (octets, mesures) | {client_header} | {recon_header} | "

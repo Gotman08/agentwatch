@@ -19,7 +19,7 @@ from agentwatch.collector import follow as F
 from agentwatch.collector import rollout_io as RIO
 from agentwatch.collector import transcripts as T
 from agentwatch.collector.store import EventStore
-from agentwatch.config import load_config
+from agentwatch.config import load_config, set_hint_home
 from agentwatch.console import server as SV
 from agentwatch.console.storage import console_lock
 from agentwatch.core.session import project_matches
@@ -66,6 +66,7 @@ class Fixture(unittest.TestCase):
 
     def tearDown(self) -> None:
         _forget_index()
+        set_hint_home(None)         # * fixe par `cli.main` : ne pas le laisser aux tests suivants
         self.tmp.cleanup()
 
     def config(self, extra: dict) -> None:
@@ -153,12 +154,14 @@ class ImportDuplicatesTests(Fixture):
         store = EventStore(self.home, cfg)
         T.import_changed(str(self.home), cfg, store=store)
         self.transcript(sid, _turns(sid, 1, 1, minute=5), mode="a")
-        T.import_changed(str(self.home), cfg, store=store)   # * moins de index_save_s apres : ecriture differee
+        # * Collecteur continu (`deadline`), moins de index_save_s apres, aucun total de session du : ecriture differee.
+        with mock.patch.object(T, "_usage_due", return_value=False):
+            T.import_changed(str(self.home), cfg, store=store, deadline=time.monotonic() + 60)
         self.assertIn(store.home_s, T._DIRTY)
         T.flush_index()                                        # * fin du collecteur (Collector._loop, backfill)
         _forget_index()
         out = T.import_changed(str(self.home), cfg, store=store)
-        self.assertEqual(out["events_written"], 0)
+        self.assertLessEqual(out["events_written"], 1, "au plus le total de session retenu au passage precedent")
         self.assertNoDuplicate(sid)
 
     def test_collector_loop_flushes_the_index_before_releasing_its_lock(self) -> None:
@@ -289,7 +292,8 @@ class DoctorTests(Fixture):
             code, out, _ = self.main("doctor")
         self.assertEqual(code, 0)
         self.assertIn("claude-code : stale", out)
-        self.assertIn("Sante de la collecte : a corriger pour claude-code (stale)", out)
+        self.assertIn("Sante de la collecte : a corriger :", out)
+        self.assertIn("! claude-code (stale) :", out)
         self.assertNotIn("rien a signaler", out)
         self.assertNotIn("sans jamais lancer ni interroger les clients", out)
 
@@ -366,7 +370,8 @@ class CommandTests(Fixture):
         old.session_start(); old.read("a.py")
         code, out, _ = self.main("prune", "--days", "30", "--dry-run")
         self.assertEqual(code, 0)
-        self.assertIn(f"agentwatch --home {cli._quote_arg(str(self.home))} prune --days 30", out)
+        from agentwatch.config import quote_arg
+        self.assertIn(f"agentwatch --home {quote_arg(str(self.home))} prune --days 30", out)
 
     def test_transcript_only_report_names_its_source_and_version(self) -> None:
         sid = "aaaaaaaa-aaaa-bbbb-cccc-00000000000a"
@@ -401,6 +406,8 @@ class SettingsTests(Fixture):
         example = Path(__file__).resolve().parent.parent / "examples" / "config" / "agentwatch.config.example.json"
         defaults = json.loads(json.dumps(DEFAULTS))
         defaults["rollouts"]["auto_import"] = defaults["transcripts"]["auto_import"] = True   # * coupes par tests/__init__
+        # * Depend de la plateforme (vrai sous Windows) : absent de l'exemple, sinon il l'imposerait partout.
+        del defaults["case_insensitive_paths"]
         self.assertEqual(json.loads(example.read_text(encoding="utf-8")), defaults)
 
 

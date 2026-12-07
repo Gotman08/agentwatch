@@ -161,12 +161,13 @@ def _rollout_state(home: Path) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------- evenements recus (heure d'evenement)
-def client_event_times(store: EventStore) -> dict[str, dict[str, Any]]:
+def client_event_times(store: EventStore, write: bool = True) -> dict[str, dict[str, Any]]:
     """Par client : {"origins": {origine: heure ns du dernier evenement}, "sessions": n}. Heures d'evenement lues dans
-    les noms du spool et l'index des segments (session_index), jamais les dates des fichiers du store."""
+    les noms du spool et l'index des segments (session_index), jamais les dates des fichiers du store. `write` False
+    (doctor) : le cache des resumes n'est ni cree ni mis a jour."""
     from agentwatch.collector import session_index as SI
     out: dict[str, dict[str, Any]] = {}
-    for (client, _), summary in SI.store_summaries(store.home_s).items():
+    for (client, _), summary in SI.store_summaries(store.home_s, write=write).items():
         c = out.setdefault(client, {"origins": {}, "sessions": 0})
         c["sessions"] += 1
         for origin, ns in summary["origins"].items():
@@ -244,29 +245,75 @@ def _silent_detail(code: str, activity: float, origins: dict[str, int], where: s
             f"({int((activity - last) / 60)} min sans evenement) : collecte probablement cassee")
 
 
-_FIX_START = "lancer `agentwatch start` (collecteur continu)"
-_FIX_SCOPE = ("lancer `agentwatch start` pour lire les transcripts de tous les projets, ou installer les hooks pour tous "
-              "les projets : `agentwatch configure --client claude-code --scope user --apply`")
+def _fix_start() -> str:
+    from agentwatch.config import command
+    return f"lancer `{command('start')}` (collecteur continu)"
 
 
-def _claude_row(home: Path, cfg: dict[str, Any], origins: dict[str, int], silence: float) -> dict[str, Any]:
+def _fix_scope() -> str:
+    from agentwatch.config import command
+    return (f"lancer `{command('start')}` pour lire les transcripts de tous les projets, ou installer les hooks pour "
+            f"tous les projets : `{command('configure --client claude-code --scope user --apply')}`")
+
+
+# * Qui lit vraiment les journaux natifs, et pas seulement ce que la configuration prevoit : le collecteur en marche
+#   (avec SES sources), sinon la lecture avant les rapports (`auto_import` : impossible tant qu'un collecteur tient le
+#   verrou), sinon le collecteur deja lance une fois dans ce dossier (arrete pour l'instant) avec cette source.
+def readers(home: Path, cfg: dict[str, Any]) -> dict[str, Any]:
+    from agentwatch.collector import daemon as D
+    try:
+        cst = D.collector_status(home)
+    except OSError:
+        cst = {}
+    held = cst.get("state") in ("running", "follow", "stalled", "starting")
+    return {"held": held, "running_sources": list(cst.get("sources") or []) if held else [],
+            "ever": cst.get("state") not in (None, "never"), "sources": list(D.settings(cfg)["sources"])}
+
+
+def _reading(r: dict[str, Any], source: str, auto: bool, seen: bool) -> bool:
+    if r["held"]:
+        return source in r["running_sources"]
+    if auto:
+        return True
+    return source in r["sources"] and (r["ever"] or seen)
+
+
+def _fix_enable(source: str, section: str, r: dict[str, Any]) -> str:
+    """Correction d'un client que personne ne lit. Une valeur de config.json n'est relue qu'au demarrage : arreter
+    puis relancer, pas seulement relancer (qui ouvrirait la console deja en marche)."""
+    from agentwatch.config import command
+    restart = f"`{command('stop')}` puis `{command('start')}`"
+    if source not in r["sources"]:
+        return f"ajouter \"{source}\" a `collector.sources` dans config.json, puis {restart}"
+    if r["held"]:
+        return f"le collecteur en marche a ete lance sans la source {source} : {restart}"
+    return f"{_fix_start()}, ou activer `{section}.auto_import` dans config.json"
+
+
+def _fix_reader(r: dict[str, Any]) -> str:
+    from agentwatch.config import command
+    if r["held"]:
+        return f"le collecteur tourne : attendre la fin de son rattrapage, sinon voir son journal (`{command('doctor')}`)"
+    return f"verifier que le collecteur tourne : {_fix_start()}"
+
+
+def _claude_row(home: Path, cfg: dict[str, Any], origins: dict[str, int], silence: float,
+                rd: dict[str, Any] | None = None) -> dict[str, Any]:
     from agentwatch.collector.transcripts import claude_projects_dir
     client, where = CLIENT_CLAUDE_CODE, str(claude_projects_dir(cfg))
     meta = read_install_meta(home, client)
     activity = claude_activity(cfg)
     newest = max(activity.values(), default=None)
-    # * Lecture des transcripts active : deja des evenements lus, ou lecture prevue (collecteur avec la source claude,
-    #   ou lecture avant sessions/report : transcripts.auto_import). Comme les rollouts pour Codex.
-    sources = _section(cfg, "collector").get("sources", ["claude"])
-    transcripts = (ORIGIN_TRANSCRIPTS in origins or bool(_section(cfg, "transcripts").get("auto_import", True))
-                   or (isinstance(sources, (list, tuple)) and "claude" in sources))
+    rd = rd if rd is not None else readers(home, cfg)
+    read_once = ORIGIN_TRANSCRIPTS in origins
+    transcripts = _reading(rd, "claude", bool(_section(cfg, "transcripts").get("auto_import", True)), read_once)
     expected = ORIGIN_TRANSCRIPTS if transcripts or not meta else ORIGIN_HOOKS
     if not meta and not transcripts:
         return _row(client, STATE_OFF, "not_collected", origins, expected, newest,
                     "ni hooks ni lecture des transcripts : rien n'est collecte pour Claude Code ; " + _seen(origins, newest),
-                    "activer `transcripts.auto_import` (ou la source claude de `collector.sources`) dans config.json puis "
-                    + _FIX_START)
-    since = None if transcripts else _parse_iso(meta.get("configured_at"))
+                    _fix_enable("claude", "transcripts", rd))
+    # * Hooks installes, transcripts pas encore lus : l'activite anterieure a l'installation n'est pas un silence.
+    since = None if transcripts and (read_once or not meta) else _parse_iso((meta or {}).get("configured_at"))
     roots = None if transcripts else claude_hook_roots(meta)
     if roots:
         in_scope = max((activity[r] for r in roots if r in activity), default=None)
@@ -278,12 +325,12 @@ def _claude_row(home: Path, cfg: dict[str, Any], origins: dict[str, int], silenc
         if outside is not None:
             return _row(client, STATE_PARTIAL, CODE_OUTSIDE_SCOPE, origins, expected, newest,
                         f"hooks installes seulement pour {roots[0]} et transcripts non lus : activite dans d'autres projets "
-                        f"(derniere le {_fmt(outside)}) non collectee ; ce n'est pas une panne", _FIX_SCOPE)
+                        f"(derniere le {_fmt(outside)}) non collectee ; ce n'est pas une panne", _fix_scope())
         return _row(client, STATE_OK, "ok", origins, expected, newest, _seen(origins, newest), "")
     code = _silence_code(newest, max(origins.values(), default=None), since, silence)
     if code:
-        fix = (f"verifier que le collecteur tourne : {_FIX_START}" if transcripts
-               else f"verifier les hooks : `agentwatch doctor` ; ou {_FIX_START} pour lire les transcripts sans hooks")
+        fix = (_fix_reader(rd) if transcripts
+               else f"verifier les hooks : `agentwatch doctor` ; ou {_fix_start()} pour lire les transcripts sans hooks")
         return _row(client, STATE_STALE, code, origins, expected, newest, _silent_detail(code, newest, origins, where), fix)
     if newest is None and not origins:
         return _row(client, STATE_OK, "no_activity", origins, expected, None,
@@ -291,21 +338,25 @@ def _claude_row(home: Path, cfg: dict[str, Any], origins: dict[str, int], silenc
     return _row(client, STATE_OK, "ok", origins, expected, newest, _seen(origins, newest), "")
 
 
-def _codex_row(home: Path, cfg: dict[str, Any], origins: dict[str, int], silence: float) -> dict[str, Any]:
+def _codex_row(home: Path, cfg: dict[str, Any], origins: dict[str, int], silence: float,
+               rd: dict[str, Any] | None = None) -> dict[str, Any]:
     client, where = CLIENT_CODEX, str(codex_sessions_dir(cfg))
     meta = read_install_meta(home, client)
-    rollouts = bool(_section(cfg, "rollouts").get("auto_import", True)) or ORIGIN_ROLLOUTS in origins
+    rd = rd if rd is not None else readers(home, cfg)
+    read_once = ORIGIN_ROLLOUTS in origins
+    # * Comme Claude : le collecteur lit les rollouts s'il a la source codex, quel que soit `rollouts.auto_import`.
+    rollouts = _reading(rd, "codex", bool(_section(cfg, "rollouts").get("auto_import", True)), read_once)
     expected = ORIGIN_ROLLOUTS if rollouts else ORIGIN_HOOKS
     if not meta and not rollouts:
         return _row(client, STATE_OFF, "not_collected", origins, expected, None,
                     "ni hooks ni lecture des rollouts : rien n'est collecte pour Codex",
-                    "activer `rollouts.auto_import` dans config.json puis " + _FIX_START)
+                    _fix_enable("codex", "rollouts", rd))
     activity = client_activity_mtime(client, cfg, _rollout_state(home))
-    since = None if rollouts else _parse_iso(meta.get("configured_at"))
+    since = None if rollouts and (read_once or not meta) else _parse_iso((meta or {}).get("configured_at"))
     code = _silence_code(activity, max(origins.values(), default=None), since, silence)
     if code:
         hooks_hint = " ; hooks : Codex ne les execute qu'apres approbation via /hooks" if meta and ORIGIN_HOOKS not in origins else ""
-        fix = (_FIX_START + " ou `agentwatch import-rollouts`" if rollouts else "voir `agentwatch doctor`") + hooks_hint
+        fix = (_fix_reader(rd) if rollouts else "voir `agentwatch doctor`") + hooks_hint
         return _row(client, STATE_STALE, code, origins, expected, activity, _silent_detail(code, activity, origins, where), fix)
     if activity is None and not origins:
         return _row(client, STATE_OK, "no_activity", origins, expected, None,
@@ -313,20 +364,22 @@ def _codex_row(home: Path, cfg: dict[str, Any], origins: dict[str, int], silence
     return _row(client, STATE_OK, "ok", origins, expected, activity, _seen(origins, activity), "")
 
 
-def collection_status(home: Path | str, cfg: dict[str, Any], store: EventStore | None = None) -> list[dict[str, Any]]:
+def collection_status(home: Path | str, cfg: dict[str, Any], store: EventStore | None = None,
+                      write: bool = True) -> list[dict[str, Any]]:
     """Une ligne par client : {client, state: ok|stale|partial|off, last_event_ns, last_event_iso,
     source: hooks|transcripts|rollouts|mixed, detail_fr, fix_fr} (+ code, activity_iso, origins). Fonde sur l'heure
     des evenements recus, comparee a l'activite des journaux natifs du client (`health.silence_minutes` de tolerance).
-    Ne leve pas sur un store ou des journaux absents."""
+    Ne leve pas sur un store ou des journaux absents. `write` False (doctor) : aucun cache ecrit."""
     home = Path(home)
     store = store or EventStore(home, cfg)
     silence = float(_section(cfg, "health").get("silence_minutes", 30)) * 60
-    times = client_event_times(store)
+    times = client_event_times(store, write)
+    rd = readers(home, cfg)
     rows = []
     for client in SUPPORTED_CLIENTS:
         origins = {o: ns for o, ns in (times.get(client) or {}).get("origins", {}).items() if o in REAL_TIME_ORIGINS}
         build = _claude_row if client == CLIENT_CLAUDE_CODE else _codex_row
-        rows.append(build(home, cfg, origins, silence))
+        rows.append(build(home, cfg, origins, silence, rd))
     return rows
 
 
@@ -374,14 +427,15 @@ def _install_warnings(client: str, meta: dict[str, Any]) -> list[dict[str, Any]]
     return out
 
 
-def check_collection(home: Path | str, cfg: dict[str, Any], store: EventStore | None = None) -> list[dict[str, Any]]:
+def check_collection(home: Path | str, cfg: dict[str, Any], store: EventStore | None = None,
+                     write: bool = True) -> list[dict[str, Any]]:
     """Avertissements sur la collecte (doctor, report). Liste vide = rien a signaler. Hooks : configuration figee a
     l'installation. Silence : etats stale/partial de `collection_status`, pour un client dont les hooks ont ete
     installes ici ou dont des evenements ont deja ete recus (sinon rien a surveiller)."""
     if not _section(cfg, "health").get("enabled", True):
         return []
     home = Path(home)
-    rows = {r["client"]: r for r in collection_status(home, cfg, store)}
+    rows = {r["client"]: r for r in collection_status(home, cfg, store, write)}
     out: list[dict[str, Any]] = []
     for client in SUPPORTED_CLIENTS:
         meta = read_install_meta(home, client)

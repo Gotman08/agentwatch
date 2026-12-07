@@ -45,11 +45,35 @@ def log_path(home: str, name: str = LOG_FILENAME) -> str:
     return os.path.join(home, "logs", name)
 
 
-class FollowLock:
-    """Verrou exclusif non bloquant, libere par le systeme a la mort du processus."""
+# * Qui tient le verrou : `<home>/import/follow.holder.json` (pid, nature), ecrit des la prise. `collector` (collecteur
+#   continu, rattrapage `collect --backfill`) et `follow` (`import-rollouts --follow`) lisent les demandes d'arret ;
+#   `oneshot` (rattrapage avant un rapport, `collect --once`, imports) se termine seul. Sans cette trace, un import
+#   ponctuel apres un collecteur mort sans consigner son arret passait pour ce collecteur (doctor, `stop`).
+HOLDER_FILENAME = "follow.holder.json"
+HOLDER_KINDS = ("collector", "follow", "oneshot")
 
-    def __init__(self, home: str) -> None:
+
+def holder_path(home: str) -> str:
+    return os.path.join(_import_dir(home), HOLDER_FILENAME)
+
+
+def _lock_byte(fh: Any, take: bool) -> None:
+    fh.seek(0)
+    if os.name == "nt":
+        import msvcrt
+        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK if take else msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(fh.fileno(), (fcntl.LOCK_EX | fcntl.LOCK_NB) if take else fcntl.LOCK_UN)
+
+
+class FollowLock:
+    """Verrou exclusif non bloquant, libere par le systeme a la mort du processus. `kind` : nature du detenteur
+    (`HOLDER_KINDS`), ecrite a cote du verrou pour `doctor` et `stop`."""
+
+    def __init__(self, home: str, kind: str = "oneshot") -> None:
         self.home = home
+        self.kind = kind if kind in HOLDER_KINDS else "oneshot"
         self.path = os.path.join(_import_dir(home), LOCK_FILENAME)
         self._fh: Any = None
 
@@ -57,49 +81,70 @@ class FollowLock:
         os.makedirs(longpath(_import_dir(self.home)), exist_ok=True)
         fh = open(longpath(self.path), "a+b")
         try:
-            fh.seek(0)
-            if os.name == "nt":
-                import msvcrt
-                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _lock_byte(fh, True)
         except OSError:
             fh.close()
             return False
         self._fh = fh
+        try:
+            atomic_write_json(holder_path(self.home), {"pid": os.getpid(), "kind": self.kind, "since": now_iso(),
+                                                       "since_epoch": time.time()}, fsync=False)
+        except OSError:
+            pass          # ? simple aide au diagnostic : sans elle, l'etat est deduit du battement
         return True
 
     def release(self) -> None:
         if self._fh is None:
             return
         try:
-            self._fh.seek(0)
-            if os.name == "nt":
-                import msvcrt
-                msvcrt.locking(self._fh.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
+            if (read_json(holder_path(self.home)).get("pid")) == os.getpid():
+                os.remove(longpath(holder_path(self.home)))
+        except OSError:
+            pass
+        try:
+            _lock_byte(self._fh, False)
         except OSError:
             pass
         self._fh.close()
         self._fh = None
 
 
-def is_running(home: str) -> bool:
-    """Un collecteur tient-il le verrou ? (essai de prise, aussitot rendu). Ne cree rien : sans fichier de verrou,
-    personne ne l'a jamais pris ; un fichier illisible (droits) se lit comme « pas de collecteur »."""
-    if not os.path.isfile(longpath(os.path.join(_import_dir(home), LOCK_FILENAME))):
-        return False
-    lock = FollowLock(home)
+def lock_state(home: str) -> str:
+    """`free` (personne ne tient le verrou), `held` (un collecteur ou un import le tient) ou `unknown` (fichier de
+    verrou illisible : droits). Essai de prise aussitot rendu, en lecture seule : ne cree ni ne modifie rien."""
+    path = longpath(os.path.join(_import_dir(home), LOCK_FILENAME))
+    if not os.path.isfile(path):
+        return "free"
     try:
-        if lock.acquire():
-            lock.release()
-            return False
+        fh = open(path, "rb")        # * lecture seule : un verrou d'un autre compte reste detectable sans droit d'ecriture
     except OSError:
-        return False
-    return True
+        return "unknown"
+    try:
+        try:
+            _lock_byte(fh, True)
+        except OSError:
+            return "held"
+        try:
+            _lock_byte(fh, False)
+        except OSError:
+            pass
+        return "free"
+    finally:
+        fh.close()
+
+
+def is_running(home: str) -> bool:
+    """Un collecteur ou un import tient-il le verrou ? Ne cree rien ; un verrou illisible n'est pas « libre » :
+    `lock_state` dit `unknown`, et cette fonction repond vrai (prudence : ne pas lancer un second lecteur)."""
+    return lock_state(home) != "free"
+
+
+def holder(home: str) -> dict[str, Any]:
+    """Detenteur du verrou ({pid, kind, since}) s'il est tenu et que sa trace est lisible, sinon {}."""
+    if lock_state(home) != "held":
+        return {}
+    data = read_json(holder_path(home))
+    return data if data.get("kind") in HOLDER_KINDS else {}
 
 
 def read_json(path: str) -> dict[str, Any]:

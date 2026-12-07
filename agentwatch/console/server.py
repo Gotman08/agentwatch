@@ -20,6 +20,7 @@ import socket
 import socketserver
 import threading
 import time
+import urllib.error
 import urllib.request
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -471,6 +472,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send({"app": "agentwatch-console", "pid": os.getpid(), "port": self.server.server_port,
                                "state_dir": str(app.state_dir)})
         self._authorized(mutation)
+        if not mutation and url.path == "/api/csrf":
+            return self._send({"csrf": self.server.csrf})       # * jeton seul : `agentwatch stop` sans calcul couteux
         if mutation and url.path == "/api/shutdown":
             self._body()
             self._send({"stopping": True})
@@ -781,7 +784,9 @@ def find_console(root: Path, port: int | None = None, *, timeout: float = 2.0, w
 
 
 def request_shutdown(port: int, timeout: float = 5.0) -> bool:
-    """Arret propre d'une console de cette machine, par le meme chemin que la page (/api/shutdown, session locale)."""
+    """Arret propre d'une console de cette machine, par le meme chemin que la page (/api/shutdown, session locale).
+    Le jeton vient de /api/csrf (immediat), pas de /api/bootstrap (projets et instantanes : lent sur une console
+    occupee) ; une console d'une version precedente sans cette route le donne encore par /api/bootstrap."""
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     base = f"http://127.0.0.1:{port}"
     try:
@@ -791,8 +796,12 @@ def request_shutdown(port: int, timeout: float = 5.0) -> bool:
             response.read()
         value = cookie["agentwatch"].value
         headers = {"Cookie": f"agentwatch={value}"}
-        with opener.open(urllib.request.Request(base + "/api/bootstrap", headers=headers), timeout=timeout) as response:
-            csrf = json.load(response).get("csrf") or ""
+        try:
+            with opener.open(urllib.request.Request(base + "/api/csrf", headers=headers), timeout=timeout) as response:
+                csrf = json.load(response).get("csrf") or ""
+        except urllib.error.HTTPError:
+            with opener.open(urllib.request.Request(base + "/api/bootstrap", headers=headers), timeout=timeout) as response:
+                csrf = json.load(response).get("csrf") or ""
         request = urllib.request.Request(base + "/api/shutdown", data=b"{}", method="POST",
                                          headers={**headers, "Content-Type": "application/json",
                                                   "X-AgentWatch-CSRF": csrf})
@@ -802,14 +811,17 @@ def request_shutdown(port: int, timeout: float = 5.0) -> bool:
         return False
 
 
-def port_message(port: int) -> str:
-    """Message d'un port occupe : qui l'occupe (si c'est une console AgentWatch) et le port libre suivant."""
+def port_message(port: int, flags: str = "") -> str:
+    """Message d'un port occupe : qui l'occupe (si c'est une console AgentWatch) et le port libre suivant, dans une
+    commande complete (meme dossier `--home`, memes `flags`, ex. --no-collector)."""
+    from agentwatch.config import command
     other = running_console(port)
     who = (f"une console AgentWatch l'utilise deja (dossier d'etat {other.get('state_dir')})" if other
            else "un autre programme l'utilise")
     free = next_free_port(port)
-    hint = (f"Relancez avec : agentwatch start --port {free} (port libre suivant)." if free
-            else "Aucun port libre trouve juste apres : choisissez-en un (agentwatch start --port N).")
+    extra = f" {flags}" if flags else ""
+    hint = (f"Relancez avec : {command(f'start --port {free}{extra}')} (port libre suivant)." if free
+            else f"Aucun port libre trouve juste apres : choisissez-en un ({command(f'start --port N{extra}')}).")
     return f"Le port {port} n'est pas disponible sur 127.0.0.1 : {who}. {hint}"
 
 
@@ -822,7 +834,7 @@ def _open(url: str) -> None:
 
 
 def run_console(home: Any = None, port: int = 5330, open_browser: bool = True, with_collector: bool = True,
-                cfg: dict[str, Any] | None = None, notice: str | None = None) -> int:
+                cfg: dict[str, Any] | None = None, notice: str | None = None, no_collector: bool = False) -> int:
     """Point d'entree de la console (contrat UI1) : serveur 127.0.0.1, collecteur optionnel, navigateur.
 
     Retourne 0 apres un arret propre (Ctrl+C ou /api/shutdown), ou si la console de ce dossier tourne deja (le
@@ -839,7 +851,8 @@ def run_console(home: Any = None, port: int = 5330, open_browser: bool = True, w
     while True:
         try:
             with console_lock(root / "console"):
-                return _serve(root, port, open_browser, with_collector, cfg, notice)
+                return _serve(root, port, open_browser, with_collector, cfg, notice,
+                              "--no-collector" if no_collector else "")
         except ValueError as exc:
             if "deja ce dossier" not in str(exc):
                 raise
@@ -858,18 +871,19 @@ def run_console(home: Any = None, port: int = 5330, open_browser: bool = True, w
             print(f"Une console AgentWatch precedente s'arrete : attente ({RESTART_WAIT_S:.0f} s au plus)...", flush=True)
             told = True
         time.sleep(0.5)
+    from agentwatch.config import command
     print(f"Une autre console AgentWatch tient {root / 'console'} sans repondre (arret en cours, ou bloquee). "
-          "Reessayez dans un instant ; sinon arretez-la (`agentwatch stop`, ou Ctrl+C dans sa fenetre).", flush=True)
+          f"Reessayez dans un instant ; sinon arretez-la (`{command('stop')}`, ou Ctrl+C dans sa fenetre).", flush=True)
     return 2
 
 
 def _serve(root: Path, port: int, open_browser: bool, with_collector: bool, cfg: dict[str, Any] | None,
-           notice: str | None = None) -> int:
+           notice: str | None = None, flags: str = "") -> int:
     try:
         server = Server(None, port)
     except OSError as exc:
         if exc.errno in PORT_BUSY or getattr(exc, "winerror", None) in PORT_BUSY:
-            print(port_message(port), flush=True)
+            print(port_message(port, flags), flush=True)
             return 2
         raise
     app = None
@@ -878,7 +892,8 @@ def _serve(root: Path, port: int, open_browser: bool, with_collector: bool, cfg:
         app.start()
         url = f"http://127.0.0.1:{server.server_port}/"
         _write_instance(root, server.server_port, url)
-        print(f"Console AgentWatch : {url} (Ctrl+C ou `agentwatch stop` pour arreter)", flush=True)
+        from agentwatch.config import command
+        print(f"Console AgentWatch : {url} (Ctrl+C ou `{command('stop')}` pour arreter)", flush=True)
         if notice:
             print(notice, flush=True)     # * apres la liaison du port : jamais avant un demarrage qui echoue
         if open_browser:

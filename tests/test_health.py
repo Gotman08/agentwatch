@@ -130,7 +130,8 @@ class HealthTests(unittest.TestCase):
         buf = io.StringIO()
         with redirect_stdout(buf):
             self.assertEqual(cli.main(["--home", str(self.home), "doctor"]), 0)
-        self.assertIn("Sante de la collecte (panne silencieuse)", buf.getvalue())
+        self.assertIn("Sante de la collecte : a corriger (panne silencieuse) :", buf.getvalue())
+        self.assertIn("interpreteur fige dans les hooks n'existe plus", buf.getvalue())
         self.assertIn("interpreteur fige", buf.getvalue())
         buf = io.StringIO()
         with redirect_stdout(buf):
