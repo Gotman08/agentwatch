@@ -1,4 +1,7 @@
-"""Relecture explicite des sorties natives, masquage et conservation dans le projet."""
+"""Relecture explicite des sorties natives, masquage et conservation dans la base de la console.
+
+# ! Lecture seule des journaux natifs ; la sortie masquee est gardee sous <home>/console, jamais dans le projet.
+"""
 from __future__ import annotations
 
 import json
@@ -11,16 +14,10 @@ from agentwatch.config import load_config
 from .storage import Project, encode, within
 
 
-def tables(project: Project):
-    with project.db() as db:
-        db.execute("CREATE TABLE IF NOT EXISTS outputs(call TEXT PRIMARY KEY,text TEXT,complete INTEGER,"
-                   "source TEXT,captured_ns INTEGER,limit_chars INTEGER)")
-
-
 def saved(project: Project, cid: str) -> dict[str, Any] | None:
-    tables(project)
     with project.db() as db:
-        row = db.execute("SELECT * FROM outputs WHERE call=?", (cid,)).fetchone()
+        row = db.execute("SELECT o.* FROM outputs o JOIN calls c ON c.id=o.call WHERE o.call=? AND c.project=?",
+                         (cid, project.id)).fetchone()
     if not row:
         return None
     data = dict(row)
@@ -45,16 +42,9 @@ def readable(value: Any) -> str:
 
 def capture(project: Project, cid: str, source_home: Path, limit: int = 20000) -> dict[str, Any]:
     limit = min(200000, max(1000, int(limit)))
-    with project.db() as db:
-        row = db.execute("SELECT data FROM calls WHERE id=?", (cid,)).fetchone()
-        if not row:
-            raise KeyError("Appel inconnu dans ce projet.")
-        call = json.loads(row[0])
-        ids = call.get("event_ids") or []
-        events = [json.loads(r[0]) for r in db.execute("SELECT data FROM events WHERE client=? AND event_id IN ("
-                  + ",".join("?" for _ in ids) + ")", [call["client"], *ids])] if ids else []
+    call, events = project.call(cid)
     cfg = load_config(source_home)
-    key = privacy.ensure_key(str(project.home))
+    key = privacy.ensure_key(str(source_home))
     text, complete, proof = None, False, {}
     if call["client"] == "codex":
         end = next((e for e in events if e.get("phase") in ("end", "failure")), None)
@@ -133,7 +123,6 @@ def capture(project: Project, cid: str, source_home: Path, limit: int = 20000) -
         raise ValueError("Sortie native non disponible dans la source conservee. Aucun contenu n'est invente.")
     from .chat import _redact
     text = _redact(text, key)
-    tables(project)
     with project.db() as db:
         db.execute("INSERT OR REPLACE INTO outputs VALUES(?,?,?,?,?,?)",
                    (cid, text, int(complete), encode(proof), time.time_ns(), limit))

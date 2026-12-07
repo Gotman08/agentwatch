@@ -1,6 +1,6 @@
-"use strict";
-// A deliberately small renderer: HTML, links and images remain plain escaped text.
-function renderChatText(value) {
+// Rendu volontairement réduit des réponses du chat : HTML, liens et images restent du texte échappé ;
+// seuls les paragraphes, listes, titres, **gras**, `code` et blocs ``` sont mis en forme.
+export function renderChatText(value) {
   const escape = (text) =>
     String(text).replace(
       /[&<>"']/g,
@@ -77,4 +77,3 @@ function renderChatText(value) {
   flush();
   return result.join("");
 }
-if (typeof module !== "undefined") module.exports = { renderChatText };

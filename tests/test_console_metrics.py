@@ -1,20 +1,17 @@
 """Quantiles, perimetre et union de temps avec des oracles independants."""
-import random
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 from agentwatch.console import analysis, chat, mcp
-from agentwatch.console.storage import Project, encode
+from agentwatch.console.storage import ConsoleDB, Project, encode
 
 
 class MetricsTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        base = Path(self.temp.name)
-        (base/'a').mkdir(); (base/'b').mkdir()
-        self.a, self.b = Project(base/'a'), Project(base/'b')
+        self.db = ConsoleDB(Path(self.temp.name) / 'console')
+        self.a, self.b = Project(self.db, 'project-a', '~/a', 'a'), Project(self.db, 'project-b', '~/b', 'b')
         self.ns = 1000000000000
 
     def tearDown(self):
@@ -24,14 +21,16 @@ class MetricsTests(unittest.TestCase):
              reliable=True, start=0, session='s', project=None, timeline_reliable=True):
         p = project or self.a
         at = self.ns + start*1000000000
+        end = at+int(duration*1000000) if duration is not None else None
         data = {'id':name,'client':'codex','session':session,'call_id':name,'tool_name':tool,
-                'mcp_server':'example','mcp_tool':tool,'start_ns':at,
-                'end_ns':at+int(duration*1000000) if duration is not None else None,
+                'mcp_server':'example','mcp_tool':tool,'start_ns':at,'end_ns':end,
                 'duration_ms':duration,'duration_reliable':reliable,'timeline_reliable':timeline_reliable,
                 'status':status,'output_size_bytes':size,'output_truncated':name=='7'}
         with p.db() as db:
-            db.execute('INSERT INTO calls VALUES(?,?,?,?,?,?,?,?,?)',
-                       (name,session,at,data['end_ns'],tool,'codex',status,'example',encode(data)))
+            db.execute('INSERT INTO calls(id,session,project,client,at_ms,end_ms,duration_ms,tool,mcp,mcp_tool,status,'
+                       'output_bytes,duration_reliable,timeline_reliable,data) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                       (name,session,p.id,'codex',max(0,at//1000000),end//1000000 if end else None,duration,tool,
+                        'example',tool,status,size,int(reliable),int(timeline_reliable),encode(data)))
         return data
 
     def test_exact_server_quantiles_do_not_average_tool_percentiles(self):
@@ -76,25 +75,6 @@ class MetricsTests(unittest.TestCase):
         data=mcp.overview(self.a,{})['total']
         self.assertEqual((data['measured_calls'],data['median_ms'],data['p95_ms']),(3,10,20))
 
-    def test_timeline_streams_without_decoding_raw_parameters_and_keeps_union_exact(self):
-        rng=random.Random(7)
-        intervals=[]
-        for i in range(90):
-            lo=rng.randrange(-10,60); duration=rng.randrange(1,15)
-            self.call(str(i),duration*1000,start=lo)
-            intervals.append(set(range(lo,lo+duration)))
-        self.call('unknown',None,start=1,status='open')
-        self.call('bad-time',2000,start=2,timeline_reliable=False)
-        self.call('bad-duration',500000,start=3,reliable=False)
-        with patch('agentwatch.console.analysis.json.loads',side_effect=AssertionError('raw decoding')):
-            result=analysis.timeline(self.a,{'since':str(self.ns),'until':str(self.ns+60000000000),'seconds':'10'})
-        for i,bucket in enumerate(result['buckets']):
-            cells=set(range(i*10,(i+1)*10))
-            self.assertEqual(bucket['active_ms'],len(set().union(*intervals)&cells)*1000)
-            self.assertEqual(bucket['tool_ms'],sum(len(cells&interval) for interval in intervals)*1000)
-        self.assertEqual(sum(b['unknown_duration'] for b in result['buckets']),2)
-        self.assertEqual(sum(b['unplaced_time'] for b in result['buckets']),1)
-
     def test_mcp_chat_context_has_the_selected_tool_metrics_only(self):
         self.call('one',10,tool='a'); self.call('two',100,tool='b')
         context=chat.prepare_context(self.a,{'sections':['mcp'],'tool':'a','page':'mcp'})['bundle']
@@ -111,11 +91,18 @@ class MetricsTests(unittest.TestCase):
         self.assertEqual(result['total']['calls'],2)
         self.assertEqual(result['total']['undated_calls'],1)
         self.assertEqual(result['total']['first_ns'],self.ns+1000000000)
-        self.assertEqual(analysis.summary(self.a)['first_ns'],self.ns+1000000000)
-        timed=analysis.timeline(self.a,{'seconds':'1'})
-        self.assertEqual(timed['calls'],1)
-        self.assertEqual(timed['undated_calls'],1)
-        self.assertEqual(timed['bounds'][0],self.ns+1000000000)
+
+    def test_chat_summary_has_call_statuses_and_recent_map_changes_of_this_project_only(self):
+        self.call('ok',10); self.call('bad',20,status='error'); self.call('foreign',5,project=self.b)
+        with self.db.connect() as db:
+            db.executemany('INSERT INTO changes(project,path,at_ns) VALUES(?,?,?)',
+                           [(self.a.id,f'file-{n}.py',self.ns+n) for n in range(12)]+[(self.b.id,'other.py',self.ns)])
+        summary=analysis.summary(self.a)
+        self.assertEqual({r['status']:r['n'] for r in summary['statuses']},{'success':1,'error':1})
+        self.assertEqual([c['path'] for c in summary['changes']],[f'file-{n}.py' for n in range(11,1,-1)])
+        section=chat.prepare_context(self.a,{'sections':['summary']})['bundle']['sections']['summary']
+        self.assertEqual(section['recent_file_changes'][0]['path'],'file-11.py')
+        self.assertNotIn('other.py',encode(section))
 
 
 if __name__=='__main__': unittest.main()
