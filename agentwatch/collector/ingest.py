@@ -82,7 +82,7 @@ def sanitize_event(ev: dict[str, Any], key: bytes, cfg: dict[str, Any]) -> dict[
     from agentwatch.collector import privacy as P
     from agentwatch.core.normalize import make_error_signature
 
-    home = os.path.expanduser("~") if cfg.get("mask_home_dir", True) else None
+    home = P.user_home() if cfg.get("mask_home_dir", True) else None
     max_cmd = int(cfg.get("max_command_chars", 2000))
     max_err = int(cfg.get("max_error_chars", 400))
     for field in ("cwd", "project_dir"):

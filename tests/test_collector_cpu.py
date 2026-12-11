@@ -7,7 +7,9 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
+import os
 import random
 import tempfile
 import unicodedata
@@ -293,6 +295,39 @@ class SecretPrefilterTests(unittest.TestCase):
         for s, want in zip(texts, expected):
             self.assertEqual(P.mask_secrets(s, KEY), want, repr(s))
         self.assertGreater(sum(want != s for s, want in zip(texts, expected)), 100)     # * des secrets dans le lot
+
+
+class FixedCostTests(unittest.TestCase):
+    """Couts fixes par evenement : HMAC sans recalcul des blocs de cle, dossier utilisateur calcule une fois."""
+
+    def test_hmac_with_cached_pads_matches_the_standard_library(self) -> None:
+        rnd = random.Random(7)
+        for klen in (16, 32, 64, 65, 100):
+            key = bytes(rnd.randrange(256) for _ in range(klen))
+            for size in (0, 1, 63, 64, 65, 1024, 20_000):
+                msg = bytes(rnd.randrange(256) for _ in range(size))
+                for _ in range(2):                       # * deuxieme appel : blocs de cle repris du cache
+                    self.assertEqual(P.hmac_sha256_hex(key, msg), hmac.new(key, msg, hashlib.sha256).hexdigest())
+        self.assertEqual(P.fingerprint(KEY, "cafe"), hmac.new(KEY, "cafe".encode(), hashlib.sha256).hexdigest())
+
+    @unittest.skipIf(os.name == "nt", "HOME n'est pas lu par expanduser sous Windows")
+    def test_user_home_follows_the_environment(self) -> None:
+        with mock.patch.dict(os.environ, {"HOME": "/home/alice"}):
+            self.assertEqual(P.user_home(), "/home/alice")
+            self.assertEqual(P.user_home(), os.path.expanduser("~"))
+        with mock.patch.dict(os.environ, {"HOME": "/home/bob"}):
+            self.assertEqual(P.user_home(), "/home/bob")
+
+    @unittest.skipIf(os.name == "nt", "HOME n'est pas lu par expanduser sous Windows")
+    def test_sanitize_event_masks_the_current_home(self) -> None:
+        from agentwatch.collector.ingest import sanitize_event
+        from agentwatch.core import schema as S
+        for user in ("alice", "bob"):
+            with mock.patch.dict(os.environ, {"HOME": f"/home/{user}"}):
+                ev = S.empty_event()
+                ev.update(cwd=f"/home/{user}/proj", target=f"/home/{user}/proj/a.py", target_kind="path")
+                out = sanitize_event(ev, KEY, {})
+                self.assertEqual((out["cwd"], out["target"]), ("~/proj", "~/proj/a.py"))
 
 
 if __name__ == "__main__":

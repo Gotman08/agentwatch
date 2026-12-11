@@ -85,19 +85,29 @@ def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+# * Par cle : les deux hachages deja nourris de cle^ipad et cle^opad (RFC 2104), copies pour chaque message. Avant,
+#   ipad et opad etaient recalcules octet par octet a chaque empreinte (28 -> 5 us pour 64 octets).
+_HMAC_PADS: dict[bytes, tuple[Any, Any]] = {}
+
+
 def hmac_sha256_hex(key: bytes, msg: bytes) -> str:
     """HMAC-SHA256 (RFC 2104) sans dependre de hashlib quand _sha2 est disponible."""
     if _sha256 is None:
         import hashlib
         import hmac
         return hmac.new(key, msg, hashlib.sha256).hexdigest()
-    if len(key) > 64:
-        key = _sha256(key).digest()
-    key = key.ljust(64, b"\0")
-    ipad = bytes(b ^ 0x36 for b in key)
-    opad = bytes(b ^ 0x5C for b in key)
-    inner = _sha256(ipad + msg).digest()
-    return _sha256(opad + inner).hexdigest()
+    pads = _HMAC_PADS.get(key)
+    if pads is None:
+        k = (_sha256(key).digest() if len(key) > 64 else bytes(key)).ljust(64, b"\0")
+        pads = (_sha256(bytes(b ^ 0x36 for b in k)), _sha256(bytes(b ^ 0x5C for b in k)))
+        if len(_HMAC_PADS) >= 16:
+            _HMAC_PADS.clear()
+        _HMAC_PADS[bytes(key)] = pads
+    inner = pads[0].copy()
+    inner.update(msg)
+    outer = pads[1].copy()
+    outer.update(inner.digest())
+    return outer.hexdigest()
 
 
 def _read_key(key_path: str) -> bytes | None:
@@ -221,6 +231,27 @@ def bounded(text: str | None, limit: int) -> tuple[str | None, bool]:
     if len(text) <= limit:
         return text, False
     return text[:limit] + "...", True
+
+
+_USER_HOME: tuple[Any, str] | None = None
+
+
+def user_home() -> str:
+    """os.path.expanduser("~"), recalcule seulement si la variable d'environnement qui le donne change (appele pour
+    chaque evenement par le masquage : 4,8 us de expanduser contre 1,5 us)."""
+    global _USER_HOME
+    if os.name == "nt":
+        probe: Any = os.environ.get("USERPROFILE")
+        if probe is None:
+            probe = (os.environ.get("HOMEDRIVE"), os.environ.get("HOMEPATH"))
+    else:
+        probe = os.environ.get("HOME")
+    cached = _USER_HOME
+    if cached is not None and cached[0] == probe:
+        return cached[1]
+    home = os.path.expanduser("~")
+    _USER_HOME = (probe, home)
+    return home
 
 
 def mask_home(path: str | None, home: str | None) -> str | None:
