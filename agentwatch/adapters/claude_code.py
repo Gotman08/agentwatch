@@ -343,15 +343,22 @@ class ClaudeCodeAdapter:
         if err:
             ev["error_summary"] = err
         if ev["tool_category"] == S.CAT_MCP and status == S.STATUS_SUCCESS and not err:
-            hint = base.mcp_error_hint(resp)
+            hint, failed_state = base.mcp_result_hints(resp)
             if hint:
                 # * Le statut reste celui du client (succes) ; l'indice permet a l'analyse de
                 #   traiter l'appel comme un echec probable et d'en tirer une signature.
                 ev["evidence"]["error_hint"] = "mcp response text looks like an error although isError=false (heuristic)"
                 ev["error_summary"] = hint[: int(cfg.get("max_error_chars", 400))]
+            elif failed_state:
+                ev["evidence"]["payload_failed_state"] = failed_state[:200]   # * etat de l'objet decrit, pas un echec
         _client_duration(ev, payload, resp)
         if isinstance(resp, dict) and ev["tool_name"] in ("Agent", "Task"):
             self._parse_agent_response(ev, resp)
+        if (isinstance(resp, dict) and (ev["tool_name"] == "Workflow" or resp.get("taskType") == "local_workflow")
+                and isinstance(resp.get("runId"), str) and resp["runId"]):
+            # * Outil Workflow : identifiant de l'execution, nom du dossier `subagents/workflows/<runId>/` de ses agents
+            #   (lien exact entre l'appel et les sous-agents qu'il lance).
+            ev["evidence"]["workflow_run_id"] = resp["runId"][:80]
         if isinstance(resp, dict):
             ev["output_truncated"] = resp.get("truncated") if isinstance(resp.get("truncated"), bool) else None
             if ev["tool_category"] == S.CAT_SHELL:

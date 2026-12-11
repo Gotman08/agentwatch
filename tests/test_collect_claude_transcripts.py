@@ -410,6 +410,49 @@ class SubAgents(_Base):
         self.assertEqual(by["toolu_a2_R"].agent_id, "a2")
         self.assertIsNotNone(by["toolu_a2_R"].usage)
 
+    def test_background_agent_ends_and_workflow_agents_link_to_their_run(self) -> None:
+        # * Constate le 2026-12-11 : agents d'arriere-plan (110b9991 : 13 sur 13) toujours `not_observed`, leur fin
+        #   n'etant ecrite que par une notification de tache ; sous-agents de workflow (430e9532 : 304) sans lanceur.
+        tx = Tx()
+        tx.prompt("lance")
+        tx.tool("rA", "toolu_BG", "Agent", {"prompt": MISSION_2, "subagent_type": "general-purpose",
+                                            "run_in_background": True}, _usage(1, 100, 0, 10))
+        tx.result("toolu_BG", "Async agent launched", tur={"status": "async_launched", "agentId": "abg", "isAsync": True})
+        tx.tool("rB", "toolu_WF", "Workflow", {"script": "SECRET SCRIPT"}, _usage(1, 100, 100, 10))
+        tx.result("toolu_WF", "Workflow launched", tur={"status": "async_launched", "taskId": "w1",
+                                                        "taskType": "local_workflow", "runId": "wf_ab-12"})
+        note = ("<task-notification>\n<task-id>{}</task-id>\n<tool-use-id>{}</tool-use-id>\n<status>{}</status>\n"
+                "<summary>SECRET SUMMARY</summary>\n</task-notification>")
+        done = note.format("abg", "toolu_BG", "completed")
+        # * Une notification sous ses trois formes : un seul arret ; celle du workflow n'est pas celle d'un agent.
+        tx._row("queue-operation", operation="enqueue", content=done)
+        tx.attachment({"type": "queued_command", "prompt": done})
+        tx.prompt(done, prompt_id="p2", origin={"kind": "task-notification"})
+        tx._row("queue-operation", operation="enqueue", content=note.format("w1", "toolu_WF", "completed"))
+        tx.text("rC", "ok", _usage(1, 50, 200, 5), stop="end_turn")
+        self.put(f"{SID}.jsonl", tx.text_bytes())
+        for aid, rel, meta in (("abg", "", {"agentType": "general-purpose", "toolUseId": "toolu_BG"}),
+                               ("aw1", "workflows/wf_ab-12/", {"agentType": "workflow-subagent", "inWorkflowRun": True})):
+            sub = Tx(agent=aid)
+            sub.prompt("SECRET MISSION")
+            sub.tool("s1-" + aid, f"toolu_{aid}_R", "Read", {"file_path": os.path.join(CWD, "b.py")}, _usage(2, 300, 0, 8))
+            sub.result(f"toolu_{aid}_R", "B" * 50)
+            sub.text("s2-" + aid, "SECRET SUB REPLY", _usage(0, 60, 300, 12), stop="end_turn")
+            self.put(f"{SID}/subagents/{rel}agent-{aid}.jsonl", sub.text_bytes())
+            self.put(f"{SID}/subagents/{rel}agent-{aid}.meta.json", json.dumps(meta))
+        self.run_import()
+        evs = self.events()
+        stops = self.of(evs, S.PHASE_SUBAGENT_STOP)
+        self.assertEqual([(e["agent_id"], e["session_meta"]["task_status"]) for e in stops], [("abg", "completed")])
+        self.assertNotIn("SECRET", json.dumps(evs))
+        agents = {a.agent_id: a for a in self.view().agent_infos}
+        self.assertEqual((agents["abg"].link_basis, agents["abg"].end_state), ("exact:tool_response.agentId", "stopped"))
+        wf = next(c for c in self.view().calls if c.call_id == "toolu_WF")
+        self.assertEqual((agents["aw1"].link_basis, agents["aw1"].parent_call_seq, agents["aw1"].parent_agent_id),
+                         ("exact:workflow_run", wf.seq, "main"))
+        # * Relecture : aucun arret de plus.
+        self.assertEqual(self.run_import()["events_written"], 0)
+
     def test_unchanged_session_marker_is_not_rewritten(self) -> None:
         self.build()
         self.run_import()
@@ -424,6 +467,41 @@ class SubAgents(_Base):
         self.assertEqual(len(sess), 2, "nouveau total de session (le plus complet fait foi)")
         self.assertEqual(max(s["session_meta"]["agents"]["a1"]["requests"] for s in sess), 3)
         self.assertEqual(self.run_import()["events_written"], 0)
+
+
+class CallSourceReread(_Base):
+    def test_truncated_exit_1_search_is_settled_from_the_transcript(self) -> None:
+        # * Cas reel (430e9532) : 24 recherches Bash en code 1 au resume tronque restaient indeterminees, la relecture
+        #   ne cherchant que des rollouts Codex ; 23 etaient sans erreur, 1 portait une erreur Python. Une sortie de plus
+        #   de 2 000 caracteres est jugee sur son texte entier.
+        tx = Tx()
+        tx.prompt("cherche")
+        quiet = "Exit code 1\n" + "\n".join(f"src/module_{i}.py-{i}-    return value_{i}" for i in range(150))
+        loud = ("Exit code 1\nTraceback (most recent call last):\n  File \"x.py\", line 1, in <module>\nValueError: boom\n"
+                + "\n".join(f"ligne {i}" for i in range(200)))
+        for n, (cid, out) in enumerate((("toolu_G1", quiet), ("toolu_G2", loud), ("toolu_G3", "Exit code 1\n"))):
+            tx.tool(f"r{n}", cid, "Bash", {"command": f"grep -rn absent{n} src | head -50"}, _usage(1, 10, 0, 5))
+            tx.result(cid, out, error=True)
+        tx.text("r9", "fini", _usage(1, 10, 0, 5), stop="end_turn")
+        self.put(f"{SID}.jsonl", tx.text_bytes())
+        self.run_import()
+        self.assertGreater(len(quiet), 2000)
+        by = {c.call_id: c for c in self.view().calls}
+        got = {cid: (by[cid].status, by[cid].evidence.get("status_basis")) for cid in ("toolu_G1", "toolu_G2", "toolu_G3")}
+        self.assertEqual(got, {"toolu_G1": ("success", "reinterpreted_exit_code"),
+                               "toolu_G2": ("error", "error_found_in_source"),
+                               "toolu_G3": ("success", "reinterpreted_exit_code")})
+
+    def test_missing_transcript_leaves_the_status_undetermined(self) -> None:
+        tx = Tx()
+        tx.prompt("cherche")
+        tx.tool("r0", "toolu_G1", "Bash", {"command": "grep -rn absent src"}, _usage(1, 10, 0, 5))
+        tx.result("toolu_G1", "Exit code 1\n" + "x\n" * 400, error=True)
+        path = self.put(f"{SID}.jsonl", tx.text_bytes())
+        self.run_import()
+        os.remove(longpath(path))
+        call = next(c for c in self.view().calls if c.call_id == "toolu_G1")
+        self.assertEqual((call.status, call.evidence.get("status_basis")), ("unknown", "undetermined_truncated_output"))
 
 
 class LongPaths(_Base):

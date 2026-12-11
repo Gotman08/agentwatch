@@ -220,6 +220,55 @@ def decode_event(blob: bytes, shared: dict[str, str] | None = None) -> dict[str,
             for k, v in data.items()}
 
 
+# * Cle d'appel d'un evenement d'appel dans la base : son call_id, sinon l'evenement seul (aucun appariement possible).
+_CALL_KEY = "COALESCE(NULLIF(call_id,''),'#'||id)"
+_END_PHASES = ("end", "failure")
+
+
+def _outside_totals(conn: sqlite3.Connection, sid: str, groups: list[sqlite3.Row],
+                    cfg: dict[str, Any] | None) -> dict[str, int]:
+    """Totaux des appels laisses hors de la fenetre d'une analyse bornee, comptes comme l'analyse complete les compte :
+    un appel par agent et call_id, evenements herites du fil parent exclus, statut de la premiere fin, ouvert sans fin.
+
+    # * Cout borne : une fin decodee par appel ; tous les evenements des seuls appels sans fin (rares).
+    # ! Un echec shell peut etre requalifie a l'analyse (code 1 d'une recherche sans correspondance : `intent`) : les
+    #   fins en echec passent par la meme correlation que la fenetre (`build_session`), sinon les erreurs hors fenetre
+    #   etaient surcomptees (430e9532 : 349 au lieu de 343).
+    """
+    ended = encode([g["k"] for g in groups if g["ended"]])
+    unended = encode([g["k"] for g in groups if not g["ended"]])
+    phases = ",".join("?" * len(CALL_PHASES))
+    ends = ",".join("?" * len(_END_PHASES))
+    status: dict[str, str | None] = {}
+    failed: list[dict[str, Any]] = []
+    for k, phase, blob in conn.execute(
+            f"SELECT {_CALL_KEY},phase,data FROM events WHERE session=? AND ("
+            f"(phase IN ({ends}) AND {_CALL_KEY} IN (SELECT value FROM json_each(?))) OR "
+            f"(phase IN ({phases}) AND {_CALL_KEY} IN (SELECT value FROM json_each(?)))) ORDER BY at_ns,id",
+            (sid, *_END_PHASES, ended, *CALL_PHASES, unended)):
+        try:
+            ev = json.loads(zlib.decompress(blob))
+        except (zlib.error, ValueError):
+            continue
+        evidence = ev.get("evidence") if isinstance(ev, dict) else None
+        if not isinstance(ev, dict) or (isinstance(evidence, dict) and evidence.get("inherited_from_parent") is True):
+            continue
+        key = f"{ev.get('agent_id') or 'main'}|{k}"
+        if phase in _END_PHASES:
+            if status.get(key) is None:
+                status[key] = ev.get("status") or "unknown"
+                if status[key] in FAILED_STATUSES:
+                    failed.append(ev)
+        else:
+            status.setdefault(key, None)
+    errors = 0
+    if failed:
+        from agentwatch.core.correlate import build_session      # * import tardif : la base n'en depend pas sinon
+        errors = sum(1 for c in build_session(failed, cfg or {}).calls if c.status in FAILED_STATUSES)
+    return {"calls": len(status), "errors": errors, "open": sum(1 for s in status.values() if s is None),
+            "events": sum(g["n"] for g in groups)}
+
+
 def bump_generation(conn: sqlite3.Connection) -> None:
     """Les resultats publies ont change : les agregats multi-sessions sont a recalculer."""
     conn.execute("INSERT INTO meta VALUES('analysis_generation','1') "
@@ -416,13 +465,22 @@ class ConsoleDB:
         return row[0] if row else 0
 
     # ------------------------------------------------------------------ sessions
-    def session_events(self, sid: str, limit: int | None = None) -> tuple[list[dict[str, Any]], int, str]:
+    def session_events(self, sid: str, limit: int | None = None, outside: dict[str, int] | None = None,
+                       cfg: dict[str, Any] | None = None) -> tuple[list[dict[str, Any]], int, str]:
         """(evenements, revision, client), dans l'ordre. Au-dela de `limit` evenements, l'analyse d'une session geante
         reste bornee : tous les marqueurs (debut de session, releves de tokens, inventaires, tours, compactions) et
-        les evenements d'appel les plus recents (au moins la moitie de `limit`).
+        les appels les plus recents, chacun ENTIER (au moins la moitie de `limit` evenements d'appel).
+
+        `outside` : dictionnaire de l'appelant, rempli des totaux des appels laisses hors de la fenetre (`calls`,
+        `errors`, `open`, `events`), comptes comme l'analyse complete les compterait (`cfg` : configuration de
+        l'analyse, pour requalifier les echecs shell) ; vide si rien n'est coupe.
 
         # ! Garder seulement les evenements les plus recents perdait le debut de session et les premiers releves de
         #   tokens : debut, duree et totaux de la session etaient faux.
+        # ! La coupe se fait par appel (tous les evenements d'un meme call_id : debut, fin, observations), jamais par
+        #   evenement. Couper entre le debut et la fin d'un appel fabriquait des appels ouverts fantomes (fins et
+        #   releves orphelins) : 430e9532 (54 301 evenements) donnait 11 835 appels, 308 erreurs et 15 ouverts au lieu
+        #   de 13 266, 343 et 3.
         """
         with self.connect() as conn:
             meta = conn.execute("SELECT revision,client,event_count FROM sessions WHERE id=?", (sid,)).fetchone()
@@ -435,9 +493,26 @@ class ConsoleDB:
                 markers = conn.execute(f"SELECT at_ns,id,data FROM events WHERE session=? AND "
                                        f"COALESCE(phase,'') NOT IN ({phases})", (sid, *CALL_PHASES)).fetchall()
                 room = max(limit - len(markers), limit // 2)
-                calls = conn.execute(f"SELECT at_ns,id,data FROM events WHERE session=? AND phase IN ({phases}) "
-                                     "ORDER BY at_ns DESC,id DESC LIMIT ?", (sid, *CALL_PHASES, room)).fetchall()
+                # * Un appel = ses evenements de meme call_id (un evenement sans call_id est seul) ; le plus recent
+                #   d'apres son premier evenement. Les appels entrent entiers, du plus recent au plus ancien.
+                groups = conn.execute(f"SELECT {_CALL_KEY} k,MIN(at_ns) first,COUNT(*) n,"
+                                      f"MAX(phase IN ('end','failure')) ended FROM events "
+                                      f"WHERE session=? AND phase IN ({phases}) GROUP BY k ORDER BY first DESC,k DESC",
+                                      (sid, *CALL_PHASES)).fetchall()
+                used = cut = 0
+                for cut, g in enumerate(groups):
+                    if used + g["n"] > room:
+                        break
+                    used += g["n"]
+                else:
+                    cut = len(groups)
+                kept = encode([g["k"] for g in groups[:cut]])
+                calls = conn.execute(f"SELECT at_ns,id,data FROM events WHERE session=? AND phase IN ({phases}) AND "
+                                     f"{_CALL_KEY} IN (SELECT value FROM json_each(?))",
+                                     (sid, *CALL_PHASES, kept)).fetchall()
                 rows = [(r[2],) for r in sorted([*markers, *calls], key=lambda r: (r[0], r[1]))]
+                if outside is not None and cut < len(groups):
+                    outside.update(_outside_totals(conn, sid, groups[cut:], cfg))
         shared: dict[str, str] = {}
         return [decode_event(r[0], shared) for r in rows], meta[0], meta[1]
 

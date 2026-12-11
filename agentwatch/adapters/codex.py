@@ -189,10 +189,12 @@ class CodexAdapter:
         if err:
             ev["error_summary"] = err
         elif ev["tool_category"] == S.CAT_MCP and status == S.STATUS_SUCCESS:
-            hint = base.mcp_error_hint(resp)
+            hint, failed_state = base.mcp_result_hints(resp)
             if hint:
                 ev["evidence"]["error_hint"] = "mcp response text looks like an error although isError=false (heuristic)"
                 ev["error_summary"] = hint[: int(cfg.get("max_error_chars", 400))]
+            elif failed_state:
+                ev["evidence"]["payload_failed_state"] = failed_state[:200]   # * etat de l'objet decrit, pas un echec
         elif status == S.STATUS_ERROR:
             text = _output_text(resp)
             if text:
@@ -223,6 +225,12 @@ class CodexAdapter:
         ev["result_fingerprint"] = {"method": S.FINGERPRINT_METHOD_HMAC, "value": ctx.fp(N.canonical_json(resp))}
         if ev["tool_category"] in (S.CAT_READ, S.CAT_SEARCH, S.CAT_LIST, S.CAT_SHELL, S.CAT_MCP):
             ev["content_fingerprint"] = base.content_fingerprint(_output_text(resp), ctx.fp)
+        if ev["tool_category"] == S.CAT_AGENT:
+            # * spawn_agent rend `{"task_name": "/root/x"}` : le chemin de l'agent lance, egal a l'`agent_path` de son
+            #   fil (session_meta). Lien exact entre l'appel et l'agent (34 fois sur 34 dans les rollouts releves).
+            path = _spawned_path(_output_text(resp))
+            if path:
+                ev["evidence"]["spawned_agent_path"] = path
         kind = base.facts_kind(ev["tool_category"], ev["params"], ev["tool_name"])
         if kind:
             text = _output_text(resp)
@@ -233,6 +241,19 @@ class CodexAdapter:
             text = _output_text(resp)
             if text:
                 ev["evidence"]["excerpt"] = text[: int(cfg.get("detailed_excerpt_chars", 240))]
+
+
+def _spawned_path(text: str | None) -> str | None:
+    """Chemin de l'agent lance (`task_name`) lu dans la sortie JSON de spawn_agent, borne comme `agent_path`."""
+    if not text or not text.lstrip().startswith("{") or len(text) > 4096:
+        return None
+    import json
+    try:
+        out = json.loads(text)
+    except ValueError:
+        return None
+    path = out.get("task_name") if isinstance(out, dict) else None
+    return path[:120] if isinstance(path, str) and path.startswith("/") else None
 
 
 def _output_text(resp: Any) -> str | None:

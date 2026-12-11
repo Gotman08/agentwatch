@@ -198,6 +198,64 @@ def find_transcripts(project_dir: str | None, session_id: str | None, cfg: dict[
     return _fs_path(main), [_fs_path(r["path"]) for r in sorted(rows.values(), key=lambda r: r["path"]) if r["kind"] == "sub"]
 
 
+# --------------------------------------------------------------------------- relecture du resultat d'un appel
+SOURCE_TEXT_CHARS = 200_000     # * texte entier d'un resultat (Claude Code coupe deja une sortie de commande a 30 000)
+
+
+def _session_files(cfg: dict[str, Any], session_id: str, project_dir: str | None) -> dict[str, str]:
+    """{nom de fichier: chemin} des transcripts d'une session (fil principal et sous-agents, workflows compris). Le
+    dossier du projet derive de `project_dir` ; a defaut (dossier de travail change, chemin masque), celui des dossiers
+    de projets qui contient `<session>.jsonl`."""
+    main, subs = find_transcripts(project_dir, session_id, cfg)
+    if main is None:
+        for project in _entries(os.path.abspath(str(claude_projects_dir(cfg)))):
+            cand = os.path.join(shortpath(project.path), f"{session_id}.jsonl")
+            if project.is_dir() and os.path.isfile(longpath(cand)):
+                main, subs = find_transcripts(None, session_id, cfg, stored_path=cand)
+                break
+    return {os.path.basename(str(p)): str(p) for p in ([main, *subs] if main is not None else [])}
+
+
+def read_call_source(cfg: dict[str, Any] | None, src: Any, session_id: str | None, project_dir: str | None,
+                     call_id: str | None, key: bytes | None, cache: dict[str, Any] | None = None,
+                     max_chars: int = SOURCE_TEXT_CHARS) -> tuple[str | None, bool]:
+    """Texte du resultat d'un appel Claude Code, relu dans le bloc tool_result de son transcript (`evidence.source_end`
+    : fichier et octet de la ligne), secrets masques. Rend `(texte, complet)` comme `rollouts.read_call_source`, ou
+    `(None, False)` sans jamais lever : transcript introuvable, octet perime, bloc absent.
+
+    # ! Constate le 2026-12-11 (430e9532) : la relecture ne cherchait que des rollouts Codex. Les 24 recherches Bash en
+    #   code 1 au resume tronque restaient indeterminees alors que leur texte entier etait dans le transcript.
+    # * `complet` porte sur le texte ENTIER du resultat, pas sur un debut : il est rendu jusqu'a `max_chars`.
+    """
+    if (key is None or not isinstance(src, dict) or not src.get("file") or not isinstance(src.get("offset"), int)
+            or not session_id or not call_id):
+        return None, False
+    store = cache if cache is not None else {}
+    slot = f"<transcripts claude {session_id}>"     # * cle reservee du cache : jamais un nom de fichier
+    if slot not in store:
+        try:
+            store[slot] = _session_files(cfg or {}, str(session_id), project_dir)
+        except Exception:  # noqa: BLE001 - une relecture facultative ne doit jamais faire echouer un rapport
+            store[slot] = {}
+    path = (store[slot] or {}).get(os.path.basename(str(src["file"])))
+    if not path:
+        return None, False
+    try:
+        with open(longpath(path), "rb") as fh:
+            fh.seek(int(src["offset"]))
+            o = json.loads(fh.readline(CR.MAX_LINE_BYTES))
+    except (OSError, ValueError, TypeError, RecursionError):
+        return None, False
+    msg = o.get("message") if isinstance(o, dict) and isinstance(o.get("message"), dict) else {}
+    content = msg.get("content") if isinstance(msg.get("content"), list) else []
+    block = next((b for b in content if isinstance(b, dict) and b.get("type") == "tool_result"
+                  and b.get("tool_use_id") == call_id), None)
+    if block is None:
+        return None, False
+    text = CR.result_parts(block.get("content"))[0]
+    return P.mask_secrets(text[:max_chars], key), len(text) <= max_chars
+
+
 # --------------------------------------------------------------------------- lecture historique de l'usage
 def _usage_observation(msg: dict[str, Any], lineno: int) -> dict[str, Any]:
     """Conserver uniquement les compteurs et les preuves structurelles de leur statut."""

@@ -66,6 +66,12 @@ _LINE_ERRORS = (TypeError, ValueError, KeyError, AttributeError, IndexError, Ove
 # * Evenements d'une ligne recopiee qui restent ceux de la session : son debut, et l'etat de son contexte (inventaire).
 _NOT_INHERITED = (S.PHASE_CONTEXT_INVENTORY, S.PHASE_SESSION_START, S.PHASE_SUBAGENT_START)
 HOOK_GRACE_NS = 30 * 1_000_000_000         # * session suivie par les hooks : delai laisse a un hook en arriere-plan
+# * Notification de fin d'une tache d'arriere-plan (agent lance avec run_in_background), ecrite dans le fil qui l'a
+#   lancee : en file d'attente (`queue-operation`), en piece jointe (`queued_command`) ou en message `user`.
+_NOTIFICATION = "<task-notification>"
+_NOTIFICATION_END = "</task-notification>"
+_TERMINAL_TASK = ("completed", "failed", "killed", "stopped")
+_MAX_NOTIFIED = 500
 _COMPACT_MATCH_NS = 600 * 1_000_000_000    # * compaction des hooks a moins de 10 min : la meme
 _SPAN_MARGIN_NS = 120 * 1_000_000_000      # * periode couverte par les hooks, a 2 min pres
 
@@ -218,7 +224,7 @@ def _init_state(state: dict[str, Any] | None) -> dict[str, Any]:
         st.setdefault(k, v)
     for k in ("closed", "pending", "held"):
         st.setdefault(k, [])
-    for k in ("calls", "emit", "api", "inv", "counts"):
+    for k in ("calls", "emit", "api", "inv", "counts", "notified"):
         st.setdefault(k, {})
     st.setdefault("totals", _new_totals())
     return st
@@ -456,6 +462,10 @@ class TranscriptReader:
             self._on_attachment(o.get("attachment"), o, ns)
         elif t == "system" and o.get("subtype") == "compact_boundary":
             self._on_compact(o, ns)
+        elif t == "queue-operation" and o.get("operation") == "enqueue" and isinstance(o.get("content"), str) \
+                and _NOTIFICATION in o["content"]:
+            self._on_task_notification(o["content"], ns, "queue")
+            self._count(f"ligne {t}")
         elif t == "api-request" and isinstance(o.get("id"), str) and ns is not None:
             api = self.st["api"]
             api[o["id"]] = ns
@@ -838,6 +848,8 @@ class TranscriptReader:
         if not text.strip() and not images:
             self._count("<message user vide>")
             return
+        if _NOTIFICATION in text:
+            self._on_task_notification(text, ns, "user")
         if text.lstrip().startswith(_INTERRUPT):
             # * Les hooks n'ecrivent aucune interruption : le transcript est la seule source, avec ou sans hooks.
             self._marker(S.PHASE_INTERRUPT, ns, ("interrupt", o.get("uuid")),
@@ -956,6 +968,12 @@ class TranscriptReader:
         elif (self.info.get("spawned") or {}).get(cid):
             spawned = ev["evidence"]["spawned_agent_id"] = self.info["spawned"][cid]
             ev["evidence"]["spawned_agent_link"] = "agent meta toolUseId"
+        if spawned and isinstance(tur, dict) and tur.get("status") == "async_launched":
+            # * Agent d'arriere-plan : sa fin viendra par une notification de tache (`_on_task_notification`).
+            launched = self.st.setdefault("launched", {})
+            launched[cid] = spawned
+            for k in list(launched)[:-_MAX_NOTIFIED]:
+                del launched[k]
         if (spawned and isinstance(tur, dict) and tur.get("status") == "completed"
                 and not self._covered("subagent_stop", spawned, ns)):
             stop = S.empty_event()
@@ -964,6 +982,41 @@ class TranscriptReader:
                          "session_meta": {"agent_id": spawned, "agent_type": _str(tur.get("agentType")),
                                           "parent_tool_use_id": cid}})
             self._finish(stop, ns, self._eid("subagent_stop", cid))
+
+    def _on_task_notification(self, text: str, ns: int | None, form: str) -> None:
+        """Fin d'un sous-agent lance en arriere-plan (reponse Agent `async_launched`) : la notification de tache que le
+        client ecrit dans le fil lanceur (`<tool-use-id>` de l'appel Agent, `<status>` terminal) devient son
+        SubagentStop, comme la reponse `completed` d'un agent au premier plan (`_agent_end`).
+
+        # ! Constate le 2026-12-11 : les 13 agents d'arriere-plan de 110b9991 (et celui de 430e9532) finissaient
+        #   `not_observed`, leur seule fin ecrite etant cette notification.
+        # * Une meme notification parait sous plusieurs formes (file d'attente, piece jointe, message) : un arret par
+        #   notification, compte par forme. Un agent repris notifie de nouveau : nouvel arret.
+        """
+        if self._inh:
+            return
+        for chunk in text.split(_NOTIFICATION)[1:]:
+            body = chunk.split(_NOTIFICATION_END, 1)[0]
+            cid, status = _tag(body, "tool-use-id"), _tag(body, "status")
+            if not cid or status not in _TERMINAL_TASK:
+                continue
+            agent = (self.st.get("launched") or {}).get(cid) or (self.info.get("spawned") or {}).get(cid)
+            if not agent:
+                continue      # * tache d'arriere-plan qui n'est pas un agent (commande, workflow)
+            seen = self.st["notified"].setdefault(cid, {})
+            seen[form] = seen.get(form, 0) + 1
+            if seen[form] <= seen.get("stops", 0):
+                continue      # * notification deja vue sous une autre forme
+            seen["stops"] = seen[form]
+            for k in list(self.st["notified"])[:-_MAX_NOTIFIED]:
+                del self.st["notified"][k]
+            if self._covered("subagent_stop", agent, ns):
+                continue
+            stop = S.empty_event()
+            stop.update({"phase": S.PHASE_SUBAGENT_STOP, "session_id": self.session_id, "agent_id": agent,
+                         "hook_event_name": "transcript:task_notification",
+                         "session_meta": {"agent_id": agent, "parent_tool_use_id": cid, "task_status": status}})
+            self._finish(stop, ns, self._eid("subagent_stop", cid, "notification", seen["stops"]))
 
     # ------------------------------------------------------------------ compaction et contexte
     def _on_compact(self, o: dict[str, Any], ns: int | None) -> None:
@@ -989,6 +1042,9 @@ class TranscriptReader:
             names, blocks = _list(a.get("addedNames")), _list(a.get("addedBlocks"))
             added = {n: len(blk.encode("utf-8")) + 1 for n, blk in zip(names, blocks) if isinstance(n, str) and isinstance(blk, str)}
             self._inventory("mcp_instructions", ns, o, added, removed=a.get("removedNames"))
+        elif kind == "queued_command" and isinstance(a.get("prompt"), str) and _NOTIFICATION in a["prompt"]:
+            self._on_task_notification(a["prompt"], ns, "attachment")
+            self._count(f"attachment:{kind}")
         elif kind == "skill_listing" and isinstance(a.get("content"), str):
             entry = [as_count(a.get("skillCount")) or 0, len(a["content"].encode("utf-8"))]
             self._inventory("skill_listing", ns, o, {f"line:{self.st['line_no']}": entry}, replace=a.get("isInitial") is not False)
@@ -1167,6 +1223,13 @@ class ModelCallsReader(TranscriptReader):
 
     def _start_marker(self) -> None:
         self.st["started"] = True
+
+
+def _tag(body: str, name: str) -> str | None:
+    """Valeur d'une balise `<name>...</name>` d'une notification de tache, bornee ; None si absente."""
+    head, sep, rest = body.partition(f"<{name}>")
+    value = rest.split(f"</{name}>", 1)[0].strip() if sep else ""
+    return value[:120] or None
 
 
 def _groups(kind: str, entries: dict[str, Any]) -> list[dict[str, list[Any]]]:
