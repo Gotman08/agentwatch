@@ -453,8 +453,51 @@ def _slice_bounds(args: argparse.Namespace) -> tuple[int | None, int | None]:
     return since, until
 
 
+_JSON_STREAM_MIN = 64       # * conteneur de profondeur 2 ecrit element par element au-dela de ce nombre d'elements
+_JSON_SLICE = 1 << 20       # * caracteres par ecriture
+
+
+def _write_json(obj: Any, fh: Any) -> None:
+    """Ecrit `obj` exactement comme json.dumps(obj, indent=2, ensure_ascii=False), sans construire tout le texte.
+
+    # * Rapport JSON de 176 Mo (session 01a167f7, store complet) : dumps gardait le texte entier (2 octets par
+    #   caractere), puis write_text sa copie encodee : 1179 Mo au pic. Ici les conteneurs du haut (et les grands de
+    #   profondeur 2 : noeuds du graphe...) sont ecrits element par element ; chaque element est encode seul, par le
+    #   codeur C de json (json.dump passe par le codeur Python, environ 3 fois plus lent avec indent).
+    """
+    enc = json.JSONEncoder(indent=2, ensure_ascii=False)
+
+    def emit(o: Any, depth: int) -> None:
+        pad = "  " * depth
+        big = isinstance(o, (dict, list, tuple)) and bool(o) and (depth < 2 or (depth == 2 and len(o) > _JSON_STREAM_MIN))
+        if big and isinstance(o, dict) and all(isinstance(k, str) for k in o):
+            sep = "{\n"
+            for k, v in o.items():
+                fh.write(f"{sep}{pad}  {enc.encode(k)}: ")
+                emit(v, depth + 1)
+                sep = ",\n"
+            fh.write(f"\n{pad}}}")
+        elif big and isinstance(o, (list, tuple)):
+            sep = "[\n"
+            for v in o:
+                fh.write(f"{sep}{pad}  ")
+                emit(v, depth + 1)
+                sep = ",\n"
+            fh.write(f"\n{pad}]")
+        else:
+            # * Ecrit par tranches de 1 Mo : un gros element (un signalement de 46 Mo constate) n'est ni recopie en entier
+            #   par le decalage des lignes, ni encode en UTF-8 d'un bloc.
+            text = enc.encode(o)
+            for i in range(0, len(text), _JSON_SLICE):
+                part = text[i:i + _JSON_SLICE]
+                fh.write(part.replace("\n", "\n" + pad) if depth else part)
+
+    emit(obj, 0)
+
+
 def _analyse(home: Path, cfg: dict[str, Any], client: str, skey: str,
-             since: int | None = None, until: int | None = None, *, shared_json: bool = False) -> dict[str, Any]:
+             since: int | None = None, until: int | None = None, *, shared_json: bool = False,
+             copy_findings: bool = True) -> dict[str, Any]:
     from agentwatch.collector.store import EventStore
     from agentwatch.core.session import load_session
     from agentwatch.detectors import run_detectors
@@ -468,7 +511,7 @@ def _analyse(home: Path, cfg: dict[str, Any], client: str, skey: str,
         view = slice_view(view, since, until)
     findings = run_detectors(view, cfg)
     report = build_report(view, compute_stats(view, cfg), coverage_matrix(view), findings, cfg, load_feedback(home),
-                          _read_install_meta(home, client), copy_findings=not shared_json)
+                          _read_install_meta(home, client), copy_findings=copy_findings and not shared_json)
     report["collection_health"] = _health(home, cfg, store)
     if shared_json:
         from agentwatch.reports.shared_json import compact_report
@@ -479,6 +522,7 @@ def _analyse(home: Path, cfg: dict[str, Any], client: str, skey: str,
 def cmd_report(args: argparse.Namespace) -> int:
     from agentwatch.collector.store import EventStore
     from agentwatch.reports.markdown import render_markdown
+    since, until = _slice_bounds(args)          # * tranche verifiee avant toute lecture du store
     home = home_dir(args.home)
     cfg = load_config(home)
     if args.rank:
@@ -495,7 +539,9 @@ def cmd_report(args: argparse.Namespace) -> int:
         if not args.session:
             raise SystemExit("precisez --session <id> ou --latest")
         client, skey = _resolve_session(store, args.session, args.client)
-    report = _analyse(home, cfg, client, skey, *_slice_bounds(args), shared_json=args.format == "json-refs")
+    # * JSON : rapport encode aussitot, les signalements n'ont pas a etre copies (asdict) avant l'encodage.
+    report = _analyse(home, cfg, client, skey, since, until, shared_json=args.format == "json-refs",
+                      copy_findings=args.format not in ("json", "json-refs"))
     fmt = args.format
     if fmt == "auto":
         # * Rich (optionnel) dans un terminal interactif, Markdown partout ailleurs (tubes, fichiers).
@@ -510,7 +556,15 @@ def cmd_report(args: argparse.Namespace) -> int:
             return 0
         text = rich_view.export(report, "text" if fmt == "rich" else fmt, width=args.width)
     elif fmt in ("json", "json-refs"):
-        text = json.dumps(report, indent=2, ensure_ascii=False)
+        # * Ecrit en flux, meme texte que json.dumps(indent=2) : jamais tout le texte en memoire, ni sa copie encodee.
+        if args.out:
+            with open(args.out, "w", encoding="utf-8") as fh:
+                _write_json(report, fh)
+            _out(f"rapport ecrit : {args.out}")
+        elif sys.stdout is not None:
+            _write_json(report, sys.stdout)
+            sys.stdout.write("\n")
+        return 0
     else:
         text = render_markdown(report)
     if args.out:
