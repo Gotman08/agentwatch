@@ -22,7 +22,7 @@
 #   d'un appel encore ouvert entre deux passages est relue dans le transcript (octet de sa ligne).
 # * Reprise ou bifurcation d'une session : le nouveau transcript commence par l'historique du parent recopie ligne a
 #   ligne (memes uuid, requestId, heures et usage ; seul sessionId change). Constate le 2026-12-07 : 7 sessions sur 114
-#   recopient 1 064 requetes d'une autre. Les lignes recopiees (uuid connu d'un transcript ne avant, voir
+#   recopient 1 064 requetes d'une autre. Les lignes recopiees (uuid connu du transcript d'origine, voir
 #   transcripts._lineage) sont marquees `inherited_from_parent` (contrat C7) et leurs requetes ne comptent pas.
 # * Une ligne au format inattendu (champ d'un autre type) est comptee et sautee : elle ne bloque jamais la suite du
 #   fichier (sinon relu, et en echec, a chaque passage).
@@ -33,6 +33,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import time
 from typing import Any
 
 from agentwatch import CLIENT_CLAUDE_CODE
@@ -255,12 +256,21 @@ class TranscriptReader:
         self._init_copy()
 
     def _init_copy(self) -> None:
-        """Copie d'historique a reconnaitre (`info["copied_uuids"]`) : suivie tant que la premiere requete propre n'est
-        pas lue ; jamais pour un fichier dont une requete est deja lue sans copie."""
+        """Copie d'historique a reconnaitre (`info["copied_uuids"]`, origines `copy_paths`) : suivie jusqu'a la premiere
+        ligne posterieure au moment ou elle est decidee (`until_ns`, voir `_check_copied`) ; jamais pour un fichier dont
+        une requete est deja lue sans copie."""
         copied = self.info.get("copied_uuids")
-        if copied is not None and self.st["copy"] is None and not self.st["first_rid"]:
-            self.st["copy"] = {"from": list(self.info.get("copy_from") or []), "done": False, "lines": 0, "requests": 0}
-        self._copied = copied if (self.st["copy"] or {}).get("done") is False else None
+        copy = self.st["copy"]
+        if copied is not None and copy is None and not self.st["first_rid"]:
+            copy = self.st["copy"] = {"from": list(self.info.get("copy_from") or []), "done": False, "lines": 0,
+                                      "requests": 0, "paths": list(self.info.get("copy_paths") or []),
+                                      "until_ns": self.now_ns or time.time_ns()}
+        elif isinstance(copy, dict) and copy.get("done") is False:
+            if copied is None:
+                copy["done"] = True             # * plus aucune origine reconnue (etat d'une version anterieure)
+            elif "until_ns" not in copy:
+                copy.update({"paths": list(self.info.get("copy_paths") or []), "until_ns": self.now_ns or time.time_ns()})
+        self._copied = copied if (copy or {}).get("done") is False else None
 
     # ------------------------------------------------------------------ identite
     @property
@@ -412,9 +422,9 @@ class TranscriptReader:
             self._count("<ligne JSON non objet>")
             return
         t = o.get("type")
-        if self._copied is not None:
-            self._check_copied(o, t)
         ns = iso_to_ns(o.get("timestamp"))
+        if self._copied is not None:
+            self._check_copied(o, ns)
         if ns is not None:
             self.st["last_ns"] = ns
             if self.st["first_ns"] is None:
@@ -440,20 +450,25 @@ class TranscriptReader:
         else:
             self._count(f"ligne {t}" + (f":{o.get('subtype')}" if t == "system" else ""))
 
-    def _check_copied(self, o: dict[str, Any], t: Any) -> None:
-        """Ligne recopiee de l'historique d'une session anterieure (uuid connu) : `_inh` le temps de la ligne. La copie
-        est un bloc au debut du fichier ; la premiere requete propre (uuid nouveau) la termine, la suite est propre."""
-        if self.st["copy"] is None:          # * etat remis a zero (fichier tronque) : plus de copie suivie
+    def _check_copied(self, o: dict[str, Any], ns: int | None) -> None:
+        """Ligne recopiee de l'historique d'une session anterieure (uuid connu) : `_inh` le temps de la ligne. Chaque
+        ligne est cherchee, meme apres une requete propre.
+        # ! S'arreter a la premiere requete inconnue comptait deux fois toute la suite de la copie : constate, une
+        #   requete propre en 28e position de 89af983b, lu comme une copie, y faisait recompter 126 requetes communes
+        #   (43 088 728 tokens). La copie est finie a la premiere ligne datee d'apres le moment ou elle a ete decidee
+        #   (`until_ns`) : une ligne recopiee garde l'heure de son origine, anterieure a la naissance du fichier."""
+        copy = self.st["copy"]
+        if copy is None:                     # * etat remis a zero (fichier tronque) : plus de copie suivie
             self._copied = None
             return
         uuid = o.get("uuid")
         if isinstance(uuid, str) and uuid in (self._copied or ()):
             self._inh = True
-            self.st["copy"]["lines"] += 1
+            copy["lines"] += 1
             return
-        msg = o.get("message") if isinstance(o.get("message"), dict) else {}
-        if t == "assistant" and _str(msg.get("model")) != "<synthetic>" and (_str(o.get("requestId")) or _str(msg.get("id"))):
-            self.st["copy"]["done"] = True
+        until = copy.get("until_ns")
+        if until is not None and ns is not None and ns > until:
+            copy["done"] = True
             self._copied = None
 
     def _note_context(self, o: dict[str, Any]) -> None:

@@ -15,7 +15,7 @@
 #   hooks n'ont pas ecrits (`CR.HookSeen`). Hooks lances en arriere-plan : un debut ou une fin d'appel qu'ils n'ont pas
 #   encore ecrit est retenu `transcripts.hook_grace_s` (30 s) puis ecrit seulement s'ils ne l'ont toujours pas.
 # * Reprise ou bifurcation : l'historique recopie au debut du transcript est marque `inherited_from_parent` et hors des
-#   totaux (contrat C7, `_lineage`).
+#   totaux (contrat C7, `_lineage`) ; le sens de la copie se lit dans les requetes, pas dans les dates des fichiers.
 # * `parse_transcript`, `attribute_calls`, `totals` : lecture historique de l'usage par requete (inspection,
 #   claude_context, exemples), inchangee.
 # ! Seuls des nombres, des identifiants et des empreintes sont extraits : jamais le texte des invites, des reponses ni
@@ -35,6 +35,7 @@ from agentwatch import CLIENT_CLAUDE_CODE
 from agentwatch.collector import claude_reader as CR
 from agentwatch.collector import privacy as P
 from agentwatch.collector.claude_reader import as_count as _int
+from agentwatch.collector.rollout_io import iso_to_ns
 from agentwatch.collector.store import (ORIGIN_HOOKS, SEGMENTS_DIRNAME, SPOOL_DIRNAME, EventStore, atomic_write_json,
                                         longpath, session_key, shortpath, spool_name_info)
 from agentwatch.core import normalize as N
@@ -61,6 +62,7 @@ _IMPORT_SUFFIXES = (SEGMENT_SUFFIX + ".jsonl", "-rollout.jsonl")
 _HOOK_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
 _HEAD_CACHE: dict[str, tuple[int, str | None]] = {}
 _UUID_CACHE: dict[tuple[tuple[str, int, int], ...], set[str]] = {}
+_PROFILE_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
 _INDEX_CACHE: dict[str, tuple[tuple[int, int] | None, dict[str, Any]]] = {}
 _SAVED_AT: dict[str, float] = {}
 _DIRTY: set[str] = set()           # * index modifie en memoire, ecriture differee (`_commit_index`) : `flush_index`
@@ -640,7 +642,11 @@ def _read_one(row: dict[str, Any], info: dict[str, Any], key: bytes, cfg: dict[s
 # --------------------------------------------------------------------------- reprise ou bifurcation (contrat C7)
 # * Un transcript repris (`--resume`, `--continue`) ou bifurque recopie a son debut l'historique de la session d'origine,
 #   ligne a ligne (memes uuid et requestId). Ses lignes recopiees sont reconnues par leur uuid, cherche dans les
-#   transcripts principaux du meme dossier de projet qui commencent par la MEME requete et sont nes avant lui.
+#   transcripts principaux du meme dossier de projet qui commencent par la MEME requete et dont il est la copie.
+# ! Le sens de la copie se lit dans le contenu (`_copy_direction`), jamais dans les dates des fichiers : sous Linux,
+#   Python n'a pas de date de creation et la date de modification est celle de la copie des fichiers (sauvegarde,
+#   synchronisation). Constate le 2026-12-11 : 3 groupes de reprises sur 5 lus a l'envers, une session d'origine a 0
+#   requete et sa reprise comptee pour tout l'historique.
 def _head_rid(path: str) -> str | None:
     """Identifiant de la premiere requete d'un transcript (`HEAD_SCAN_BYTES` lus au plus) ; garde en memoire (il ne
     change plus une fois ecrit), relu seulement si le fichier a change sans en avoir."""
@@ -678,7 +684,8 @@ def _head_rid(path: str) -> str | None:
 
 
 def _birth_ns(path: str) -> int | None:
-    """Date de creation du fichier ; ? a defaut (Linux), sa date de modification, approximative."""
+    """Date de creation du fichier la ou le systeme la donne, sinon sa date de modification. ! Ne departage que deux
+    transcripts aux requetes identiques (`_lineage`) : elle ne dit rien du sens d'une copie de fichiers."""
     try:
         st = os.stat(longpath(path))
     except OSError:
@@ -687,6 +694,83 @@ def _birth_ns(path: str) -> int | None:
     if born is None and os.name == "nt":
         born = st.st_ctime_ns                 # * Windows avant Python 3.12 : date de creation
     return int(born if born is not None else st.st_mtime_ns)
+
+
+def _profile(path: str) -> dict[str, Any] | None:
+    """Requetes d'un transcript dans l'ordre du fichier : {"rids", "set", "ts" (heure de leur premiere ligne),
+    "last_ns"} ; None s'il est illisible. En cache tant qu'il ne change pas (taille, date)."""
+    try:
+        st = os.stat(longpath(path))
+    except OSError:
+        return None
+    sig = (path, int(st.st_size), int(st.st_mtime_ns))
+    hit = _PROFILE_CACHE.get(sig)
+    if hit is not None:
+        return hit
+    rids: list[str] = []
+    times: list[int | None] = []
+    seen: set[str] = set()
+    try:
+        with open(longpath(path), "rb") as fh:
+            for line in iter(lambda: fh.readline(CR.MAX_LINE_BYTES + 1), b""):
+                if b'"assistant"' not in line:
+                    continue
+                try:
+                    o = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                msg = o.get("message") if isinstance(o, dict) and isinstance(o.get("message"), dict) else None
+                if msg is None or o.get("type") != "assistant" or msg.get("model") == "<synthetic>":
+                    continue
+                rid = CR._str(o.get("requestId")) or CR._str(msg.get("id"))
+                if rid and rid not in seen:
+                    seen.add(rid)
+                    rids.append(rid)
+                    times.append(iso_to_ns(o.get("timestamp")))
+    except OSError:
+        return None
+    known = [t for t in times if t is not None]
+    out = {"rids": rids, "set": seen, "ts": times, "last_ns": max(known) if known else None}
+    if len(_PROFILE_CACHE) >= 16:
+        _PROFILE_CACHE.clear()
+    _PROFILE_CACHE[sig] = out
+    return out
+
+
+_NO_EXTRA = object()
+
+
+def _first_extra(p: dict[str, Any], other: dict[str, Any]) -> Any:
+    """Heure de la premiere requete de `p` absente de `other` (None si non datee) ; `_NO_EXTRA` s'il n'y en a pas."""
+    theirs = other["set"]
+    return next((t for r, t in zip(p["rids"], p["ts"]) if r not in theirs), _NO_EXTRA)
+
+
+def _copy_direction(a: dict[str, Any], b: dict[str, Any]) -> bool | None:
+    """Sens de la copie entre deux transcripts qui commencent par la meme requete, d'apres leurs requetes : True si `b`
+    recopie `a`, False si `a` recopie `b`, None si le contenu ne tranche pas (memes requetes, heures absentes).
+
+    # * La copie reprend les requetes de l'origine (sauf une branche abandonnee : constate, la 28e requete de 89af983b
+    #   n'est dans aucune de ses deux reprises) puis ajoute les siennes, toutes posterieures au moment de la copie.
+    #   - L'un contient toutes les requetes de l'autre : si le plus grand a, en plus, une requete AU MILIEU de
+    #     l'historique commun (anterieure a la derniere du plus petit), c'est l'origine, dont le plus petit a saute une
+    #     branche ; sinon le plus petit est l'origine et le plus grand l'a continuee (reprise).
+    #   - Chacun a des requetes propres : l'origine est celui dont la premiere requete propre est la plus ancienne (la
+    #     copie n'ajoute les siennes qu'apres le moment de la copie)."""
+    ea, eb = _first_extra(a, b), _first_extra(b, a)
+    if ea is _NO_EXTRA and eb is _NO_EXTRA:
+        return None
+    if ea is not _NO_EXTRA and eb is not _NO_EXTRA:
+        if ea is None or eb is None or ea == eb:
+            return None
+        return bool(ea < eb)
+    if eb is not _NO_EXTRA:                              # * a est contenu dans b
+        if eb is None or a["last_ns"] is None:
+            return None
+        return bool(eb >= a["last_ns"])
+    if ea is None or b["last_ns"] is None:               # * b est contenu dans a
+        return None
+    return bool(ea < b["last_ns"])
 
 
 def _uuid_set(paths: list[str]) -> set[str]:
@@ -717,44 +801,69 @@ def _uuid_set(paths: list[str]) -> set[str]:
 
 
 def _needs_lineage(state: dict[str, Any] | None) -> bool:
-    """Le lecteur ne sait pas encore si le debut du fichier est recopie (fichier neuf, aucune requete lue), ou lit encore
-    la copie."""
+    """Le lecteur ne sait pas encore si le debut du fichier est recopie (fichier neuf, aucune requete lue), ou peut
+    encore lire des lignes recopiees (fin de la copie pas encore atteinte, voir CR.TranscriptReader._check_copied)."""
     if state is None:
         return True
     copy = state.get("copy")
     return (copy is None and not state.get("first_rid")) or (isinstance(copy, dict) and copy.get("done") is False)
 
 
-def _lineage(row: dict[str, Any], siblings: list[dict[str, Any]], files: dict[str, Any]) -> tuple[set[str] | None, list[str]]:
-    """(uuid des lignes des transcripts dont `row` recopie le debut, leurs sessions) ; (None, []) s'il n'y en a pas.
-    `siblings` : transcripts principaux du meme dossier de projet ; `files` : index (identifiant de premiere requete
-    deja connu)."""
+def _lineage(row: dict[str, Any], siblings: list[dict[str, Any]], files: dict[str, Any]) -> dict[str, Any] | None:
+    """Transcripts dont `row` recopie le debut : {"uuids" (de toutes leurs lignes), "from" (leurs sessions), "paths"} ;
+    None s'il n'y en a pas. `siblings` : transcripts principaux du meme dossier de projet ; `files` : index (identifiant
+    de premiere requete et part deja fixee des transcripts deja lus).
+
+    # * Un transcript deja lu a fixe sa part : il ne recopie `row` que s'il l'a dit (`copied.from` de son resume) ;
+    #   sinon il compte lui-meme ce qu'il partage avec `row`, qui le recopie donc (reprise lue en direct, encore sans
+    #   requete propre). Entre deux transcripts encore jamais lus, le contenu decide (`_copy_direction`) ; la date de
+    #   creation (a defaut, de modification) ne departage que des requetes identiques. Le resultat ne depend ni de
+    #   l'ordre de lecture ni des dates des fichiers : chaque requete commune est comptee une fois."""
     def first(r: dict[str, Any]) -> str | None:
         return (files.get(r["key"]) or {}).get("first_rid") or _head_rid(r["path"])
     rid = first(row)
     if not rid:
-        return None, []
-    born = _birth_ns(row["path"])
-    if born is None:
-        return None, []
+        return None
     sources = []
+    mine: dict[str, Any] | None = None
     for r in siblings:
         if r["key"] == row["key"] or r.get("kind") != "main" or first(r) != rid:
             continue
-        b = _birth_ns(r["path"])
-        if b is not None and (b, r["key"]) < (born, row["key"]):
+        entry = files.get(r["key"]) or {}
+        if entry.get("first_rid"):
+            copied = ((entry.get("summary") or {}).get("copied") or {}).get("from") or []
+            if str(row["session_id"]) not in copied:
+                sources.append(r)
+            continue
+        mine = mine or _profile(row["path"])
+        theirs = _profile(r["path"])
+        verdict = _copy_direction(theirs, mine) if theirs and mine else None
+        if verdict is None:
+            b, own = _birth_ns(r["path"]), _birth_ns(row["path"])
+            verdict = b is not None and own is not None and (b, r["key"]) < (own, row["key"])
+        if verdict:
             sources.append(r)
     if not sources:
-        return None, []
-    return _uuid_set([r["path"] for r in sources]), sorted(str(r["session_id"]) for r in sources)
+        return None
+    paths = sorted(r["path"] for r in sources)
+    return {"uuids": _uuid_set(paths), "from": sorted(str(r["session_id"]) for r in sources), "paths": paths}
 
 
 def _with_lineage(info: dict[str, Any], row: dict[str, Any], state: dict[str, Any] | None,
                   siblings: list[dict[str, Any]] | None, files: dict[str, Any]) -> dict[str, Any]:
-    if row["kind"] == "main" and siblings and _needs_lineage(state):
-        copied, sources = _lineage(row, siblings, files)
-        if copied is not None:
-            info = {**info, "copied_uuids": copied, "copy_from": sources}
+    if row["kind"] != "main" or not _needs_lineage(state):
+        return info
+    copy = (state or {}).get("copy")
+    if isinstance(copy, dict) and copy.get("paths"):
+        # * Copie dont la fin n'est pas encore lue : origines deja decidees, seul l'ensemble de leurs uuid est relu (en
+        #   cache tant qu'elles ne changent pas).
+        return {**info, "copied_uuids": _uuid_set(list(copy["paths"])), "copy_from": list(copy.get("from") or []),
+                "copy_paths": list(copy["paths"])}
+    if not siblings:
+        return info
+    found = _lineage(row, siblings, files)
+    if found is not None:
+        info = {**info, "copied_uuids": found["uuids"], "copy_from": found["from"], "copy_paths": found["paths"]}
     return info
 
 
@@ -1137,8 +1246,9 @@ def import_session(store: EventStore, cfg: dict[str, Any], client: str, skey: st
     summaries = []
     now_ns = time.time_ns()
     siblings = _main_siblings(main)
+    files = _index_for(store.home_s)["files"]        # * part deja fixee des transcripts lus par le suivi (`_lineage`)
     for row in sorted(rows, key=lambda r: (r["kind"] != "main", r["key"])):
-        info = _with_lineage(_info(row, metas.get(row["key"], {}), spawned), row, None, siblings, {})
+        info = _with_lineage(_info(row, metas.get(row["key"], {}), spawned), row, None, siblings, files)
         try:
             # * Relecture complete sans etat : rien n'est retenu pour les hooks (aucun passage suivant pour l'ecrire).
             reader, _got = _read_one(row, info, key, cfg, None, hooks, now_ns, hold=False)
@@ -1169,9 +1279,12 @@ def import_session(store: EventStore, cfg: dict[str, Any], client: str, skey: st
 
 
 def _main_siblings(main: dict[str, Any]) -> list[dict[str, Any]]:
-    """Transcripts principaux du dossier de projet de `main` (reprise ou bifurcation, voir `_lineage`)."""
+    """Transcripts principaux du dossier de projet de `main` (reprise ou bifurcation, voir `_lineage`), avec les cles
+    de l'index (`<projet>/<fichier>`)."""
     folder = os.path.dirname(main["path"])
-    rows = [{"key": e.name, "path": os.path.join(folder, e.name), "kind": "main", "session_id": e.name[:-len(".jsonl")]}
+    prefix = main["key"].rsplit("/", 1)[0] + "/" if "/" in main["key"] else ""
+    rows = [{"key": prefix + e.name, "path": os.path.join(folder, e.name), "kind": "main",
+             "session_id": e.name[:-len(".jsonl")]}
             for e in _entries(folder) if e.name.endswith(".jsonl") and e.is_file()]
     return [r if r["session_id"] != main["session_id"] else {**r, "key": main["key"]} for r in rows]
 
