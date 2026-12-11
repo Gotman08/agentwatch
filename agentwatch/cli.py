@@ -634,41 +634,118 @@ def cmd_compare(args: argparse.Namespace) -> int:
     import json as _json
     from agentwatch.collector.store import EventStore
     from agentwatch.core import schema as S
+    from agentwatch.core.correlate import SessionView
     from agentwatch.core.session import list_sessions, load_session, project_matches
     from agentwatch.core.timeslice import parse_when, slice_view
     from agentwatch.reports import compare as CMP
+    # * Arguments verifies AVANT toute lecture du store : une faute de frappe ne doit pas couter le chargement de toutes
+    #   les sessions (constate le 2026-12-11 : 50 s puis MemoryError sur 354 sessions avant « precisez --at »).
+    try:
+        since = parse_when(args.since) if args.since else None
+        until = parse_when(args.until) if args.until else None
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+    ref: dict[str, Any] = {}
+    at: int | None = None
+    at_label = pref = ""
+    by_md = False                       # * --at agents-md:<empreinte> : instant connu seulement apres lecture de tout
+    if args.save_reference:
+        if since is None or until is None:
+            raise SystemExit("une reference exige une periode explicite : --since et --until")
+        target = Path(args.save_reference)
+        if target.is_dir() or not target.absolute().parent.is_dir():
+            raise SystemExit(f"--save-reference : fichier impossible a ecrire ici : {args.save_reference}")
+    elif args.reference:
+        try:
+            ref = _json.loads(Path(args.reference).read_text(encoding="utf-8"))
+            ref_until = int(ref["period"]["until_ns"])
+            if not isinstance(ref["measure"], dict):
+                raise ValueError("mesure absente")
+            str(ref["period"]["since"]), str(ref["period"]["until"])
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise SystemExit(f"reference illisible : {exc}") from None
+        if since is None:
+            raise SystemExit("--since est requis avec --reference : debut de la periode a comparer (ex. date de l'ajout a AGENTS.md)")
+        if since < ref_until:
+            raise SystemExit("la periode comparee doit commencer apres la fin de la reference")
+    elif args.list_agents_md:
+        pass
+    elif not args.at:
+        raise SystemExit("precisez --at <instant> ou --at agents-md:<empreinte> (voir --list-agents-md)")
+    elif args.at.startswith("agents-md:"):
+        by_md, pref = True, args.at.split(":", 1)[1]
+    else:
+        try:
+            at = parse_when(args.at)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from None
+        at_label = S.now_iso(at / 1e9)
     home = home_dir(args.home)
     cfg = load_config(home)
     store = EventStore(home, cfg)
     _catch_up(home, cfg, store, args.client)
-    views = [load_session(store, r["client"], r["session_key"], cfg) for r in list_sessions(store, cfg, client=args.client)]
-    if args.project:
-        views = [v for v in views if project_matches(args.project, v.project_dir)]
-    unreliable = [v for v in views if v.timing_unreliable_agents]
-    views = [v for v in views if not v.timing_unreliable_agents]     # * leur heure reelle est inconnue : aucune periode sure
+    # * --project juge d'abord la ligne de `list_sessions` (meme dossier de projet que la vue, sans l'ouvrir) ; l'ordre
+    #   de cette liste est garde : CMP.merge et CMP.agents_md_versions recoivent les memes parties dans le meme ordre.
+    rows = [r for r in list_sessions(store, cfg, client=args.client) if project_matches(args.project, r.get("project_dir"))]
+    want_md = bool(args.save_reference or args.list_agents_md or by_md)
 
-    def period_measure(since_ns: int | None, until_ns: int | None) -> dict[str, Any]:
-        parts = [CMP.measure(slice_view(v, since_ns, until_ns), cfg) for v in views if v.calls
-                 and not (since_ns and (v.last_ns or 0) < since_ns) and not (until_ns and (v.first_ns or 0) >= until_ns)]
-        return CMP.merge(parts)
+    def views(keys: set[tuple[str, str]] | None = None) -> Any:
+        """Vues retenues, UNE A LA FOIS (aucune n'est gardee : 18 a 25 Ko par appel, plus de 2 Go pour tout le store)."""
+        for r in rows:
+            key = (r["client"], r["session_key"])
+            if keys is not None and key not in keys:
+                continue
+            view = load_session(store, key[0], key[1], cfg)
+            if project_matches(args.project, view.project_dir):
+                yield key, view
+            del view                # * rendue avant de charger la suivante
 
-    def bounds() -> tuple[int | None, int | None]:
-        try:
-            return (parse_when(args.since) if args.since else None), (parse_when(args.until) if args.until else None)
-        except ValueError as exc:
-            raise SystemExit(str(exc)) from None
+    def in_window(v: Any) -> bool:
+        return bool(v.calls) and not (since and (v.last_ns or 0) < since) and not (until and (v.first_ns or 0) >= until)
+
+    def split_at(v: Any, at_ns: int, before: list[dict[str, Any]], after: list[dict[str, Any]]) -> None:
+        if (v.first_ns or 0) < at_ns:
+            before.append(CMP.measure(slice_view(v, since, at_ns), cfg))
+        if (v.last_ns or 0) >= at_ns:
+            after.append(CMP.measure(slice_view(v, at_ns, until), cfg))
+
+    # * Un seul passage : chaque vue donne ses mesures, son drapeau d'horodatage et ses marqueurs AGENTS.md (seuls gardes,
+    #   dans une vue reduite), puis elle est rendue. --at agents-md: : l'instant depend de toutes les sessions ; ce
+    #   passage note quelles sessions mesurer, un second les recharge une a une.
+    n_unreliable = 0
+    md_views: list[SessionView] = []
+    parts: list[dict[str, Any]] = []
+    before: list[dict[str, Any]] = []
+    after: list[dict[str, Any]] = []
+    later: set[tuple[str, str]] = set()
+    for key, v in views():
+        if v.timing_unreliable_agents:
+            n_unreliable += 1           # * leur heure reelle est inconnue : aucune periode sure
+            del v
+            continue
+        if want_md:
+            marks = [m for m in v.markers if m.phase == S.PHASE_MESSAGE and m.meta.get("role") == "context"
+                     and m.meta.get("agents_md_fp")]
+            if marks:
+                md_views.append(SessionView(client=v.client, session_id=v.session_id, markers=marks))
+        if in_window(v):
+            if args.save_reference or args.reference:
+                parts.append(CMP.measure(slice_view(v, since, until), cfg))
+            elif at is not None:
+                split_at(v, at, before, after)
+            elif by_md:
+                later.add(key)
+        del v
 
     if args.save_reference:
-        since, until = bounds()
-        if since is None or until is None:
-            raise SystemExit("une reference exige une periode explicite : --since et --until")
-        m = period_measure(since, until)
-        in_period = [r for r in CMP.agents_md_versions(views)]
+        assert since is not None and until is not None
+        m = CMP.merge(parts)
+        in_period = CMP.agents_md_versions(md_views)
         ref = {"kind": "agentwatch-reference", "compare_version": CMP.COMPARE_VERSION, "agentwatch_version": __version__,
                "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                "period": {"since": S.now_iso(since / 1e9), "until": S.now_iso(until / 1e9), "since_ns": since, "until_ns": until},
                "filters": {"client": args.client or "tous", "project": args.project},
-               "excluded_unreliable_sessions": len(unreliable), "measure": m,
+               "excluded_unreliable_sessions": n_unreliable, "measure": m,
                "agents_md_versions": [{k: r[k] for k in ("fingerprint", "chars", "first_time", "last_time")} for r in in_period
                                       if r["first_time"] and r["first_time"] < S.now_iso(until / 1e9)
                                       and r["last_time"] and r["last_time"] >= S.now_iso(since / 1e9)]}
@@ -682,20 +759,12 @@ def cmd_compare(args: argparse.Namespace) -> int:
             _out(f"reference ecrite : {args.save_reference}")
         return 0
     if args.reference:
-        try:
-            ref = _json.loads(Path(args.reference).read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise SystemExit(f"reference illisible : {exc}") from None
-        since, until = bounds()
-        if since is None:
-            raise SystemExit("--since est requis avec --reference : debut de la periode a comparer (ex. date de l'ajout a AGENTS.md)")
-        if since < int(ref["period"]["until_ns"]):
-            raise SystemExit("la periode comparee doit commencer apres la fin de la reference")
-        b, a = ref["measure"], period_measure(since, until)
+        assert since is not None
+        b, a = ref["measure"], CMP.merge(parts)
         result = {"client": args.client or "tous", "at_ns": since,
                   "at_label": f"reference du {ref['period']['since']} au {ref['period']['until']} ; periode comparee a partir du "
                               f"{S.now_iso(since / 1e9)}" + (f" jusqu'au {S.now_iso(until / 1e9)}" if until else ""),
-                  "before": b, "after": a, "excluded_unreliable_sessions": len(unreliable), "comparison": CMP.compare(b, a)}
+                  "before": b, "after": a, "excluded_unreliable_sessions": n_unreliable, "comparison": CMP.compare(b, a)}
         text = _json.dumps(result, ensure_ascii=False, indent=2) if args.format == "json" else CMP.render_markdown(result)
         if args.out:
             Path(args.out).write_text(text, encoding="utf-8")
@@ -704,7 +773,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
             _out(text)
         return 0
     if args.list_agents_md:
-        versions = CMP.agents_md_versions(views)
+        versions = CMP.agents_md_versions(md_views)
         if not versions:
             _out("aucune version d'AGENTS.md observee (marqueurs world_state des rollouts Codex)")
             return 0
@@ -714,39 +783,22 @@ def cmd_compare(args: argparse.Namespace) -> int:
                  f"{r['sessions']} session(s)")
         _out("Comparer avant / apres une version : agentwatch compare --at agents-md:<empreinte>")
         return 0
-    if not args.at:
-        raise SystemExit("precisez --at <instant> ou --at agents-md:<empreinte> (voir --list-agents-md)")
-    if args.at.startswith("agents-md:"):
-        pref = args.at.split(":", 1)[1]
-        match = [r for r in CMP.agents_md_versions(views) if r["fingerprint"].startswith(pref)]
+    if at is None:
+        match = [r for r in CMP.agents_md_versions(md_views) if r["fingerprint"].startswith(pref)]
         if len(match) != 1:
             raise SystemExit(f"empreinte AGENTS.md {pref!r} : {len(match)} version(s) correspondante(s) (voir --list-agents-md)")
         at, at_label = int(match[0]["first_ns"]), f"premiere apparition d'AGENTS.md {pref} ({match[0]['first_time']})"
-    else:
-        try:
-            at = parse_when(args.at)
-        except ValueError as exc:
-            raise SystemExit(str(exc)) from None
-        at_label = S.now_iso(at / 1e9)
-    try:
-        since = parse_when(args.since) if args.since else None
-        until = parse_when(args.until) if args.until else None
-    except ValueError as exc:
-        raise SystemExit(str(exc)) from None
-    before, after = [], []
-    for v in views:
-        if not v.calls or (since and (v.last_ns or 0) < since) or (until and (v.first_ns or 0) >= until):
-            continue
-        if (v.first_ns or 0) < at:
-            before.append(CMP.measure(slice_view(v, since, at), cfg))
-        if (v.last_ns or 0) >= at:
-            after.append(CMP.measure(slice_view(v, at, until), cfg))
+        del md_views
+        for _key, v in views(later):
+            if not v.timing_unreliable_agents and in_window(v):
+                split_at(v, at, before, after)
+            del v
     b, a = CMP.merge(before), CMP.merge(after)
     result = {"client": args.client or "tous", "at_ns": at, "at_label": at_label, "before": b, "after": a,
-              "excluded_unreliable_sessions": len(unreliable), "comparison": CMP.compare(b, a)}
+              "excluded_unreliable_sessions": n_unreliable, "comparison": CMP.compare(b, a)}
     text = _json.dumps(result, ensure_ascii=False, indent=2) if args.format == "json" else CMP.render_markdown(result)
-    if unreliable and args.format != "json":
-        text += f"\n{len(unreliable)} session(s) ecartee(s) : horodatages reecrits d'un bloc, periode reelle inconnue.\n"
+    if n_unreliable and args.format != "json":
+        text += f"\n{n_unreliable} session(s) ecartee(s) : horodatages reecrits d'un bloc, periode reelle inconnue.\n"
     if args.out:
         Path(args.out).write_text(text, encoding="utf-8")
         _out(f"comparaison ecrite : {args.out}")
