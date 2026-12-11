@@ -516,6 +516,26 @@ class StoredResultTests(WorkerFixture):
         self.assertEqual((len(calls), calls[-1], calls[0]), (98, "c119", "c22"))
         self.assertEqual((s["start_ms"], s["requests"]), (self.ns // 10 ** 6, 1))
 
+    def test_bounded_analysis_counts_every_call_and_error_of_the_session(self):
+        # * Cas reel (430e9532) : la console affichait 11 835 appels / 308 erreurs et 15 appels ouverts fantomes au
+        #   lieu de 13 266 / 343 / 3 (analyse complete).
+        for i in range(60):
+            self.put(call_id=f"c{i}", received_time_ns=self.ns + i * S)
+            self.put(call_id=f"c{i}", phase="end", status="error" if i % 10 == 0 else "success",
+                     received_time_ns=self.ns + i * S + S // 2)
+        self.worker.settings["event_limit"] = 100
+        self.sync()
+        s = self.session()
+        self.assertEqual((s["calls"], s["errors"]), (60, 6))
+        report = unpack(self.rows("SELECT report FROM sessions")[0]["report"])
+        scope = report["console_scope"]
+        self.assertTrue(scope["truncated"])
+        self.assertEqual(scope["calls_outside_window"], {"calls": 10, "errors": 1, "open": 0, "events": 20})
+        self.assertIn("partial", json.loads(s["sections"])["lanes"])
+        # * Fenetre : 50 appels entiers, aucun appel ouvert fantome dans les intervalles du Gantt.
+        statuses = [r["status"] for r in self.rows("SELECT status FROM calls")]
+        self.assertEqual((len(statuses), statuses.count("open")), (50, 0))
+
     def test_total_tokens_has_one_definition_for_every_source(self):
         view = object()
         breakdown = {"measured": True, "totals": {"uncached_input": 800, "cached_input": 100, "cache_write": 5,

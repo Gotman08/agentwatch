@@ -228,6 +228,37 @@ class ProjectTests(Fixture):
         self.assertEqual([e['call_id'] for e in events], ['c2', 'c3', 'c4'])
         self.assertEqual((revision, client), (5, 'codex'))
 
+    def test_session_events_limit_keeps_whole_calls_and_totals_the_rest(self):
+        # * Cas reel (430e9532) : la coupe par evenement gardait des fins sans leur debut, soit des appels ouverts
+        #   fantomes, et perdait les appels et erreurs coupes du resume.
+        shell = dict(tool_name='Bash', tool_category='shell', mcp_server=None, mcp_tool=None)
+        self.put(call_id='old-fail', received_time_ns=self.ns)
+        self.put(call_id='old-fail', phase='end', status='error', received_time_ns=self.ns + 1)
+        self.put(call_id='old-open', received_time_ns=self.ns + 2)
+        # * Code 1 d'une recherche sans correspondance : requalifie en succes a l'analyse, pas une erreur.
+        self.put(call_id='old-rg', params={'command': 'rg absent', 'shell_heads': ['rg']}, exit_code=1, **shell,
+                 received_time_ns=self.ns + 3)
+        self.put(call_id='old-rg', phase='end', status='error', exit_code=1, error_summary='', **shell,
+                 params={'command': 'rg absent', 'shell_heads': ['rg']}, received_time_ns=self.ns + 4)
+        self.put(call_id='old-copy', agent_id='child', phase='end', status='error',
+                 evidence={'inherited_from_parent': True}, received_time_ns=self.ns + 5)
+        for i in range(3):
+            # * Debut ancien, fin et releve recents : un decoupage par evenement les separait.
+            self.put(call_id=f'c{i}', received_time_ns=self.ns + 10 + i)
+            self.put(call_id=f'c{i}', phase='end', status='error' if i == 2 else 'success', received_time_ns=self.ns + 20 + i)
+            self.put(call_id=f'c{i}', phase='observation', received_time_ns=self.ns + 30 + i)
+        self.sync()
+        with self.db.connect() as conn:
+            sid = conn.execute('SELECT id FROM sessions').fetchone()[0]
+        outside = {}
+        events, _, _ = self.db.session_events(sid, 9, outside)
+        by_call = {}
+        for e in events:
+            by_call.setdefault(e['call_id'], []).append(e['phase'])
+        self.assertEqual(by_call, {f'c{i}': ['start', 'end', 'observation'] for i in range(3)})
+        self.assertEqual(outside, {'calls': 3, 'errors': 1, 'open': 1, 'events': 6})
+        self.assertEqual(self.db.session_events(sid, 100, outside)[0][0]['call_id'], 'old-fail')
+
 
 if __name__ == '__main__':
     unittest.main()

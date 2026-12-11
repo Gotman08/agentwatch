@@ -449,7 +449,9 @@ def analyse_session(db: ConsoleDB, sid: str, cfg: dict[str, Any], feedback: dict
     started = time.monotonic()
     # * Demandes de reanalyse lues avant les observations : une demande arrivee pendant l'analyse la fera refaire.
     request_seq = db.reanalysis_seq(sid)
-    events, revision, client = db.session_events(sid, event_limit)
+    # * Analyse bornee : la fenetre garde des appels entiers ; `outside` totalise les appels laisses hors fenetre.
+    outside: dict[str, int] = {}
+    events, revision, client = db.session_events(sid, event_limit, outside, cfg)
     with db.connect() as conn:
         meta = conn.execute("SELECT event_count,project,project_path,project_name,native_id,first_ns FROM sessions "
                             "WHERE id=?", (sid,)).fetchone()
@@ -465,6 +467,8 @@ def analyse_session(db: ConsoleDB, sid: str, cfg: dict[str, Any], feedback: dict
     requests = request_rows(events)
     calls = call_rows(view, sid)
     lanes, sections["lanes"] = lane_items(view, calls, requests)
+    if outside:
+        sections["lanes"]["partial"] = f"{outside['calls']} appel(s) les plus anciens hors de l'analyse bornee"
     agents = agent_rows(report.get("agent_tree"), view)
     found = finding_rows(report, findings, view)
     totals = token_totals(report.get("tokens"), requests, view)
@@ -488,14 +492,17 @@ def analyse_session(db: ConsoleDB, sid: str, cfg: dict[str, Any], feedback: dict
     report["console_scope"] = {"project": meta["project"], "project_path": meta["project_path"],
                                "events_retained": meta["event_count"], "events_analysed": len(events),
                                "truncated": truncated, "revision": revision,
-                               "truncation": ("derniers evenements d'appel ; marqueurs de session et releves de tokens "
-                                              "tous gardes") if truncated else None,
+                               "truncation": ("derniers appels, chacun entier ; marqueurs de session et releves de "
+                                              "tokens tous gardes") if truncated else None,
+                               # * Appels hors fenetre : comptes dans les totaux de la session (appels, erreurs).
+                               "calls_outside_window": outside or None,
                                "savings_note": "Potentiel = somme des estimations des signalements (hors faux positifs), "
                                                "plafonnee par les tokens non caches + sortie de la session ; estimation."}
     summary = {"label": session_label(meta["project_name"], meta["native_id"]),
                "start_ms": ms(first_ns), "end_ms": ms(view.last_ns),
-               "models": encode([m for m, _ in models.most_common()]), "calls": len(view.calls),
-               "agents": len(agents), "errors": sum(1 for c in view.calls if c.status in FAILED_STATUSES),
+               "models": encode([m for m, _ in models.most_common()]),
+               "calls": len(view.calls) + outside.get("calls", 0), "agents": len(agents),
+               "errors": sum(1 for c in view.calls if c.status in FAILED_STATUSES) + outside.get("errors", 0),
                "requests": len(requests), **totals, "savings_low": low, "savings_high": high,
                "sections": encode(sections), "analysis_ms": round((time.monotonic() - started) * 1000)}
     publish(db, sid, revision, summary, report, {
