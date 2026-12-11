@@ -45,6 +45,9 @@ SECTIONS: dict[str, tuple[str, str]] = {
 }
 SHAPES = ("agentwatch.reports.proposals", "session_shapes")
 SAVINGS = ("agentwatch.reports.savings", "estimate_finding")
+UNION = ("agentwatch.reports.savings", "estimate_union")
+SAVINGS_NOTE = ("Potentiel = gain estime de l'ensemble des signalements actifs (hors faux positifs), chaque appel et chaque "
+                "reponse du modele comptes une fois, comme dans le rapport et les tendances ; estimation.")
 LANES = ("agentwatch.reports.timing", "lane_intervals")
 MCP_ROWS = SECTIONS["mcp"]
 UNAVAILABLE = "indisponible"
@@ -61,7 +64,10 @@ BRIEF_VALUE_BYTES = 16_384
 #   de session et les releves de tokens, debut de session lu dans la base.
 # * 6 : instructions MCP de Claude Code rangees sous le prefixe des outils de leur serveur, champ `deferred` des
 #   definitions (outils deja differes).
-WORKER_VERSION = 6
+# * 7 : potentiel de la session = union des signalements actifs (comme le rapport) ; reconstructions du cache Codex
+#   et tarif 5 min / 1 h des reconstructions Claude ; parts calculees d'entree et de sortie sommees a part ; gains de
+#   sondage limites a ce que le remede retire (signalements G, lignes MCP).
+WORKER_VERSION = 7
 # * Boucle d'analyse sans session en attente : seul un reveil apporte du travail ; ce tour n'est qu'un filet (au repos,
 #   chaque tour coute une requete et une connexion, quatre fois par seconde avec deux boucles a 0,5 s).
 IDLE_WAIT_S = 5.0
@@ -306,6 +312,28 @@ def finding_rows(report: dict[str, Any], findings: list[Any], view: SessionView)
     return rows
 
 
+def union_savings(report: dict[str, Any], findings: list[Any], found: list[dict[str, Any]], view: SessionView,
+                  cfg: dict[str, Any]) -> tuple[int | None, int | None]:
+    """Potentiel de la session (bas, haut) : gain estime de l'UNION des signalements actifs, chaque appel et chaque
+    reponse du modele comptes une fois. C'est celui du rapport (`finding_cost_union`, memes avis de faux positif) ;
+    recalcule par `estimate_union` si le rapport ne le porte pas.
+
+    # ! La somme des estimations par signalement, plafonnee par les tokens de la session, comptait deux fois les appels
+    #   communs : 178 a 5 440 tokens dans la console pour 01a11551, contre 178 a 3 158 dans `agentwatch report`.
+    """
+    est = (report.get("finding_cost_union") or {}).get("savings_estimate")
+    if not isinstance(est, dict):
+        fn = optional(*UNION)
+        kept = {f["id"] for f in found if not f["false_positive"]}
+        try:
+            est = fn(view, [f for f in findings if f.finding_id in kept], cfg) if fn else None
+        except Exception:  # noqa: BLE001 - potentiel inconnu plutot qu'une analyse perdue
+            est = None
+    if not isinstance(est, dict):
+        return None, None
+    return _int(est.get("uncached_low")), _int(est.get("uncached_high"))
+
+
 def brief_finding(item: dict[str, Any]) -> dict[str, Any]:
     """Resume d'un signalement pour les listes : le detail complet est garde a part (finding_details).
 
@@ -472,13 +500,7 @@ def analyse_session(db: ConsoleDB, sid: str, cfg: dict[str, Any], feedback: dict
     models.update(c.model_observed for c in view.calls if c.model_observed)
     if view.model and view.model not in models:
         models[view.model] += 1
-    kept = [f for f in found if not f["false_positive"]]
-    low = sum(f["savings_low"] or 0 for f in kept) if any(f["savings_low"] is not None for f in kept) else None
-    high = sum(f["savings_high"] or 0 for f in kept) if any(f["savings_high"] is not None for f in kept) else None
-    ceiling = (totals["uncached_input"] or 0) + (totals["output_tokens"] or 0) if totals["uncached_input"] is not None else None
-    if ceiling is not None:
-        # * Les signalements se recouvrent : la somme est plafonnee par les tokens non caches + sortie de la session.
-        low, high = (min(v, ceiling) if v is not None else None for v in (low, high))
+    low, high = union_savings(report, findings, found, view, cfg)
     truncated = meta["event_count"] > len(events)
     first_ns = view.first_ns
     if truncated and meta["first_ns"]:
@@ -490,8 +512,7 @@ def analyse_session(db: ConsoleDB, sid: str, cfg: dict[str, Any], feedback: dict
                                "truncated": truncated, "revision": revision,
                                "truncation": ("derniers evenements d'appel ; marqueurs de session et releves de tokens "
                                               "tous gardes") if truncated else None,
-                               "savings_note": "Potentiel = somme des estimations des signalements (hors faux positifs), "
-                                               "plafonnee par les tokens non caches + sortie de la session ; estimation."}
+                               "savings_note": SAVINGS_NOTE}
     summary = {"label": session_label(meta["project_name"], meta["native_id"]),
                "start_ms": ms(first_ns), "end_ms": ms(view.last_ns),
                "models": encode([m for m, _ in models.most_common()]), "calls": len(view.calls),

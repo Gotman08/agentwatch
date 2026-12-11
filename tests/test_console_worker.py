@@ -45,6 +45,8 @@ def analysis_api(**functions):
             report.pop(name, None)
         for finding in report.get("findings") or []:
             finding.pop("savings", None)
+        if isinstance(report.get("finding_cost_union"), dict):
+            report["finding_cost_union"]["savings_estimate"] = None
         return report
 
     with contextlib.ExitStack() as stack:
@@ -57,7 +59,7 @@ def analysis_api(**functions):
 MODULE_OF = {"token_breakdown": A1["tokens"], "session_timing": A1["timing"], "lane_intervals": A1["timing"],
              "agent_tree": A1["agent_tree"], "draft": A1["proposals"],
              "mcp_session_stats": A1["mcp"], "merge_mcp_stats": A1["mcp"], "session_shapes": A1["proposals"],
-             "mine_patterns": A1["proposals"], "estimate_finding": A1["savings"]}
+             "mine_patterns": A1["proposals"], "estimate_finding": A1["savings"], "estimate_union": A1["savings"]}
 
 
 class WorkerFixture(Fixture):
@@ -432,6 +434,10 @@ class StoredResultTests(WorkerFixture):
         def estimate(finding, view):
             seen.append((finding.finding_id, view.client))
             return {"kind": "estimate", "uncached_low": 300, "uncached_high": 5000}
+
+        def union(view, findings, cfg):
+            seen.append(("union", len(findings)))
+            return {"kind": "estimate", "uncached_low": 300, "uncached_high": 4000}
         with analysis_api(
                 token_breakdown=lambda view: {"measured": True, "totals": {
                     "uncached_input": 800, "cached_input": 100, "cache_write": 5, "output": 60, "total": 965,
@@ -442,7 +448,7 @@ class StoredResultTests(WorkerFixture):
                 mcp_session_stats=lambda view: [{"server": "example", "tool": "lookup", "calls": 4},
                                                 {"server": "example", "tool": "*definitions*", "calls": 0}],
                 session_shapes=lambda view: {"client": view.client, "ngrams": [["lookup"]]},
-                estimate_finding=estimate):
+                estimate_finding=estimate, estimate_union=union):
             self.sync()
         s = self.session()
         # * total_tokens = non cache + lu en cache + sortie, quelle que soit la source (pas le `total` A1).
@@ -459,9 +465,9 @@ class StoredResultTests(WorkerFixture):
         self.assertEqual(json.loads(self.rows("SELECT data FROM shapes")[0]["data"])["client"], "codex")
         self.assertEqual(self.rows("SELECT savings_low,savings_high FROM findings"),
                          [{"savings_low": 300, "savings_high": 5000}])
-        self.assertEqual(len(seen), 1)
-        # * Somme plafonnee par les tokens non caches + sortie de la session (800 + 60).
-        self.assertEqual((s["savings_low"], s["savings_high"]), (300, 860))
+        self.assertEqual(seen[1:], [("union", 1)])
+        # * Potentiel = gain de l'union des signalements actifs (comme le rapport), jamais une somme plafonnee.
+        self.assertEqual((s["savings_low"], s["savings_high"]), (300, 4000))
         report = unpack(self.rows("SELECT report FROM sessions")[0]["report"])
         self.assertEqual(report["timing"], {"span_ms": 9000})
         self.assertEqual(report["findings"][0]["savings"]["uncached_high"], 5000)
@@ -479,7 +485,9 @@ class StoredResultTests(WorkerFixture):
 
     def test_false_positives_do_not_count_in_the_session_potential(self):
         self.mcp_session()
-        api = dict(estimate_finding=lambda f, v: {"kind": "estimate", "uncached_low": 10, "uncached_high": 20})
+        api = dict(estimate_finding=lambda f, v: {"kind": "estimate", "uncached_low": 10, "uncached_high": 20},
+                   estimate_union=lambda v, fs, cfg: {"kind": "estimate", "uncached_low": 10 if fs else None,
+                                                     "uncached_high": 20 if fs else None})
         with analysis_api(**api):
             self.sync()
         self.assertEqual(self.session()["savings_high"], 20)
@@ -492,6 +500,37 @@ class StoredResultTests(WorkerFixture):
         self.assertEqual((self.session()["savings_low"], self.session()["savings_high"]), (None, None))
         data = json.loads(self.rows("SELECT data FROM findings")[0]["data"])
         self.assertEqual(data["feedback"]["mark"], "false-positive")
+
+    def test_session_potential_is_the_union_not_the_sum_of_findings(self):
+        # * Scenario de 01a11551 : signalements de 0 a 2 829, 0 a 2 433 et 178 tokens sur des appels communs ; la console
+        #   publiait leur somme (178 a 5 440), `agentwatch report` l'union (178 a 3 158).
+        found = [{"id": "a", "false_positive": False, "savings_low": 0, "savings_high": 2829},
+                 {"id": "b", "false_positive": False, "savings_low": 0, "savings_high": 2433},
+                 {"id": "c", "false_positive": False, "savings_low": 178, "savings_high": 178},
+                 {"id": "d", "false_positive": True, "savings_low": 50, "savings_high": 90}]
+        report = {"finding_cost_union": {"savings_estimate": {"uncached_low": 178, "uncached_high": 3158}}}
+        self.assertEqual(W.union_savings(report, [], found, None, {}), (178, 3158))
+        # * Rapport sans union : recalculee sur les seuls signalements actifs (faux positifs exclus).
+        class F:  # noqa: N801 - signalement minimal
+            def __init__(self, fid):
+                self.finding_id = fid
+        got = []
+
+        def union(view, findings, cfg):
+            got.append(sorted(f.finding_id for f in findings))
+            return {"uncached_low": 178, "uncached_high": 3158}
+        with patch.object(W, "optional", lambda module, name: union if name == "estimate_union" else None):
+            self.assertEqual(W.union_savings({}, [F(x) for x in "abcd"], found, None, {}), (178, 3158))
+        self.assertEqual(got, [["a", "b", "c"]])
+
+    def test_published_potential_matches_the_report_union(self):
+        self.mcp_session()
+        self.sync()
+        s = self.session()
+        union = unpack(self.rows("SELECT report FROM sessions")[0]["report"])["finding_cost_union"]["savings_estimate"]
+        self.assertEqual((s["savings_low"], s["savings_high"]), (union["uncached_low"], union["uncached_high"]))
+        self.assertIn("chaque appel et chaque reponse du modele comptes une fois",
+                      unpack(self.rows("SELECT report FROM sessions")[0]["report"])["console_scope"]["savings_note"])
 
     def test_huge_session_analysis_is_bounded_by_the_event_limit(self):
         marker = dict(call_id=None, tool_name=None, tool_category=None, mcp_server=None, mcp_tool=None)
