@@ -1776,13 +1776,38 @@ def state_path(home: str) -> str:
     return os.path.join(home, STATE_DIRNAME, STATE_FILENAME)
 
 
-def load_state(home: str) -> dict[str, Any]:
+# * Etat garde en memoire par le collecteur continu entre deux passages (`import_changed_rollouts(reuse_state=True)`) :
+#   relu seulement si le fichier a change sur disque (date, taille, inode) depuis. A pleine echelle (251 rollouts
+#   suivis, 1 Mo de JSON), la relecture coutait 25 a 40 ms a chaque passage, meme sans rien a lire.
+_KEPT_STATE: dict[str, tuple[tuple[int, int, int] | None, dict[str, Any]]] = {}
+
+
+def _state_stamp(home: str) -> tuple[int, int, int] | None:
+    try:
+        st = os.stat(longpath(state_path(home)))
+    except OSError:
+        return None
+    return st.st_mtime_ns, st.st_size, st.st_ino
+
+
+def load_state(home: str, reuse: bool = False) -> dict[str, Any]:
+    """Etat de l'import. `reuse` : l'etat garde par `keep_state` s'il n'a pas change sur disque depuis ; il est retire
+    de la memoire (un passage interrompu par une exception ne laisse pas un etat a moitie modifie)."""
+    if reuse:
+        kept = _KEPT_STATE.pop(home, None)
+        if kept is not None and kept[0] is not None and kept[0] == _state_stamp(home):
+            return kept[1]
     try:
         with open(longpath(state_path(home)), encoding="utf-8") as fh:
             obj = json.load(fh)
         return obj if isinstance(obj, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+def keep_state(home: str, state: dict[str, Any]) -> None:
+    """Garde `state`, identique au fichier sur disque, pour le prochain `load_state(home, reuse=True)`."""
+    _KEPT_STATE[home] = (_state_stamp(home), state)
 
 
 def save_state(home: str, state: dict[str, Any]) -> None:
@@ -2179,14 +2204,16 @@ def live_first(paths: list[str], state: dict[str, Any], now_ns: int | None = Non
 
 
 def import_changed_rollouts(store: EventStore, cfg: dict[str, Any], days: float | None = None, sink: Any = None,
-                            deadline: float | None = None, max_bytes: int | None = None) -> dict[str, Any]:
+                            deadline: float | None = None, max_bytes: int | None = None,
+                            reuse_state: bool = False) -> dict[str, Any]:
     """Passage incremental : rollouts nouveaux ou modifies seulement (`plan_rollouts`), dans l'ordre `live_first`, puis
     import. Un passage sans changement n'ouvre aucun rollout et ne reecrit pas l'etat. `deadline` et `max_bytes` :
-    voir `import_rollouts`. Resultat : celui d'`import_rollouts`, plus files_checked, skipped_unchanged,
+    voir `import_rollouts`. `reuse_state` (collecteur continu) : l'etat reste en memoire d'un passage au suivant, relu
+    seulement s'il a change sur disque. Resultat : celui d'`import_rollouts`, plus files_checked, skipped_unchanged,
     outside_window, skipped_zstd, duration_ms."""
     t0 = time.perf_counter()
     home = store.home_s
-    state = load_state(home)
+    state = load_state(home, reuse=reuse_state)
     todo, stats = plan_rollouts(cfg, state, days)
     if todo:
         out = import_rollouts(store, cfg, live_first(todo, state), sink=sink, state=state, deadline=deadline,
@@ -2199,6 +2226,8 @@ def import_changed_rollouts(store: EventStore, cfg: dict[str, Any], days: float 
     stats.pop("seen_changed")
     out.update(stats, skipped_zstd=stats["skipped_zstd"] + out.get("skipped_zstd", 0), files_read=out["files"],
                duration_ms=round((time.perf_counter() - t0) * 1000, 1))
+    if reuse_state and not out["errors"]:
+        keep_state(home, state)     # * passage sans erreur : l'etat en memoire est celui du disque
     return out
 
 
@@ -2227,6 +2256,7 @@ def import_rollouts(store: EventStore, cfg: dict[str, Any], paths: list[str], si
     #   sans borne (`budget` 0, import complet), un rollout de 600 Mo gardait tous ses evenements en memoire.
     step = min(budget, CHUNK_BYTES) if budget else CHUNK_BYTES
     zst_ok = zstd_support()[0]
+    saved: tuple[dict[str, Any], dict[str, Any] | None] | None = None
     for i, path in enumerate(paths):
         if deadline is not None and i and time.monotonic() >= deadline:
             out["deferred"] = len(paths) - i
@@ -2251,13 +2281,17 @@ def import_rollouts(store: EventStore, cfg: dict[str, Any], paths: list[str], si
                 merge_segments(store, summ.get("session_id"), int(rcfg.get("max_segments", 30) or 30))
             files[norm] = new_state
             seen.pop(norm, None)
+            for k in done:
+                done[k] += summ[k]
+            # * La trace du passage part avec la tranche : si rien ne change ensuite, la fin du passage ne reecrit pas
+            #   l'etat une seconde fois (1 Mo a pleine echelle, avec fsync, a chaque passage du suivi en direct).
+            saved = _run_trace(len(paths), out, done)
+            _stamp_run(state, saved)
             save_state(home, state)
             if sink is not None and events:
                 sink(summ, events)
             if summ.get("warning"):
                 out["errors"].append(f"{os.path.basename(path)} : {summ['warning']}")
-            for k in done:
-                done[k] += summ[k]
             if (not summ.get("more") or (budget and done["bytes"] >= budget)
                     or (deadline is not None and time.monotonic() >= deadline)):
                 break
@@ -2274,17 +2308,38 @@ def import_rollouts(store: EventStore, cfg: dict[str, Any], paths: list[str], si
             sess["events"] += done["events"]
     # * Trace du passage, pour verifier apres coup la derniere collecte et ses erreurs (`doctor`). Les erreurs des
     #   passages precedents sont gardees (20 au plus) avec leur date : une erreur passee ne disparait pas en silence.
-    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    state["last_run"] = {"time": now, "files_checked": len(paths), "files_read": out["files"], "lines": out["lines"],
-                         "events": out["events"], "errors": len(out["errors"])}
-    if out["skipped_zstd"]:
-        state["last_run"]["skipped_zstd"] = out["skipped_zstd"]
-    if out["events"]:
-        state["last_import"] = {"time": now, "files": out["files"], "events": out["events"]}
-    if out["errors"]:
-        state["errors"] = ([{"time": now, "error": e[:300]} for e in out["errors"]] + list(state.get("errors") or []))[:20]
-    try:
-        save_state(home, state)
-    except OSError as exc:
-        out["errors"].append(f"etat de l'import non enregistre : {type(exc).__name__}: {exc}")
+    #   Deja enregistree avec la derniere tranche si rien n'a change depuis : un seul enregistrement par passage.
+    trace = _run_trace(len(paths), out)
+    if out["errors"] or trace != saved:
+        now = _stamp_run(state, trace)
+        if out["errors"]:
+            state["errors"] = ([{"time": now, "error": e[:300]} for e in out["errors"]] + list(state.get("errors") or []))[:20]
+        try:
+            save_state(home, state)
+        except OSError as exc:
+            out["errors"].append(f"etat de l'import non enregistre : {type(exc).__name__}: {exc}")
     return out
+
+
+def _run_trace(files_checked: int, out: dict[str, Any],
+               done: dict[str, int] | None = None) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """(last_run, last_import) d'un passage, sans leur heure. `done` : tranches deja lues du fichier en cours, pas encore
+    comptees dans `out`."""
+    d = done or {}
+    files = out["files"] + bool(d.get("lines"))
+    lines, events = out["lines"] + d.get("lines", 0), out["events"] + d.get("events", 0)
+    run = {"files_checked": files_checked, "files_read": files, "lines": lines, "events": events,
+           "errors": len(out["errors"])}
+    if out["skipped_zstd"]:
+        run["skipped_zstd"] = out["skipped_zstd"]
+    return run, ({"files": files, "events": events} if events else None)
+
+
+def _stamp_run(state: dict[str, Any], trace: tuple[dict[str, Any], dict[str, Any] | None]) -> str:
+    """Ecrit la trace `_run_trace` dans l'etat, a l'heure presente ; rend cette heure."""
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    run, imported = trace
+    state["last_run"] = {"time": now, **run}
+    if imported:
+        state["last_import"] = {"time": now, **imported}
+    return now
