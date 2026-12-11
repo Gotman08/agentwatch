@@ -19,7 +19,10 @@ class AggregateTests(WorkerFixture):
                  mcp_tool=None, cwd=str(self.b), project_dir=str(self.b), model="model-y",
                  usage={"scope": "response", "input_tokens": 300, "output_tokens": 30, "response_id": "o1"},
                  received_time_ns=self.ns + 31 * S)
-        self.api = dict(estimate_finding=lambda f, v: {"kind": "estimate", "uncached_low": 10, "uncached_high": 40})
+        # * Potentiel de session : union des signalements actifs (estimate_union), un seul signalement ici.
+        self.api = dict(estimate_finding=lambda f, v: {"kind": "estimate", "uncached_low": 10, "uncached_high": 40},
+                        estimate_union=lambda v, fs, cfg: {"kind": "estimate", "uncached_low": 10 if fs else None,
+                                                          "uncached_high": 40 if fs else None})
         with analysis_api(**self.api):
             self.sync()
         self.aggs = G.Aggregates(self.db)
