@@ -1081,6 +1081,18 @@ _EXIT_IN_SUMMARY_RE = re.compile(r"^\s*Exit code (\d+)\b")
 MAX_SOURCE_LOOKUPS = 200
 
 
+def source_read_order(src: Any) -> tuple[int, str, int]:
+    """Cle de tri des relectures de source (`evidence.source_end`) : par fichier, puis par offset croissant.
+
+    # * Les appels ne se ferment pas dans l'ordre du rollout (appels paralleles) : relus dans l'ordre des appels, un
+    #   rollout compresse etait redecompresse depuis l'octet 0 a chaque offset en arriere (le curseur n'avance que vers
+    #   l'avant). Constate le 2026-12-11 : 200 relectures dans un rollout de 647 Mo, 17 retours en arriere, 42 s au lieu
+    #   de 5 s. Les sources inutilisables (rendues vides par read_call_source) passent a la fin."""
+    if isinstance(src, dict) and src.get("file") and isinstance(src.get("offset"), int):
+        return 0, str(src["file"]), int(src["offset"])
+    return 1, "", 0
+
+
 def reinterpret_exit_status(calls: list[Call], cfg: dict[str, Any] | None = None) -> None:
     """Un code de sortie non nul n'est pas toujours un echec (a l'analyse, sur les appels shell).
 
@@ -1091,6 +1103,8 @@ def reinterpret_exit_status(calls: list[Call], cfg: dict[str, Any] | None = None
     # ! Le resume d'erreur ne conserve que la FIN de la sortie : une vraie erreur affichee au debut n'y figure
     #   pas, et l'echec etait alors requalifie en succes a tort (12 fois sur 50 dans la session du 2026-09-20).
     #   Quand la source de l'appel est disponible, son debut est relu avant de requalifier quoi que ce soit.
+    # * Trois temps : candidats et relectures choisis dans l'ordre des appels (meme borne), sources relues dans l'ordre
+    #   du fichier (source_read_order), decisions appliquees dans l'ordre des appels. Meme resultat qu'appel par appel.
     """
     lookups = 0
     key = None
@@ -1098,6 +1112,7 @@ def reinterpret_exit_status(calls: list[Call], cfg: dict[str, Any] | None = None
     if cfg:
         from agentwatch.collector import rollouts as R
         key = R.source_key(cfg)
+    pending: list[tuple[Call, str, bool, bool]] = []      # * (appel, sens du code 1, sortie complete, source a relire)
     for c in calls:
         if c.category != S.CAT_SHELL or c.status != S.STATUS_ERROR:
             continue
@@ -1125,36 +1140,41 @@ def reinterpret_exit_status(calls: list[Call], cfg: dict[str, Any] | None = None
             #   avoir vu toute la sortie. A defaut, le cas reste indetermine : ni echec confirme, ni succes.
             full = c.error_summary or ""
             complete = len(full) < int(cfg.get("max_error_chars", 400)) if cfg else len(full) < 400
-            head: str | None = None
-            if key is not None and not complete and lookups < MAX_SOURCE_LOOKUPS:
-                lookups += 1
-                from agentwatch import CLIENT_CLAUDE_CODE
-                if c.client == CLIENT_CLAUDE_CODE:
-                    # * Source d'un appel Claude Code : ligne du transcript (fil ou sous-agent), pas un rollout Codex.
-                    from agentwatch.collector import transcripts as T
-                    head, complete = T.read_call_source(cfg, c.evidence.get("source_end"), c.session_id,
-                                                        c.project_dir or c.cwd, c.call_id, key, cache)
-                else:
-                    from agentwatch.collector import rollouts as R
-                    head, complete = R.read_call_source(cfg, c.evidence.get("source_end"), key, cache)
-            # * Formes d'erreur reconnues seulement (`rg:`, bloc PowerShell, exception Python, `fatal:`...). Un simple
-            #   mot comme « Error » dans une ligne de code affichee par la recherche n'est pas une erreur : l'appel
-            #   #1567 de la session du 2026-09-20 l'a montre.
-            found = N.classify_error(head)["kind"] if head else "unclassified"
-            if found != "unclassified":
-                c.evidence["exit_status_meaning"] = (f"code 1 conserve comme echec : une erreur ({found}) figure au debut de la "
-                                                     "sortie, hors du resume (relue dans la source)")
-                c.evidence["status_basis"] = "error_found_in_source"
-                meaning = None
-            elif not complete:
-                c.status = S.STATUS_UNKNOWN
-                c.evidence["exit_status_meaning"] = (
-                    "indetermine : la sortie est tronquee et aucune erreur n'y est reconnue. " + meaning
-                    + ", mais l'absence d'erreur dans un extrait ne le demontre pas")
-                c.evidence["status_basis"] = "undetermined_truncated_output"
-                c.error_signature = None
-                meaning = None
-        if meaning:
+            reread = key is not None and not complete and lookups < MAX_SOURCE_LOOKUPS
+            lookups += 1 if reread else 0
+            pending.append((c, meaning, complete, reread))
+    sources: dict[int, tuple[str | None, bool]] = {}
+    for i in sorted((i for i, p in enumerate(pending) if p[3]),
+                    key=lambda i: source_read_order(pending[i][0].evidence.get("source_end"))):
+        c = pending[i][0]
+        from agentwatch import CLIENT_CLAUDE_CODE
+        if c.client == CLIENT_CLAUDE_CODE:
+            # * Source d'un appel Claude Code : ligne du transcript (fil ou sous-agent), pas un rollout Codex.
+            from agentwatch.collector import transcripts as T
+            sources[i] = T.read_call_source(cfg, c.evidence.get("source_end"), c.session_id, c.project_dir or c.cwd,
+                                            c.call_id, key, cache)
+        else:
+            sources[i] = R.read_call_source(cfg, c.evidence.get("source_end"), key, cache)
+    for i, (c, meaning, complete, reread) in enumerate(pending):
+        head: str | None = None
+        if reread:
+            head, complete = sources[i]
+        # * Formes d'erreur reconnues seulement (`rg:`, bloc PowerShell, exception Python, `fatal:`...). Un simple
+        #   mot comme « Error » dans une ligne de code affichee par la recherche n'est pas une erreur : l'appel
+        #   #1567 de la session du 2026-09-20 l'a montre.
+        found = N.classify_error(head)["kind"] if head else "unclassified"
+        if found != "unclassified":
+            c.evidence["exit_status_meaning"] = (f"code 1 conserve comme echec : une erreur ({found}) figure au debut de la "
+                                                 "sortie, hors du resume (relue dans la source)")
+            c.evidence["status_basis"] = "error_found_in_source"
+        elif not complete:
+            c.status = S.STATUS_UNKNOWN
+            c.evidence["exit_status_meaning"] = (
+                "indetermine : la sortie est tronquee et aucune erreur n'y est reconnue. " + meaning
+                + ", mais l'absence d'erreur dans un extrait ne le demontre pas")
+            c.evidence["status_basis"] = "undetermined_truncated_output"
+            c.error_signature = None
+        else:
             c.status = S.STATUS_SUCCESS
             c.evidence["exit_status_meaning"] = meaning
             c.evidence["status_basis"] = "reinterpreted_exit_code"
