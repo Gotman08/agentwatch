@@ -147,7 +147,8 @@ def _compact(est: dict[str, Any] | None) -> dict[str, Any] | None:
 
 
 def _polling(view: SessionView, cfg: dict[str, Any]) -> dict[tuple[str, str], dict[str, Any]]:
-    """(serveur, outil) -> sondages vus par le detecteur G : groupes, appels, reprises qui ont coute un aller-retour."""
+    """(serveur, outil) -> sondages vus par le detecteur G : groupes, appels, reprises qui ont coute un aller-retour, et
+    reprises que retire le remede conseille (attente bloquante : `savings.polling_removed`)."""
     from agentwatch.detectors.repeated_calls import analyse
     by_key = {c.key: c for c in view.calls}
     out: dict[tuple[str, str], dict[str, Any]] = {}
@@ -159,8 +160,10 @@ def _polling(view: SessionView, cfg: dict[str, Any]) -> dict[tuple[str, str], di
         row["groups"] += 1
         row["calls"] += g["calls"]
         row["round_trips"] += g["round_trips"]
-        row["removed"] += [by_key[g["call_keys"][i + 1]] for i, r in enumerate(g["repeats"])
-                           if r.get("round_trip") and g["call_keys"][i + 1] in by_key]
+        calls = [by_key.get(k) for k in g["call_keys"]]
+        if all(c is not None for c in calls):
+            # * Conseil cote serveur : attente bloquante (ou tache asynchrone), quel que soit le remede du signalement.
+            row["removed"] += SV.polling_removed(g, calls, cfg, remedy="wait")
     return out
 
 
@@ -208,7 +211,7 @@ def _tool_row(view: SessionView, cfg: dict[str, Any], st: dict[str, Any], key: t
     cap = st["warn_tokens"]
     savings = {
         "polling": (SV.estimate_calls(view, polling["removed"], "remove", cfg,
-                                      basis="reprises de sondage qui ont coute un aller-retour du modele (detecteur G)")
+                                      basis="reprises de sondage retirees par une attente bloquante (detecteur G)")
                     if polling and polling["removed"] else None),
         "errors": (SV.estimate_calls(view, validation, "remove", cfg, basis="appels refuses par la validation, evites par "
                                      "un schema et des valeurs par defaut plus clairs") if validation else None),
@@ -349,7 +352,8 @@ def _merge_tool(acc: dict[str, Any], row: dict[str, Any]) -> None:
 
 
 _SAVING_BASIS = {
-    "polling": "reprises de sondage retirees (detecteur G : celles qui ont coute un aller-retour du modele)",
+    "polling": ("reprises de sondage retirees par une attente bloquante (detecteur G : sans apport, hors premier appel "
+                "de chaque episode et hors retours de l'attente)"),
     "errors": "appels refuses par la validation retires (un schema clair les fait reussir du premier coup)",
     "large_outputs": "sorties ramenees au seuil d'alerte (appels gardes)",
     "pagination": "pages demandees en une fois (reponses du modele apres la premiere evitees)",
@@ -508,7 +512,9 @@ def _tool_advice(t: dict[str, Any], st: dict[str, Any]) -> list[dict[str, Any]]:
                         f"({p.get('groups', 0)} groupe(s), {p.get('calls', 0)} appels). Cote serveur : une attente bloquante "
                         "(rend la main au changement d'etat, avec delai maximal) ou un outil de tache asynchrone (lancer, "
                         "puis attendre la fin en un seul appel)."),
-            {"polling": p, "p95_ms": dur["p95_ms"]}, sv.get("polling"), "aucune reprise retirable mesuree")
+            {"polling": p, "p95_ms": dur["p95_ms"]}, sv.get("polling"),
+            "aucune reprise retirable mesuree : chaque reprise a vu l'etat changer, suit une modification ou une consigne, "
+            "ou est un retour de l'attente bloquante")
     elif dur["count"] >= st["slow_min_calls"] and (dur["p95_ms"] or 0) >= st["slow_p95_ms"]:
         add("slow_calls", (f"{name} est lent : p95 {_ms(dur['p95_ms'])} (mediane {_ms(dur['median_ms'])}) sur {dur['count']} "
                            "appels mesures ; l'agent attend pendant ce temps. Cote serveur : un outil de tache asynchrone "

@@ -327,6 +327,24 @@ class AdviceTests(_Case):
             self.assertEqual(a["savings"]["kind"], "estimate")
         return {a["kind"]: a for a in out}
 
+    def test_polling_saving_keeps_useful_repeats_and_blocking_wait_returns(self) -> None:
+        # * Conseil « attente bloquante » du rapport MCP (romeo/read_remote_file) : la reprise qui voit l'etat changer, le
+        #   premier appel d'un episode lointain et la fin de l'episode restent dus ; avant, toutes les reprises partaient.
+        from unittest import mock
+        times = [1, 51, 101, 151, 201, 251, 5000]
+        v = self.view(*[_mcp(f"r{i}", t, t + 0.2, tool="read_remote_file", params={"path": "/log"}) for i, t in enumerate(times)])
+        calls = [self.k[f"r{i}"] for i in range(len(times))]
+        values = ["useful", "no_gain", "no_gain", "explained_no_gain", "no_gain", "no_gain"]
+        group = {"call_keys": [c.key for c in calls], "kind": "polling_cadence", "calls": 7, "round_trips": 6,
+                 "repeats": [{"round_trip": True, "value": x, "phase": "done"} for x in values],
+                 "cadence": {"recommended": {"removed_indices": [1, 2, 3, 4, 5]},
+                             "blocking_wait": {"max_wait_s": 600.0, "avoided_round_trips": 4}}}
+        with mock.patch("agentwatch.detectors.repeated_calls.analyse", return_value={"groups": [group]}):
+            row = MR._polling(v, self.cfg)[(SRV, "read_remote_file")]
+        # * gardes : r0 (debut), r1 (etat change), r5 (fin d'episode), r6 (nouvel episode)
+        self.assertEqual([c.call_id for c in row["removed"]], ["r2", "r3", "r4"])
+        self.assertEqual((row["groups"], row["calls"], row["round_trips"]), (1, 7, 6))
+
     def test_polling_advice_carries_the_summed_estimate(self) -> None:
         rows = [_hand_row(SRV, "status", session=f"c|{i}", calls=5, polling={"groups": 1, "calls": 5, "round_trips": 4},
                           savings={"polling": _est(1000)}) for i in range(2)]
