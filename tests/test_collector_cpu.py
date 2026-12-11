@@ -11,12 +11,14 @@ import hmac
 import json
 import os
 import random
+import re
 import tempfile
 import unicodedata
 import unittest
 from pathlib import Path
 from unittest import mock
 
+from agentwatch.adapters import base as B
 from agentwatch.collector import daemon as D
 from agentwatch.collector import privacy as P
 from agentwatch.collector import rollouts as R
@@ -328,6 +330,48 @@ class FixedCostTests(unittest.TestCase):
                 ev.update(cwd=f"/home/{user}/proj", target=f"/home/{user}/proj/a.py", target_kind="path")
                 out = sanitize_event(ev, KEY, {})
                 self.assertEqual((out["cwd"], out["target"]), ("~/proj", "~/proj/a.py"))
+
+
+# * Motifs d'origine (avant l'ancrage sur un chiffre), reference des tests ci-dessous.
+_OLD_TS_RE = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{1,2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?"
+                        r"|\b\d{1,2}:\d{2}:\d{2}(?:[.,]\d+)?\b|\b\d{10,13}(?:\.\d+)?\b")
+_OLD_DUR_RE = re.compile(r"(?i)\b\d+(?:[.,]\d+)?\s?(?:ms|us|ns|s|sec|secs|second|seconds|seconde|secondes|min|mins|minute|"
+                         r"minutes|h|hr|hrs|hour|hours|heure|heures|d|day|days|jour|jours)\b")
+
+
+class TimeNeutralizationTests(unittest.TestCase):
+    """Heures et durees neutralisees dans un resultat d'outil (detecteur G) : memes remplacements qu'avant."""
+
+    CASES = [
+        "job 42 en cours depuis 12 min (2026-12-11T09:57:16.737Z)", "uptime 3 days, 04:05:06", "a1:23:45 b12:34:56,789",
+        "epoch 1764000000 et 1764000000123.5 ; id 17640000001234", "x1764000000", "_1764000000", "12345678901234",
+        "2026-12-11 9:05 +01:00", "2026-12-11T09:57-0530", "attendu 1.5s puis 250 ms, 2,5 heures, 3jours", "v2 4s",
+        "4S 5MS 6Min 7Hours", "pas de chiffre ici", "", "1", "12:3", "1:23:45.6789", "a12:00:00", "é12:00:00",
+        "١٢:٣٠:٤٥", "x١٢٣s", "_12s", "9.5,3 s", "2026-12-11T", "07:08:09Z", "123456789012s", "Ⅻ12:00:00",
+    ]
+
+    def test_digit_led_patterns_replace_exactly_like_the_old_ones(self) -> None:
+        for s in self.CASES:
+            want = _OLD_DUR_RE.sub("<d>", _OLD_TS_RE.sub("<t>", s))
+            self.assertEqual(B._DUR_RE.sub("<d>", B._TS_RE.sub("<t>", s)), want, s)
+            self.assertEqual(B._TS_RE.sub("<t>", s), _OLD_TS_RE.sub("<t>", s), s)
+            self.assertEqual(B._DUR_RE.sub("<d>", s), _OLD_DUR_RE.sub("<d>", s), s)
+
+    def test_random_mixes_of_digits_letters_and_separators(self) -> None:
+        rnd = random.Random(3)
+        parts = ["1", "12", "123", "2026-12-11", "T", " ", "10:", "09:57", ":30", ".5", ",25", "Z", "+01:00", "-0530",
+                 "ms", "s", "min", "h", "jours", "Days", "a", "_", "x1", "١٢", "é", "1764000000", ".123", "-", "/"]
+        for _ in range(20_000):
+            s = "".join(rnd.choice(parts) for _ in range(rnd.randint(1, 10)))
+            self.assertEqual(B._DUR_RE.sub("<d>", B._TS_RE.sub("<t>", s)),
+                             _OLD_DUR_RE.sub("<d>", _OLD_TS_RE.sub("<t>", s)), repr(s))
+
+    def test_result_facts_are_unchanged_on_a_waiting_output(self) -> None:
+        fp = lambda s: hashlib.sha256(s.encode()).hexdigest()   # noqa: E731
+        a = B.result_facts("Job 7 still running (elapsed 12 min, 2026-12-11T09:57:16Z)", "success", fp, tool="job_status")
+        b = B.result_facts("Job 7 still running (elapsed 14 min, 2026-12-11T09:59:30Z)", "success", fp, tool="job_status")
+        self.assertEqual(a["state_fp"], b["state_fp"])
+        self.assertEqual(a["result_phase"], "in_progress")
 
 
 if __name__ == "__main__":
