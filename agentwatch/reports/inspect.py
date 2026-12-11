@@ -8,7 +8,8 @@
 #   --max-chars (ou indice d'une coupe faite par Codex) ; [absent] donnee attendue qui manque ; [non compris] type
 #   de ligne ou d'element que l'export ne sait pas interpreter (montre quand meme : champs et extrait masque) ;
 #   [omis] contenu laisse de cote par defaut (raisonnement brut, instructions de base, historique remplace) ;
-#   [chiffre] contenu illisible par construction ; [horodatage non fiable] fil reecrit d'un bloc.
+#   [chiffre] contenu illisible par construction ; [horodatage non fiable] fil reecrit d'un bloc ; [endommage] rollout
+#   compresse illisible a partir de cette ligne (fichier tronque ou corrompu).
 # * Tokens : MESURES par Codex pour chaque reponse (token_usage_record ; token_count dans les anciens rollouts) ;
 #   REPARTITION CALCULEE par AgentWatch pour chaque appel (prorata des tailles de sortie), lue dans son stockage.
 # * Les conclusions des detecteurs sont en annexe, separees des evenements : elles ne retirent rien de l'export.
@@ -24,6 +25,7 @@ from collections import Counter
 from typing import IO, Any
 
 from agentwatch.collector import privacy as P
+from agentwatch.collector import rollout_io as RIO
 from agentwatch.collector import rollouts as R
 
 EXPORT_VERSION = "1.0"
@@ -31,7 +33,8 @@ _CODEX_CUT_RE = re.compile(r"(?i)(\.\.\.\s*\[?\d+\s*(?:lines?|lignes?|chars?|car
                            r"|output truncated|\btruncated\b\s*(?:output|\d)|<truncated>)")
 _BULK_SPAN_NS = 2_000_000_000
 _BULK_MIN_LINES = 20
-FLAGS = ("[masque]", "[tronque]", "[absent]", "[non compris]", "[omis]", "[chiffre]", "[horodatage non fiable]")
+FLAGS = ("[masque]", "[tronque]", "[absent]", "[non compris]", "[omis]", "[chiffre]", "[horodatage non fiable]",
+         "[endommage]")
 
 
 def session_files(cfg: dict[str, Any], session: str) -> list[tuple[str, dict[str, Any]]]:
@@ -190,22 +193,30 @@ class Exporter:
             self.w("- [horodatage non fiable] toutes les lignes tiennent en moins de 2 s : fil reecrit d'un bloc par Codex ; "
                    "heures et durees reconstruites sans valeur, contenu intact")
         self.w("")
-        with R.open_rollout(path) as fh:
-            for lineno, raw in enumerate(fh, 1):
-                if not raw.endswith(b"\n"):
-                    self.w(f"- `L{lineno}` [absent] derniere ligne incomplete (en cours d'ecriture par Codex) : ignoree")
-                    break
-                try:
-                    obj = json.loads(raw)
-                except ValueError:
-                    self.w(f"- `L{lineno}` [non compris] ligne JSON invalide ({len(raw)} octets)")
-                    continue
-                ns = R.iso_to_ns(obj.get("timestamp"))
-                if not bulk and ns and ((self.since and ns < self.since) or (self.until and ns >= self.until)):
-                    continue
-                src = {"file": os.path.basename(path), "line": lineno, "ordinal": obj.get("ordinal"),
-                       "ts": obj.get("timestamp"), "ns": ns}
-                self.line(obj, src)
+        lineno = 0
+        try:
+            with R.open_rollout(path) as fh:
+                for lineno, raw in enumerate(fh, 1):
+                    if not raw.endswith(b"\n"):
+                        self.w(f"- `L{lineno}` [absent] derniere ligne incomplete (en cours d'ecriture par Codex) : ignoree")
+                        break
+                    try:
+                        obj = json.loads(raw)
+                    except ValueError:
+                        self.w(f"- `L{lineno}` [non compris] ligne JSON invalide ({len(raw)} octets)")
+                        continue
+                    ns = R.iso_to_ns(obj.get("timestamp"))
+                    if not bulk and ns and ((self.since and ns < self.since) or (self.until and ns >= self.until)):
+                        continue
+                    src = {"file": os.path.basename(path), "line": lineno, "ordinal": obj.get("ordinal"),
+                           "ts": obj.get("timestamp"), "ns": ns}
+                    self.line(obj, src)
+        except RIO.ZstdCorrupt as exc:
+            # * Rollout compresse endommage : les lignes lues avant restent exportees, les fils suivants et le recap aussi.
+            flag = f"[endommage] {exc} : fin du fil illisible"
+            self.w(f"- `L{lineno + 1}` {flag}")
+            self.record({"file": os.path.basename(path), "line": lineno + 1, "ordinal": None, "ts": None, "ns": None},
+                        "damaged", {"error": str(exc)}, [flag])
         self.thread_end()
         return self.thread
 
@@ -669,7 +680,8 @@ def export_session(cfg: dict[str, Any], home: str, session: str, out: IO[str], *
              "sont exportes en entier")
     ex.w("- Legende : [masque] secret remplace ; [tronque] texte coupe ; [absent] donnee attendue manquante ; [non compris] "
          "type non interprete (montre quand meme) ; [omis] laisse de cote par defaut ; [chiffre] illisible ; "
-         "[horodatage non fiable] fil reecrit d'un bloc. Tokens MESURES = releves de Codex par reponse ; tokens CALCULES = "
+         "[horodatage non fiable] fil reecrit d'un bloc ; [endommage] rollout compresse illisible a partir de la ligne. "
+         "Tokens MESURES = releves de Codex par reponse ; tokens CALCULES = "
          "parts attribuees aux appels par AgentWatch.", content=True)
     ex.w("")
     ex.w("## Arbre des agents")

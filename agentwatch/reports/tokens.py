@@ -19,6 +19,7 @@ import re
 from collections import defaultdict
 from typing import Any
 
+from agentwatch.collector import inventory as INV
 from agentwatch.core import schema as S
 from agentwatch.core.correlate import AGENT_USAGE_LAST_REQUEST, Call, SessionView
 from agentwatch.core.usage import BYTES_PER_TOKEN, as_count, usage_parts
@@ -276,8 +277,10 @@ def _est(nbytes: int) -> int:
 
 
 def _inventory_timelines(view: SessionView) -> dict[str, list[tuple[int, dict[str, list[int]]]]]:
-    """Agent -> [(instant, proprietaire -> [outils, octets])] : etat des definitions apres chaque marqueur d'inventaire,
-    toutes natures confondues (definitions, instructions MCP, outils differes). Proprietaire "" = integre au client."""
+    """Agent -> [(instant, proprietaire -> [outils, octets, octets de definitions completes, outils differes])] : etat
+    des definitions apres chaque marqueur d'inventaire, toutes natures confondues (definitions, instructions MCP, outils
+    differes). Proprietaire "" = integre au client. Les instructions Claude Code sont rangees sous le nom du serveur dans
+    ses outils (`claude.ai Figma` -> `claude_ai_Figma`) : une seule ligne par serveur."""
     per: dict[str, list[Any]] = defaultdict(list)
     for m in view.markers:
         inv = m.meta.get("inventory") if m.phase == S.PHASE_CONTEXT_INVENTORY else None
@@ -289,14 +292,22 @@ def _inventory_timelines(view: SessionView) -> dict[str, list[tuple[int, dict[st
         timeline = []
         for ns, inv in sorted(items, key=lambda x: x[0]):
             state[str(inv.get("kind") or "?")] = inv
-            owners: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+            owners: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0, 0])
             for kind, cur in state.items():
                 count_tools = kind != "mcp_instructions"
+                # * Outils differes de Claude Code : leurs seuls noms. Ceux de Codex (`tool_search_output`) arrivent
+                #   avec leurs definitions entieres : ils comptent comme des definitions completes.
+                names_only = kind == "deferred_tools" and str(cur.get("source") or "").startswith("claude:")
+                full = kind == "tool_definitions" or (kind == "deferred_tools" and not names_only)
                 servers = cur.get("by_server") if isinstance(cur.get("by_server"), dict) else {}
                 for server, row in servers.items():
                     if isinstance(row, dict):
-                        owners[str(server)][0] += as_count(row.get("tools")) if count_tools else 0
-                        owners[str(server)][1] += as_count(row.get("bytes"))
+                        key = INV.tool_prefix_of(str(server)) if kind == "mcp_instructions" else str(server)
+                        tools, nbytes = as_count(row.get("tools")), as_count(row.get("bytes"))
+                        owners[key][0] += tools if count_tools else 0
+                        owners[key][1] += nbytes
+                        owners[key][2] += nbytes if full else 0
+                        owners[key][3] += tools if names_only else 0
                 b = cur.get("builtin") if isinstance(cur.get("builtin"), dict) else {}
                 owners[""][0] += as_count(b.get("tools")) if count_tools else 0
                 owners[""][1] += as_count(b.get("bytes"))
@@ -308,12 +319,14 @@ def _inventory_timelines(view: SessionView) -> dict[str, list[tuple[int, dict[st
 def _definitions(view: SessionView, records: dict[str, list[dict[str, Any]]],
                  requests_of: dict[str, int]) -> dict[str, Any] | None:
     """Poids ESTIME des definitions d'outils : octets / 4. Lues par chaque requete de l'agent (etat en vigueur a
-    l'instant de la requete ; avant le premier inventaire, le premier) ; ajoutees une fois, puis a chaque hausse."""
+    l'instant de la requete ; avant le premier inventaire, le premier) ; ajoutees une fois, puis a chaque hausse.
+    `deferred` : serveur dont le contexte ne porte que des outils differes (leurs noms) et ses instructions, sans
+    aucune definition complete ; un serveur vu par ses seules instructions n'est pas reconnu comme differe."""
     timelines = _inventory_timelines(view)
     if not timelines:
         return None
     owners: dict[str, dict[str, Any]] = defaultdict(lambda: {"tools": 0, "bytes": 0, "added_bytes": 0, "read_bytes": 0,
-                                                             "contexts": 0})
+                                                             "contexts": 0, "full_bytes": 0, "deferred_tools": 0})
     bases = set()
     for agent, timeline in timelines.items():
         stamps = [ns for ns, _ in timeline]
@@ -323,29 +336,32 @@ def _definitions(view: SessionView, records: dict[str, list[dict[str, Any]]],
             bases.add("requetes : releves par requete")
             for r in recs:
                 i = max(0, bisect.bisect_right(stamps, r["ns"]) - 1)
-                for owner, (_tools, nbytes) in timeline[i][1].items():
-                    reads[owner] += nbytes
+                for owner, snap in timeline[i][1].items():
+                    reads[owner] += snap[1]
         elif requests_of.get(agent):
             bases.add("requetes : nombre du total de l'agent x derniere definition connue")
-            for owner, (_tools, nbytes) in timeline[-1][1].items():
-                reads[owner] += nbytes * requests_of[agent]
+            for owner, snap in timeline[-1][1].items():
+                reads[owner] += snap[1] * requests_of[agent]
         prev: dict[str, int] = {}
         added: dict[str, int] = defaultdict(int)
-        for _ns, snap in timeline:
-            for owner, (_tools, nbytes) in snap.items():
-                added[owner] += max(0, nbytes - prev.get(owner, 0))
-                prev[owner] = nbytes
-        for owner, (tools, nbytes) in timeline[-1][1].items():
+        for _ns, state in timeline:
+            for owner, snap in state.items():
+                added[owner] += max(0, snap[1] - prev.get(owner, 0))
+                prev[owner] = snap[1]
+        for owner, (tools, nbytes, full_bytes, deferred_tools) in timeline[-1][1].items():
             row = owners[owner]
             row["tools"] = max(row["tools"], tools)
             row["bytes"] = max(row["bytes"], nbytes)
+            row["full_bytes"] = max(row["full_bytes"], full_bytes)
+            row["deferred_tools"] = max(row["deferred_tools"], deferred_tools)
             row["contexts"] += 1
         for owner in set(added) | set(reads):
             owners[owner]["added_bytes"] += added.get(owner, 0)
             owners[owner]["read_bytes"] += reads.get(owner, 0)
     rows = {owner: {"tools": r["tools"], "bytes": r["bytes"], "contexts": r["contexts"], "tokens_est": _est(r["bytes"]),
                     "tokens_added_est": _est(r["added_bytes"]), "tokens_read_est": _est(r["read_bytes"]),
-                    "tokens_reread_est": _est(max(0, r["read_bytes"] - r["added_bytes"]))}
+                    "tokens_reread_est": _est(max(0, r["read_bytes"] - r["added_bytes"])),
+                    "deferred": bool(r["deferred_tools"] and not r["full_bytes"])}
             for owner, r in owners.items()}
     return {"owners": rows, "basis": " ; ".join(sorted(bases)) or "aucune requete connue"}
 
@@ -474,7 +490,8 @@ def _mcp_servers(view: SessionView, attr: dict[str, Any], defs: dict[str, Any] |
         out.append({"server": server, "tools_called": len(tools.get(server, ())), **r,
                     "definitions": ({"tools": d["tools"], "bytes": d["bytes"], "contexts": d["contexts"],
                                      "tokens_est": d["tokens_est"], "tokens_added_est": d["tokens_added_est"],
-                                     "tokens_reread_est": d["tokens_reread_est"], "estimate": True} if d else None)})
+                                     "tokens_reread_est": d["tokens_reread_est"], "deferred": d.get("deferred", False),
+                                     "estimate": True} if d else None)})
     out.sort(key=lambda r: -(r["tokens_added"] + r["tokens_reread"] + ((r["definitions"] or {}).get("tokens_reread_est") or 0)))
     return out
 

@@ -152,6 +152,70 @@ class _Guarded(io.RawIOBase):
                 super().close()
 
 
+_FRAME_INPUT = 1 << 16      # * octets compresses lus a la fois dans le fichier
+# * Octets compresses donnes a la fois au paquet zstandard, dont `decompress` n'a pas de taille de sortie maximale :
+#   la sortie d'un appel reste bornee (taux de compression x 1 Ko, quelques dizaines de Mo au pire pour du contenu
+#   tres repetitif au lieu de 2 Go avec 64 Ko), et une trame corrompue ne fait perdre que la sortie d'un morceau.
+_FRAME_SLICE = 1 << 10
+
+
+class _ZstandardFrames(io.RawIOBase):
+    """Contenu d'un `.jsonl.zst` decompresse par le paquet zstandard, trame apres trame (`decompressobj`). Son
+    `stream_reader` rend la fin d'un fichier tronque sans aucune erreur (constate avec zstandard 0.26) : ici, une trame
+    commencee et pas finie a la fin du fichier leve EOFError, comme compression.zstd, apres tout le contenu decompresse.
+    Une trame corrompue leve l'erreur du paquet (ZstdError) apres le contenu des morceaux precedents : la sortie du
+    morceau fautif (`_FRAME_SLICE` octets compresses) est perdue."""
+
+    def __init__(self, mod: Any, raw: IO[bytes]) -> None:
+        super().__init__()
+        self._dctx, self._raw = mod.ZstdDecompressor(), raw
+        self._frame: Any = None          # * trame en cours (None : entre deux trames)
+        self._in, self._ipos = b"", 0    # * octets compresses lus et pas encore donnes au paquet
+        self._out, self._pos = b"", 0    # * sortie decompressee pas encore rendue
+        self._ended = False
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b: Any) -> int:
+        data = self.read1(len(b))
+        b[:len(data)] = data
+        return len(data)
+
+    def read1(self, n: int = -1) -> bytes:
+        """Au plus `n` octets deja decompresses (sans tampon intermediaire : `_Guarded` lit par `read1`)."""
+        while self._pos >= len(self._out) and not self._ended:
+            self._decompress_more()
+        end = len(self._out) if n is None or n < 0 else self._pos + n
+        data = self._out[self._pos:end]
+        self._pos += len(data)
+        return data
+
+    def _decompress_more(self) -> None:
+        if self._ipos >= len(self._in):
+            self._in, self._ipos = self._raw.read(_FRAME_INPUT), 0
+            if not self._in:
+                self._ended = True
+                if self._frame is not None:
+                    raise EOFError("fichier tronque : la derniere trame zstd n'est pas complete")
+                return
+        if self._frame is None:
+            self._frame = self._dctx.decompressobj()
+        data = self._in[self._ipos:self._ipos + _FRAME_SLICE]
+        self._ipos += len(data)
+        self._out, self._pos = self._frame.decompress(data), 0
+        if self._frame.eof:
+            # * Fin de trame dans ce morceau : la suite du morceau commence la trame suivante.
+            self._in, self._ipos, self._frame = self._frame.unused_data + self._in[self._ipos:], 0, None
+
+    def close(self) -> None:
+        if not self.closed:
+            try:
+                self._raw.close()
+            finally:
+                super().close()
+
+
 def _decode_errors(mod: Any) -> tuple[type[BaseException], ...]:
     err = getattr(mod, "ZstdError", None)
     return (EOFError, err) if isinstance(err, type) and issubclass(err, BaseException) else (EOFError,)
@@ -171,8 +235,7 @@ def open_rollout(path: str) -> IO[bytes]:
         return io.BufferedReader(_Guarded(mod.open(path, "rb"), _decode_errors(mod), label), _CHUNK)
     raw = open(path, "rb")
     try:
-        reader = mod.ZstdDecompressor().stream_reader(raw, read_across_frames=True, closefd=True)
-        return io.BufferedReader(_Guarded(reader, _decode_errors(mod), label), _CHUNK)
+        return io.BufferedReader(_Guarded(_ZstandardFrames(mod, raw), _decode_errors(mod), label), _CHUNK)
     except Exception:
         raw.close()
         raise

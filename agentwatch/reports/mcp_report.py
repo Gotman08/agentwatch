@@ -259,7 +259,7 @@ def _definition_rows(view: SessionView, cfg: dict[str, Any], by_tool: dict[tuple
                      "tools_used": sorted(used.get(server, ())), "loaded_never_called": not calls.get(server),
                      "definitions": {"tools_loaded": d["tools"], "bytes": d["bytes"], "tokens_est": d["tokens_est"],
                                      "tokens_added_est": d["tokens_added_est"], "tokens_reread_est": d["tokens_reread_est"],
-                                     "contexts": d["contexts"], "estimate": True}})
+                                     "contexts": d["contexts"], "deferred": bool(d.get("deferred")), "estimate": True}})
     return rows
 
 
@@ -383,6 +383,8 @@ def _merge_definitions(acc: dict[str, Any], row: dict[str, Any]) -> None:
     used = [str(t) for t in row["tools_used"]] if isinstance(row.get("tools_used"), list) else []
     key = _session_key(row.get("session_key"))
     acc["sessions"].add(key)
+    if not d.get("deferred"):
+        acc["not_deferred"].add(key)
     if row.get("loaded_never_called"):
         acc["never_called"].add(key)
         acc["unused_added"] += as_count(d.get("tokens_added_est"))
@@ -400,7 +402,8 @@ def _merge_definitions(acc: dict[str, Any], row: dict[str, Any]) -> None:
 
 
 def _new_def_acc() -> dict[str, Any]:
-    return {"sessions": set(), "never_called": set(), "tools_used": set(), "tools_loaded": 0, "bytes": 0, "tokens_est": 0,
+    return {"sessions": set(), "never_called": set(), "not_deferred": set(), "tools_used": set(), "tools_loaded": 0,
+            "bytes": 0, "tokens_est": 0,
             "tokens_added_est": 0, "tokens_reread_est": 0, "unused_added": 0, "unused_reread": 0,
             "idle_added": 0.0, "idle_reread": 0.0}
 
@@ -409,7 +412,9 @@ def _publish_definitions(acc: dict[str, Any]) -> dict[str, Any]:
     return {"sessions_loaded": len(acc["sessions"]), "sessions_never_called": len(acc["never_called"]),
             "tools_loaded": acc["tools_loaded"], "tools_used": sorted(acc["tools_used"]), "bytes": acc["bytes"],
             "tokens_est": acc["tokens_est"], "tokens_added_est": acc["tokens_added_est"],
-            "tokens_reread_est": acc["tokens_reread_est"], "estimate": True,
+            "tokens_reread_est": acc["tokens_reread_est"],
+            # * Differe dans toutes les sessions ou il est charge : seuls les noms de ses outils sont dans le contexte.
+            "deferred": bool(acc["sessions"]) and not acc["not_deferred"], "estimate": True,
             "method": "octets des definitions / 4 (estimation) ; outils charges : maximum observe d'une session a l'autre"}
 
 
@@ -557,16 +562,26 @@ def _server_advice(server: dict[str, Any], acc: dict[str, Any], st: dict[str, An
     out = []
     loaded, never = d["sessions_loaded"], d["sessions_never_called"]
     if never and (server["calls"] == 0 or never * 2 >= loaded):
-        text = (f"{name} est charge dans {loaded} session(s) et n'est jamais appele dans {never} d'entre elles "
-                f"({d['tools_loaded']} outils, ~{d['tokens_est']} tokens de definitions, estimation) : le differer (chargement "
-                "a la demande, recherche d'outils) ou le retirer de la configuration des projets qui ne s'en servent pas.")
+        if d.get("deferred"):
+            # * Deja charge a la demande : conseiller de le differer ne ferait rien gagner ; restent ses noms d'outils
+            #   et ses instructions, que seul son retrait enleve.
+            text = (f"{name} est charge dans {loaded} session(s) et n'est jamais appele dans {never} d'entre elles "
+                    f"({d['tools_loaded']} outils deja differes, ~{d['tokens_est']} tokens de noms d'outils et "
+                    "d'instructions, estimation) : le retirer de la configuration (ou le deconnecter) dans les projets "
+                    "qui ne s'en servent pas.")
+        else:
+            text = (f"{name} est charge dans {loaded} session(s) et n'est jamais appele dans {never} d'entre elles "
+                    f"({d['tools_loaded']} outils, ~{d['tokens_est']} tokens de definitions, estimation) : le differer "
+                    "(chargement a la demande, recherche d'outils) ou le retirer de la configuration des projets qui ne "
+                    "s'en servent pas.")
         out.append({"server": name, "tool": None, "kind": "unused_server", "text_fr": text,
                     "evidence": {"sessions_loaded": loaded, "sessions_never_called": never, "calls": server["calls"],
-                                 "tools_loaded": d["tools_loaded"], "tokens_est": d["tokens_est"]},
+                                 "tools_loaded": d["tools_loaded"], "tokens_est": d["tokens_est"],
+                                 "deferred": bool(d.get("deferred"))},
                     "savings": _definition_estimate(acc["unused_added"], acc["unused_reread"],
                                                     f"definitions retirees des {never} session(s) sans appel")})
     used = len(d["tools_used"])
-    if (server["calls"] and d["tools_loaded"] >= 2 and d["tokens_est"] >= st["heavy_definition_tokens"]
+    if (server["calls"] and not d.get("deferred") and d["tools_loaded"] >= 2 and d["tokens_est"] >= st["heavy_definition_tokens"]
             and used / d["tools_loaded"] <= st["max_used_share"]):
         text = (f"{name} charge {d['tools_loaded']} outils (~{d['tokens_est']} tokens de definitions, estimation) pour "
                 f"{used} utilise(s) : decouper le serveur (profil d'outils essentiels) ou s'appuyer sur la recherche "

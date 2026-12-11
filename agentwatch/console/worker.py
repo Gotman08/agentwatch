@@ -59,7 +59,9 @@ BRIEF_VALUE_BYTES = 16_384
 # * 4 : intervalles du Gantt reduits aux champs dessines (LANE_FIELDS).
 # * 5 : total_tokens a definition unique (non cache + lu en cache + sortie) ; analyse bornee gardant les marqueurs
 #   de session et les releves de tokens, debut de session lu dans la base.
-WORKER_VERSION = 5
+# * 6 : instructions MCP de Claude Code rangees sous le prefixe des outils de leur serveur, champ `deferred` des
+#   definitions (outils deja differes).
+WORKER_VERSION = 6
 # * Boucle d'analyse sans session en attente : seul un reveil apporte du travail ; ce tour n'est qu'un filet (au repos,
 #   chaque tour coute une requete et une connexion, quatre fois par seconde avec deux boucles a 0,5 s).
 IDLE_WAIT_S = 5.0

@@ -24,6 +24,7 @@ from typing import Any, Iterable
 _MCP_PREFIX = "mcp__"
 _SECTION_RE = re.compile(r"^(#{2,3}) (.*)$", re.M)
 _TOOL_HEAD_RE = re.compile(r"^`([^`]+)`")
+_NOT_IN_TOOL_NAME = re.compile(r"[^A-Za-z0-9_-]")
 BUILTIN = ""            # * proprietaire des definitions qui ne viennent d'aucun serveur MCP
 
 
@@ -32,6 +33,14 @@ def mcp_server_of(name: Any) -> str | None:
     if not isinstance(name, str) or not name.startswith(_MCP_PREFIX):
         return None
     return name[len(_MCP_PREFIX):].split("__", 1)[0] or None
+
+
+def tool_prefix_of(server: str) -> str:
+    """Nom affiche d'un serveur MCP (`claude.ai Google Drive`, cle des instructions Claude Code) -> le nom qu'il porte
+    dans ses outils (`mcp__claude_ai_Google_Drive__...`) : tout caractere hors [A-Za-z0-9_-] devient `_`. Idempotent :
+    un nom deja sous cette forme (Codex, serveurs locaux) ne change pas. Verifie le 2026-12-11 sur de vrais transcripts :
+    les 9 serveurs a instructions y retrouvent tous leurs outils."""
+    return _NOT_IN_TOOL_NAME.sub("_", server)
 
 
 def json_bytes(value: Any) -> int:

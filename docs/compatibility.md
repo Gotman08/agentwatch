@@ -38,6 +38,20 @@ Mesures 1.0.0 (meme machine, donnees reelles) :
 | Hooks en arriere-plan | chaque appel d'outil ne paie plus deux hooks bloquants (environ 0,1 a 0,4 s selon la charge) |
 | Premiere ouverture d'un fichier d'index par un autre processus | 13 a 37 ms (antivirus Windows) |
 
+## Linux (verifications du 2026-12-11)
+
+Machine : Raspberry Pi (Linux aarch64, Debian 13), Python 3.13.5 avec `zstandard` 0.26, Node 26, Claude Code 2.1.345.
+
+| Point | Statut | Detail |
+|---|---|---|
+| Tests | **verifie reellement** | `pytest tests` et `node --test tests/*.cjs` passent (avant correction : 3 echecs propres a Linux ou a Python 3.13, decrits ci-dessous). |
+| Transcripts Claude Code lus sans hooks | **verifie reellement** | 82 transcripts (63 Mo) lus en 36 s au premier rattrapage. |
+| Console : demarrage, arret, relance sur le meme port | **verifie reellement** | `start`, `stop` puis `start` : le port est repris sans attente. |
+| Rollout `.jsonl.zst` tronque avec `zstandard` | corrige | Le `stream_reader` du paquet rendait la fin d'un fichier tronque sans erreur : le rollout passait pour complet. La lecture se fait maintenant trame par trame (`decompressobj`, morceaux de 1 Ko : sortie par appel bornee, au plus la sortie d'un morceau perdue sur une trame corrompue) : une trame inachevee leve l'erreur, comme `compression.zstd`. `inspect` exporte les lignes lues avant le dommage, le signale et continue. |
+| Sonde de port (`port_free`) | corrige | Sans SO_REUSEADDR, les connexions en TIME_WAIT d'une console arretee faisaient croire le port occupe ; la sonde prend les options de liaison de la console. |
+| Serveurs MCP de claude.ai | corrige | Leurs instructions (`claude.ai Figma`) et leurs outils (`mcp__claude_ai_Figma__...`) faisaient deux lignes du rapport MCP ; les 9 serveurs a instructions de la machine retrouvent leurs outils sous le meme nom. |
+| Rollouts Codex | indisponible | Aucun rollout Codex sur cette machine. |
+
 ## Sources officielles consultees
 
 | URL de depart | URL finale (redirection officielle) | Contenu utilise |

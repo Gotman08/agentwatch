@@ -9,6 +9,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import random
 import shutil
 import tempfile
 import time
@@ -146,26 +147,92 @@ class RolloutIoTests(_Base):
         self.assertTrue(R.zstd_support()[0])
         self.assertEqual(R.import_changed_rollouts(self.store, self.cfg)["files_read"], 1)
 
-    def test_zstandard_package_is_read_across_frames(self) -> None:
-        from compression import zstd   # type: ignore[import-not-found]
-        calls: list[dict[str, Any]] = []
+    def _zstandard_module(self) -> Any:
+        """Le paquet zstandard s'il est installe ; sinon (Python 3.14+ sans le paquet) une imitation de son
+        `decompressobj` faite avec compression.zstd ; sinon le test est saute."""
+        try:
+            import zstandard           # type: ignore[import-not-found]
+            return zstandard
+        except ImportError:
+            pass
+        try:
+            from compression import zstd   # type: ignore[import-not-found]
+        except ImportError:
+            raise unittest.SkipTest("ni le paquet zstandard ni compression.zstd (Python 3.14+)") from None
 
         class FakeDecompressor:
-            def stream_reader(self, raw: Any, **kw: Any) -> Any:
-                calls.append(kw)
-                reader = zstd.ZstdFile(raw)
-                reader._close_fp = bool(kw.get("closefd"))     # * closefd=True : le flux ferme aussi le fichier
-                return reader
+            def decompressobj(self) -> Any:
+                return zstd.ZstdDecompressor()      # * decompress(data), eof, unused_data : la meme interface
 
-        fake = type("zstandard", (), {"ZstdDecompressor": FakeDecompressor, "__version__": "0.0-test"})
+        return type("zstandard", (), {"ZstdDecompressor": FakeDecompressor, "ZstdError": zstd.ZstdError,
+                                      "__version__": "0.0-test"})
+
+    def test_zstandard_package_is_read_across_frames(self) -> None:
+        mod = self._zstandard_module()
         data = b'{"timestamp": "2026-09-19T10:00:00.000Z"}\n' * 3
         p = self.day / "rollout-c.jsonl.zst"
         p.write_bytes(_compress(data[:40]) + _compress(data[40:]))
-        with mock.patch.object(RIO, "_backend", ("zstandard", fake)):
+        with mock.patch.object(RIO, "_backend", ("zstandard", mod)):
             with RIO.open_rollout(str(p)) as fh:
                 self.assertEqual(fh.read(), data)
-            self.assertIn("zstandard 0.0-test", RIO.zstd_support()[1])
-        self.assertEqual(calls, [{"read_across_frames": True, "closefd": True}])
+            self.assertIn(f"zstandard {mod.__version__}", RIO.zstd_support()[1])
+
+    def test_zstandard_package_reports_a_truncated_file(self) -> None:
+        # * Constate le 2026-12-11 avec zstandard 0.26 (Python 3.13) : son stream_reader rendait la fin d'un fichier
+        #   tronque sans erreur, et le rollout passait pour complet.
+        mod = self._zstandard_module()
+        data = "".join(json.dumps({"timestamp": "2026-09-19T10:00:00.000Z", "i": i, "pad": "x" * (i % 97)}) + "\n"
+                       for i in range(20000)).encode("utf-8")
+        blob = _compress(data[:1000]) + _compress(data[1000:])
+        p = self.day / "rollout-t.jsonl.zst"
+        p.write_bytes(blob[: len(blob) - 50])
+        with mock.patch.object(RIO, "_backend", ("zstandard", mod)):
+            got = bytearray()
+            with RIO.open_rollout(str(p)) as fh:
+                with self.assertRaises(RIO.ZstdCorrupt):
+                    while chunk := fh.read1(1 << 16):
+                        got += chunk
+            self.assertTrue(data.startswith(bytes(got)), "le contenu rendu avant l'erreur est exact")
+            self.assertGreater(len(got), 1000, "la premiere trame et le debut de la seconde sont rendus")
+            p.write_bytes(blob + b"\x00\x01pas du zstd")
+            with RIO.open_rollout(str(p)) as fh, self.assertRaises(RIO.ZstdCorrupt):
+                fh.read()
+            p.write_bytes(b"")
+            with RIO.open_rollout(str(p)) as fh:
+                self.assertEqual(fh.read(), b"")
+
+    def test_zstandard_package_gets_small_slices(self) -> None:
+        # * `decompressobj().decompress` n'a pas de taille de sortie maximale : la sortie d'un appel suit l'entree donnee,
+        #   jusqu'a 2 Go pour 64 Ko d'un contenu tres repetitif. Petits morceaux : sortie bornee, perte bornee.
+        mod = self._zstandard_module()
+        fed: list[int] = []
+
+        class Spy:
+            def __init__(self) -> None:
+                self.inner = mod.ZstdDecompressor()
+
+            def decompressobj(self) -> Any:
+                obj = self.inner.decompressobj()
+
+                class Frame:
+                    def decompress(self, data: bytes) -> bytes:
+                        fed.append(len(data))
+                        return obj.decompress(data)
+
+                    def __getattr__(self, name: str) -> Any:
+                        return getattr(obj, name)
+
+                return Frame()
+
+        spy = type("zstandard", (), {"ZstdDecompressor": Spy, "ZstdError": mod.ZstdError, "__version__": "spy"})
+        data = b'{"timestamp": "2026-09-19T10:00:00.000Z", "type": "x"}\n' * 200000
+        p = self.day / "rollout-r.jsonl.zst"
+        p.write_bytes(_compress(data) + _compress(b"fin\n"))
+        with mock.patch.object(RIO, "_backend", ("zstandard", spy)):
+            with RIO.open_rollout(str(p)) as fh:
+                self.assertEqual(fh.read(), data + b"fin\n")
+        self.assertTrue(fed)
+        self.assertLessEqual(max(fed), RIO._FRAME_SLICE)
 
 
 class CompressedImportTests(_Base):
@@ -321,6 +388,29 @@ class CompressedImportTests(_Base):
         self.assertEqual([t["thread_id"] for t in summary["threads"]], [ROOT])
         self.assertFalse(summary["threads"][0]["bulk"])
         self.assertIn("cmake --build build", buf.getvalue())
+
+    def test_inspect_exports_what_precedes_the_damage_of_a_compressed_rollout(self) -> None:
+        # * Constate le 2026-12-11 : l'erreur de lecture d'un .zst tronque sortait d'`inspect`, sans recap ni fils suivants.
+        rnd = random.Random(3)
+        b = _main()
+        for i in range(400):
+            b.turn(f"turn-x{i}", "".join(rnd.choice("abcdefghijklmnopqrstuvwxyz ") for _ in range(300)))
+        z = self.zst(b)
+        blob = z.read_bytes()
+        z.write_bytes(blob[: len(blob) * 2 // 3])
+        buf = io.StringIO()
+        summary = INS.export_session(self.cfg, str(self.home), ROOT, buf, max_chars=500)
+        self.assertEqual([t["thread_id"] for t in summary["threads"]], [ROOT])
+        text = buf.getvalue()
+        self.assertIn("cmake --build build", text)
+        self.assertIn("[endommage]", text)
+        self.assertEqual(summary["flags"].get("[endommage]"), 1)
+        lines = io.StringIO()
+        summary = INS.export_session(self.cfg, str(self.home), ROOT, lines, max_chars=500, fmt="jsonl")
+        damaged = [r for r in map(json.loads, lines.getvalue().splitlines()) if r["kind"] == "damaged"]
+        self.assertEqual(len(damaged), 1)
+        self.assertTrue(damaged[0]["flags"][0].startswith("[endommage]"))
+        self.assertEqual(summary["kinds"].get("damaged"), 1)
 
     def test_health_activity_reads_compressed_rollouts_and_reuses_the_import_state(self) -> None:
         now = datetime.now(timezone.utc)

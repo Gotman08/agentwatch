@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from agentwatch import CLIENT_CODEX
+from agentwatch.collector import inventory as INV
 from agentwatch.config import load_config
 from agentwatch.core import schema as S
 from agentwatch.core.correlate import build_session
@@ -79,6 +80,14 @@ def _start(*parts: list[dict[str, Any]], sid: str = "s1") -> list[dict[str, Any]
 def _inventory(by_server: dict[str, tuple[int, int]], t: float = 0.5) -> list[dict[str, Any]]:
     inv = {"kind": "tool_definitions", "source": "codex:rollout", "total_bytes": sum(b for _t, b in by_server.values()),
            "builtin": {"tools": 4, "bytes": 2000},
+           "by_server": {k: {"tools": n, "bytes": b, "tool_names_sha": "0123456789abcdef"} for k, (n, b) in by_server.items()}}
+    return [_ev(S.PHASE_CONTEXT_INVENTORY, s(t), client=CLIENT_CODEX, session_meta={"inventory": inv})]
+
+
+def _inv(kind: str, by_server: dict[str, tuple[int, int]], t: float, source: str = "claude:transcript") -> list[dict[str, Any]]:
+    """Inventaire d'une autre nature (`mcp_instructions`, `deferred_tools`), sans outils integres."""
+    inv = {"kind": kind, "source": source, "total_bytes": sum(b for _t, b in by_server.values()),
+           "builtin": {"tools": 0, "bytes": 0},
            "by_server": {k: {"tools": n, "bytes": b, "tool_names_sha": "0123456789abcdef"} for k, (n, b) in by_server.items()}}
     return [_ev(S.PHASE_CONTEXT_INVENTORY, s(t), client=CLIENT_CODEX, session_meta={"inventory": inv})]
 
@@ -236,6 +245,38 @@ class DefinitionRowTests(_Case):
         self.assertEqual((used["definitions"]["tools_loaded"], used["definitions"]["tokens_est"]), (8, 10000))
         self.assertTrue(idle["definitions"]["estimate"])
         self.assertGreater(idle["definitions"]["tokens_reread_est"], 0)
+        self.assertFalse(used["definitions"]["deferred"])
+
+    def test_instructions_join_the_tools_of_their_server(self) -> None:
+        # * Constate le 2026-12-11 : `claude.ai Figma` (instructions) et `claude_ai_Figma` (outils differes) faisaient
+        #   deux lignes, et celle des instructions passait pour jamais appelee meme quand les outils servaient.
+        v = self.view(_inventory({SRV: (8, 40000)}),
+                      _inv("mcp_instructions", {"claude.ai Figma": (0, 4000), "claude.ai Linear": (0, 2000),
+                                                "docs only": (0, 800)}, 0.6),
+                      _inv("deferred_tools", {"claude_ai_Figma": (55, 2200), "claude_ai_Linear": (81, 3000)}, 0.7),
+                      _codex_responses(), _mcp("f1", 1.2, 1.4, tool="get_screenshot", server="claude_ai_Figma"))
+        rows = MR.mcp_session_stats(v, self.cfg)
+        self.assertEqual({r["server"] for r in rows if r["tool"] == MR.ROW_DEFINITIONS},
+                         {SRV, "claude_ai_Figma", "claude_ai_Linear", "docs_only"})
+        figma, linear = _row(rows, "claude_ai_Figma", MR.ROW_DEFINITIONS), _row(rows, "claude_ai_Linear", MR.ROW_DEFINITIONS)
+        self.assertEqual((figma["loaded_never_called"], figma["tools_used"]), (False, ["get_screenshot"]))
+        self.assertEqual((figma["definitions"]["tools_loaded"], figma["definitions"]["tokens_est"]), (55, (4000 + 2200) // 4))
+        self.assertEqual((linear["loaded_never_called"], linear["definitions"]["tools_loaded"]), (True, 81))
+        # * Differe : des noms d'outils et aucune definition complete ; les seules instructions ne disent rien.
+        self.assertEqual([_row(rows, n, MR.ROW_DEFINITIONS)["definitions"]["deferred"]
+                          for n in ("claude_ai_Figma", "claude_ai_Linear", SRV, "docs_only")], [True, True, False, False])
+
+    def test_codex_tool_search_brings_full_definitions(self) -> None:
+        # * Codex : `tool_search_output` (nature `deferred_tools`) ajoute les definitions entieres, pas des noms.
+        v = self.view(_inv("deferred_tools", {"found": (6, 24000)}, 0.6, source="codex:rollout"), _codex_responses(),
+                      _mcp("q1", 1.2, 1.4, tool="query", server="found"))
+        row = _row(MR.mcp_session_stats(v, self.cfg), "found", MR.ROW_DEFINITIONS)
+        self.assertEqual((row["definitions"]["deferred"], row["definitions"]["tools_loaded"]), (False, 6))
+
+    def test_tool_prefix_of_a_server_name(self) -> None:
+        self.assertEqual([INV.tool_prefix_of(n) for n in ("claude.ai Google Drive", "claude_ai_Google_Drive",
+                                                          "claude-artifacts", "plugin:data:hex")],
+                         ["claude_ai_Google_Drive", "claude_ai_Google_Drive", "claude-artifacts", "plugin_data_hex"])
 
 
 # ---------------------------------------------------------------------------------------------- fusion
@@ -326,11 +367,12 @@ class AdviceTests(_Case):
         self.assertIn("parametre de lot", got["batch_parameter"]["text_fr"])
         self.assertEqual(got["pagination"]["tool"], "read")
 
-    def _defs(self, server: str, session: str, never: bool, tools: int, tokens: int, used: list[str]) -> dict[str, Any]:
+    def _defs(self, server: str, session: str, never: bool, tools: int, tokens: int, used: list[str],
+              deferred: bool = False) -> dict[str, Any]:
         return {"session_key": session, "server": server, "tool": MR.ROW_DEFINITIONS, "sessions": 1,
                 "calls": 0 if never else 5, "tools_used": used, "loaded_never_called": never,
                 "definitions": {"tools_loaded": tools, "bytes": tokens * 4, "tokens_est": tokens, "tokens_added_est": tokens,
-                                "tokens_reread_est": tokens * 10, "contexts": 1, "estimate": True}}
+                                "tokens_reread_est": tokens * 10, "contexts": 1, "deferred": deferred, "estimate": True}}
 
     def test_unused_server(self) -> None:
         rows = [self._defs("idle", "c|1", True, 3, 1500, []), self._defs("idle", "c|2", True, 3, 1500, [])]
@@ -339,6 +381,22 @@ class AdviceTests(_Case):
         self.assertIn("differer", a["text_fr"])
         self.assertEqual((a["savings"]["uncached_low"], a["savings"]["uncached_high"]), (3000, 3000))
         self.assertEqual(a["savings"]["total_high"], 3000 + 30000)
+
+    def test_unused_deferred_server_is_told_to_be_removed_not_deferred(self) -> None:
+        rows = [self._defs("claude_ai_Linear", "c|1", True, 81, 400, [], deferred=True),
+                self._defs("claude_ai_Linear", "c|2", True, 81, 400, [], deferred=True)]
+        a = self.advice(rows)["unused_server"]
+        self.assertIn("deja differes", a["text_fr"])
+        self.assertIn("le retirer", a["text_fr"])
+        self.assertNotIn("le differer", a["text_fr"])
+        self.assertTrue(a["evidence"]["deferred"])
+        self.assertEqual(a["savings"]["uncached_high"], 800)
+        # * Charge en entier dans une des sessions : le conseil general reste.
+        mixed = [rows[0], self._defs("claude_ai_Linear", "c|2", True, 81, 400, [], deferred=False)]
+        self.assertIn("le differer", self.advice(mixed)["unused_server"]["text_fr"])
+        self.assertFalse(self.advice(mixed)["unused_server"]["evidence"]["deferred"])
+        heavy = [self._defs(SRV, "c|1", False, 40, 10000, ["get"], deferred=True), _hand_row(SRV, "get", calls=5)]
+        self.assertNotIn("heavy_definitions", self.advice(heavy))
 
     def test_heavy_definitions_against_usage(self) -> None:
         rows = [self._defs(SRV, "c|1", False, 40, 10000, ["get"]), _hand_row(SRV, "get", calls=5)]

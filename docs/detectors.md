@@ -511,7 +511,10 @@ section (`mcp` dans le JSON, « Serveurs MCP : cout, echecs, durees et conseils 
   histogramme logarithmique (10 classes par decade) : erreur relative de 12 % au plus. Somme, nombre, min et max
   restent exacts.
 - Definitions : par serveur, tokens estimes (octets / 4) a partir des marqueurs d'inventaire, outils utilises sur
-  outils charges.
+  outils charges. Les instructions d'un serveur Claude Code, nommees par son nom affiche (`claude.ai Figma`), sont
+  rangees sous le prefixe de ses outils (`claude_ai_Figma`). Serveur `deferred` : son contexte ne porte que les noms
+  de ses outils differes (et ses instructions), sans definition complete, dans toutes ses sessions ; il ne recoit pas
+  le conseil de definitions lourdes, et le conseil de serveur inutilise lui dit d'etre retire, pas differe.
 - Conseils (`advice`), chacun avec ses faits et un gain estime quand il se chiffre : serveur inutilise, definitions
   lourdes (au moins `report.mcp.heavy_definition_tokens` 2000 et au plus `max_used_share` 0,25 des outils utilises),
   appels lents (p95 >= `slow_p95_ms` 30000 sur au moins `slow_min_calls` 5 appels), contrat d'erreur (au moins

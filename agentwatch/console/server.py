@@ -727,12 +727,27 @@ PORT_BUSY = {errno.EADDRINUSE, errno.EACCES, 10048, 10013}     # * 10048 / 10013
 
 
 def port_free(port: int) -> bool:
+    """La console pourrait-elle se lier a ce port, sans qu'un autre programme y reponde ? Sonde faite avec les options
+    de sa propre liaison (`Server`) : hors Windows, SO_REUSEADDR, sans quoi les connexions en TIME_WAIT d'une console
+    tout juste arretee font croire le port occupe pendant une minute (constate sous Linux le 2026-12-11). Sous macOS,
+    SO_REUSEADDR laisse lier 127.0.0.1 a cote d'un programme a l'ecoute sur toutes les adresses : un port qui accepte
+    une connexion locale est donc occupe."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        if Server.allow_reuse_address:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         exclusive_bind(probe)
         try:
             probe.bind(("127.0.0.1", port))
         except OSError:
             return False
+    if Server.allow_reuse_address:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2) as conn:
+                # * Port de la plage ephemere sans ecoute : Linux peut connecter la sonde a elle-meme (meme adresse
+                #   des deux cotes) ; ce n'est pas un programme a l'ecoute.
+                return conn.getsockname() == conn.getpeername()
+        except OSError:
+            pass
     return True
 
 

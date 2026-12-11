@@ -606,6 +606,12 @@ class RunConsoleTests(WorkerFixture):
         port = self.busy_port()
         with self.assertRaises(OSError):
             Server(None, port)
+        self.assertFalse(SV.port_free(port), "un port ecoute reste occupe, SO_REUSEADDR compris")
+        if os.name != "nt":
+            # * macOS : la liaison de la sonde reussit a cote d'un programme a l'ecoute sur toutes les adresses ;
+            #   c'est la connexion acceptee qui dit le port occupe.
+            with patch.object(socket.socket, "bind", lambda *_a, **_k: None):
+                self.assertFalse(SV.port_free(port))
         with patch("builtins.print") as printed:
             code = SV.run_console(self.home, port=port, open_browser=False, with_collector=False)
         message = printed.call_args[0][0]
