@@ -66,7 +66,9 @@ BRIEF_VALUE_BYTES = 16_384
 #   definitions (outils deja differes).
 # * 7 : potentiel de la session = union des signalements actifs (comme le rapport) ; reconstructions du cache Codex
 #   et tarif 5 min / 1 h des reconstructions Claude ; parts calculees d'entree et de sortie sommees a part ; gains de
-#   sondage limites a ce que le remede retire (signalements G, lignes MCP).
+#   sondage limites a ce que le remede retire (signalements G, lignes MCP) ; reglages de fil appliques apres coup et
+#   totaux de fil Codex hors des bornes de session et des couloirs (duree murale, inactivite) ; tokens d'un fil Codex
+#   pagine sommes sur ses pages (`session_tokens`).
 WORKER_VERSION = 7
 # * Boucle d'analyse sans session en attente : seul un reveil apporte du travail ; ce tour n'est qu'un filet (au repos,
 #   chaque tour coute une requete et une connexion, quatre fois par seconde avec deux boucles a 0,5 s).
