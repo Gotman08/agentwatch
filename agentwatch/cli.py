@@ -944,11 +944,13 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     if getattr(args, "fields_only", False) and not (getattr(args, "run", None) and getattr(args, "fields", None)):
         raise SystemExit("--fields-only necessite --run et --field")
     since, until = _slice_bounds(args)
+    claude_only = run_view or any(v is not None for v in filters.values())
+    if claude_only and getattr(args, "client", None) == CLIENT_CODEX:
+        raise SystemExit("les filtres types de cette version concernent --client claude-code")
     # * Session et fichiers sources resolus (introuvable, prefixe ambigu) avant toute ecriture.
     client, INS, sources = _inspect_source(home, cfg, args.session, getattr(args, "client", None))
-    if client != CLIENT_CLAUDE_CODE:
-        if run_view or any(v is not None for v in filters.values()):
-            raise SystemExit("les filtres types de cette version concernent --client claude-code")
+    if claude_only and client != CLIENT_CLAUDE_CODE:
+        raise SystemExit(f"les filtres types de cette version concernent --client claude-code (session {client})")
     ext = "md" if args.format == "markdown" else "jsonl"
     out_path = Path(args.out) if args.out else home / "exports" / f"{args.session[:13]}-{time.strftime('%Y%m%d-%H%M%S')}.{ext}"
     # * L'export ne doit jamais tronquer son propre journal source (ni un autre

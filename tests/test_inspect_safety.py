@@ -111,6 +111,13 @@ class InspectSafetyTests(unittest.TestCase):
         self.assertIn("--client codex", str(code))
         self.assertEqual(self.keep.read_text(encoding="utf-8"), "precieux\n")
 
+    def test_claude_only_filters_follow_the_inferred_client(self) -> None:
+        code, _ = self._main("--session", CLAUDE_ID[:8], "--kind", "message", "--out", str(self.root / "c.md"))
+        self.assertEqual(code, 0)                                   # * session Claude Code deduite : filtre valable
+        code, _ = self._main("--session", ROOT[:13], "--kind", "message", "--out", str(self.keep))
+        self.assertIn("concernent --client claude-code (session codex)", str(code))
+        self.assertEqual(self.keep.read_text(encoding="utf-8"), "precieux\n")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -235,7 +235,7 @@ class ClaudeContextTests(unittest.TestCase):
             self.assertEqual(source.read_bytes(), before)
         with patch("agentwatch.cli._auto_import_rollouts") as auto_import:
             with self.assertRaisesRegex(SystemExit, "claude-code"):
-                main(["--home", str(home), "inspect", "--session", "one", "--kind", "message"])
+                main(["--home", str(home), "inspect", "--client", "codex", "--session", "one", "--kind", "message"])
             auto_import.assert_not_called()
 
 
