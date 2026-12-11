@@ -1013,6 +1013,124 @@ class TranscriptReader:
         return max(0, self.st["calls_seen"] - self.st["calls_from_hooks"])
 
 
+class ModelCallsReader(TranscriptReader):
+    """Requetes au modele ecrites hors de la conversation : `<session>/subagents/model-calls/*.record` (resume de
+    compaction, `source: compact`). Chaque reponse (`came`, avec son usage) devient un releve par requete du fil
+    principal (contrat C1), marque `model_call_source` et `compaction`, comptee dans les totaux de la session ; la
+    demande (`sent`) donne le modele. Dedoublonne par identifiant de requete (`came.requestId`).
+
+    # * Constate le 2026-12-11 : 7 sessions, 33 resumes de compaction (348 497 tokens de sortie), aucun dans le
+    #   transcript principal, qui n'en garde que la ligne `compact_boundary` (sans usage) ; ils manquaient a tous les
+    #   totaux et a tous les couts. Format : triplets `attachment` model_call `sent` -> `user` isMeta (la demande, jamais
+    #   lue) -> `attachment` model_call `came`, relies par parentUuid.
+    # ! Aucun texte lu : seuls le modele, l'identifiant de requete, les compteurs et les heures."""
+
+    _LINKS = 64                       # * lignes recentes gardees pour relier une reponse a sa demande
+
+    def __init__(self, *args: Any, **kw: Any) -> None:
+        super().__init__(*args, **kw)
+        self.st["started"] = True     # * aucun debut de session ni de sous-agent : le fichier n'est pas un fil
+        self.st.setdefault("links", {})
+
+    def _feed(self, raw: bytes, offset: int) -> None:
+        self.st["line_no"] += 1
+        self._src = {"file": os.path.basename(self.info["path"]), "line": self.st["line_no"], "offset": offset}
+        try:
+            o = json.loads(raw)
+        except ValueError:
+            self._count("<ligne JSON invalide>")
+            return
+        if not isinstance(o, dict):
+            self._count("<ligne JSON non objet>")
+            return
+        ns = iso_to_ns(o.get("timestamp"))
+        if ns is not None:
+            self.st["last_ns"] = ns
+            if self.st["first_ns"] is None:
+                self.st["first_ns"] = ns
+        self._note_context(o)
+        uid, links = _str(o.get("uuid")), self.st.setdefault("links", {})     # * etat remis a zero : recree
+        a = o.get("attachment") if o.get("type") == "attachment" else None
+        if not isinstance(a, dict) or a.get("type") != "model_call":
+            if uid:
+                links[uid] = [_str(o.get("parentUuid")), None, None]
+            self._count(f"ligne {o.get('type')}")
+        else:
+            sent = a.get("sent") if isinstance(a.get("sent"), dict) else None
+            if uid:
+                links[uid] = [_str(o.get("parentUuid")), _str(sent.get("model")) if sent else None, ns if sent else None]
+            if isinstance(a.get("came"), dict):
+                self._on_came(o, a, a["came"], ns)
+            elif sent is None:
+                self._count("<model_call sans demande ni reponse>")
+        for k in list(links)[:-self._LINKS]:
+            del links[k]
+
+    def _sent_of(self, parent: Any) -> tuple[str | None, int | None]:
+        """(modele, heure) de la demande d'une reponse : en remontant ses parents (demande -> invite -> reponse)."""
+        links = self.st.get("links") or {}
+        for _ in range(4):
+            row = links.get(parent) if isinstance(parent, str) else None
+            if row is None:
+                break
+            if row[1] is not None or row[2] is not None:
+                return row[1], row[2]
+            parent = row[0]
+        return None, None
+
+    def _on_came(self, o: dict[str, Any], a: dict[str, Any], came: dict[str, Any], ns: int | None) -> None:
+        usage = came.get("usage")
+        if not isinstance(usage, dict):
+            self._count("<reponse sans usage ecrit>")         # * demande interrompue ou sans reponse : rien a compter
+            return
+        rid = _str(came.get("requestId")) or _str(o.get("uuid"))
+        if rid is None:
+            self._count("<reponse sans identifiant>")
+            return
+        closed = self.st["closed"]
+        if rid in closed:
+            self._count("<reponse deja lue>")
+            return
+        closed.append(rid)
+        del closed[:-_MAX_CLOSED]
+        model, sent_ns = self._sent_of(o.get("parentUuid"))
+        model = model or self.st.get("model")
+        if model:
+            self.st["model"] = model
+        obs = _observation({"usage": usage, "stop_reason": came.get("stop_reason")})
+        vals = {k: (None if k in obs["mismatch"] else v) for k, v in obs["u"].items()}
+        self.st["requests"] += 1
+        self._add_totals(vals, obs["w"])
+        self.st["first_req_ns"] = self.st["first_req_ns"] or ns
+        self.st["last_req_ns"] = ns or self.st["last_req_ns"]
+        inp, cw, cr, out = vals["input"], vals["cache_write"], vals["cache_read"], vals["output"]
+        source = _str(a.get("source"))
+        # * Ni rang (`index`) ni fenetre : la requete n'appartient a aucune fenetre de la conversation (analyses du
+        #   contexte par rang inchangees) ; elle compte dans les totaux, les couts et le temps du modele.
+        u = {"scope": "response", "source": SOURCE, "thread_id": self.session_id, "agent_id": None,
+             "format": "claude_message", "index": None, "response_id": rid, "window": None,
+             "model_call_source": source, "compaction": source == "compact", "consumed_outputs": 0, "emitted_calls": 0,
+             "input_tokens": inp + cw + cr if None not in (inp, cw, cr) else None, "cached_input_tokens": cr,
+             "cache_write_input_tokens": cw, "cache_write_5m": obs["w"][0], "cache_write_1h": obs["w"][1],
+             "output_tokens": out, "reasoning_output_tokens": 0, "stop_reason": _str(came.get("stop_reason")),
+             "service_tier": obs.get("tier"),
+             "latency_ms": max(0, (ns - sent_ns) // 1_000_000) if ns is not None and sent_ns is not None else None}
+        ev = S.empty_event()
+        ev.update({"phase": S.PHASE_USAGE, "session_id": self.session_id, "agent_id": None, "agent_type": None,
+                   "model": model, "hook_event_name": "transcript_model_call_usage", "cwd": self.st.get("cwd"),
+                   "project_dir": self._project(), "usage": u})
+        ev["evidence"]["usage_basis"] = "terminal" if obs["terminal"] else "last_block_without_stop_reason"
+        if obs["mismatch"]:
+            ev["evidence"]["usage_conflicts"] = obs["mismatch"]
+        if any(v is not None for v in obs["u"].values()):
+            self._finish(ev, ns, self._eid("usage", rid))
+        else:
+            self._count("<requete sans usage ecrit>")
+
+    def _start_marker(self) -> None:
+        self.st["started"] = True
+
+
 def _groups(kind: str, entries: dict[str, Any]) -> list[dict[str, list[Any]]]:
     """Entrees d'une nature d'inventaire -> groupes {proprietaire: [outils, octets, noms MCP]} (inventory.summarize)."""
     if kind == "tool_definitions":
