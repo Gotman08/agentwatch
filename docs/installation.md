@@ -199,6 +199,8 @@ bureau empaquetee (MSIX) y redirige ses ecritures (`doctor` le signale).
                                  _index.json par dossier (heures d'evenement)
   index/sessions.json            cache des heures d'evenement par session (supprimable, reconstruit)
   index/session-rows.json        cache des lignes de `agentwatch sessions` (supprimable, reconstruit)
+  index/derived/<client>/<session>.json
+                                 resultats gardes par session pour proposals, mcp et trends (supprimable, reconstruit)
   import/codex-rollouts.json     etat de lecture des rollouts (positions, compteurs, fichiers endommages)
   import/claude-transcripts.json et import/claude-transcripts/<sha>.json
                                  etat de lecture des transcripts
