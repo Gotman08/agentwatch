@@ -1057,7 +1057,7 @@ def reinterpret_exit_status(calls: list[Call], cfg: dict[str, Any] | None = None
     """
     lookups = 0
     key = None
-    cache: dict[str, str | None] = {}
+    cache: dict[str, Any] = {}
     if cfg:
         from agentwatch.collector import rollouts as R
         key = R.source_key(cfg)
@@ -1090,9 +1090,16 @@ def reinterpret_exit_status(calls: list[Call], cfg: dict[str, Any] | None = None
             complete = len(full) < int(cfg.get("max_error_chars", 400)) if cfg else len(full) < 400
             head: str | None = None
             if key is not None and not complete and lookups < MAX_SOURCE_LOOKUPS:
-                from agentwatch.collector import rollouts as R
                 lookups += 1
-                head, complete = R.read_call_source(cfg, c.evidence.get("source_end"), key, cache)
+                from agentwatch import CLIENT_CLAUDE_CODE
+                if c.client == CLIENT_CLAUDE_CODE:
+                    # * Source d'un appel Claude Code : ligne du transcript (fil ou sous-agent), pas un rollout Codex.
+                    from agentwatch.collector import transcripts as T
+                    head, complete = T.read_call_source(cfg, c.evidence.get("source_end"), c.session_id,
+                                                        c.project_dir or c.cwd, c.call_id, key, cache)
+                else:
+                    from agentwatch.collector import rollouts as R
+                    head, complete = R.read_call_source(cfg, c.evidence.get("source_end"), key, cache)
             # * Formes d'erreur reconnues seulement (`rg:`, bloc PowerShell, exception Python, `fatal:`...). Un simple
             #   mot comme « Error » dans une ligne de code affichee par la recherche n'est pas une erreur : l'appel
             #   #1567 de la session du 2026-09-20 l'a montre.
