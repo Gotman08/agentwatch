@@ -32,7 +32,9 @@ from agentwatch.core.correlate import STATUS_OPEN, Call, SessionView
 from agentwatch.detectors import base as B
 
 RULE_ID = "A.redundant_reads"
-RULE_VERSION = "2.0"
+# * 2.1 : un outil MCP a readOnlyHint false, ou dont le nom commence par un verbe qui modifie (deploy, save, publish...),
+#   n'est plus une lecture repetee (core/intent.mcp_is_read).
+RULE_VERSION = "2.1"
 _FAILED = {S.STATUS_ERROR, S.STATUS_TIMEOUT, S.STATUS_DENIED, S.STATUS_INTERRUPTED}
 
 
