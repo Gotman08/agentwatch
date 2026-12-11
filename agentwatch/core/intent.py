@@ -45,6 +45,19 @@ READ_LIKE_OPS = {OP_READ, OP_SEARCH, OP_LIST, OP_VCS_READ, OP_MCP_READ, OP_READ_
 #   plafonnee (un serveur peut renvoyer un etat volatil ou avoir des effets non declares).
 _MCP_READ_VERBS = re.compile(r"(?i)(^|_)(get|list|read|search|find|status|show|info|quota|check|selfcheck|self_check|health|ping|"
                              r"version|whoami|query|describe|fetch|lookup|explore|diagnose|forecast|efficiency|output)(_|$)")
+_MCP_READ_WORDS = {"get", "list", "read", "search", "find", "status", "show", "info", "quota", "check", "selfcheck", "health",
+                   "ping", "version", "whoami", "query", "describe", "fetch", "lookup", "explore", "diagnose", "forecast",
+                   "efficiency", "output"}
+# ! Constate le 2026-12-11 : `sites.deploy_private_site_version`, `sites.save_site_version` (readOnlyHint false) et
+#   `publish_version` etaient des lectures a cause de leur `_version` final ; un second deploiement etait signale comme une
+#   lecture repetee. Un verbe qui modifie, place avant tout verbe de lecture, fait de l'outil une action.
+_MCP_WRITE_WORDS = {"deploy", "save", "update", "create", "delete", "submit", "run", "cancel", "set", "write", "remove", "send",
+                    "post", "put", "patch", "upload", "start", "stop", "launch", "install", "insert", "replace", "move",
+                    "rename", "edit", "modify", "apply", "push", "commit", "merge", "publish", "kill", "restart", "reset",
+                    "add", "clear", "execute", "exec", "approve", "reject", "archive", "trigger", "schedule", "assign",
+                    "invite", "revoke", "grant", "enable", "disable", "register", "toggle", "upsert", "purge", "prune",
+                    "spawn", "terminate", "abort", "restore"}
+_CAMEL_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 RUN_LIKE_OPS = {OP_RUN_TESTS, OP_BUILD, OP_RUN_SCRIPT}
 
 _READ_HEADS = {"cat", "type", "get-content", "gc", "less", "more", "nl", "head", "tail", "sed", "bat"}
@@ -995,6 +1008,30 @@ def _compound(parts: list[Intent]) -> Intent | None:
     return None
 
 
+def mcp_is_read(call: Call) -> bool:
+    """Outil MCP range parmi les lectures. readOnlyHint false (rollout Codex) : jamais. Sinon un verbe de lecture dans le nom
+    (`_MCP_READ_VERBS`), et, sans readOnlyHint, aucun verbe qui modifie avant le premier verbe de lecture du dernier segment
+    du nom : `deploy_private_site_version` est une action, `get_run_status` et `job_efficiency` des lectures.
+
+    # ? readOnlyHint true ne suffit pas : il dit l'absence d'effet, pas un etat relisible (REPL `js`, `wait_for_job`).
+    """
+    hint = call.evidence.get("read_only_hint")
+    if hint is False:
+        return False
+    tool = call.mcp_tool or ""
+    if not _MCP_READ_VERBS.search(tool):
+        return False
+    if hint is True:
+        return True
+    for word in re.split(r"[^A-Za-z0-9]+", _CAMEL_RE.sub(" ", tool.rsplit(".", 1)[-1])):
+        word = word.lower()
+        if word in _MCP_WRITE_WORDS:
+            return False
+        if word in _MCP_READ_WORDS:
+            return True
+    return True
+
+
 def derive(call: Call) -> Intent:
     """Intention d'un appel. Les outils natifs sont exacts ; le shell est traduit par liste blanche."""
     cat = call.category
@@ -1016,7 +1053,7 @@ def derive(call: Call) -> Intent:
         op = OP_EDIT if cat == S.CAT_EDIT else OP_WRITE
         return Intent(op, path_key or call.target, {}, "tool", f"{op}:{path_key or call.target}:{call.params_key}")
     if cat == S.CAT_MCP:
-        op = OP_MCP_READ if _MCP_READ_VERBS.search(call.mcp_tool or "") else OP_MCP
+        op = OP_MCP_READ if mcp_is_read(call) else OP_MCP
         return Intent(op, call.target, dict(call.params), "tool", f"{op}:{call.tool_name}:{tkey}:{call.params_key}")
     if cat == S.CAT_AGENT:
         return Intent(OP_AGENT, call.params.get("subagent_type"), {}, "tool", f"{OP_AGENT}:{call.key}")

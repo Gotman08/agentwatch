@@ -10,9 +10,10 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 
-from agentwatch import cli
+from agentwatch import CLIENT_CODEX, cli
 from agentwatch.core import intent as I
-from agentwatch.core.correlate import build_session
+from agentwatch.core import schema as S
+from agentwatch.core.correlate import Call, build_session
 from agentwatch.selftest import Synth
 
 
@@ -238,6 +239,46 @@ class CrossToolRedundancyTests(unittest.TestCase):
         v = build_session([ev], {})
         self.assertEqual(v.counts["invalid_events"], 0)
         self.assertEqual(v.markers[0].phase, "turn_end")
+
+
+
+class McpReadVerbTests(unittest.TestCase):
+    """Constate le 2026-12-11 (Codex, codex_apps) : `sites.deploy_private_site_version` et `sites.save_site_version`,
+    readOnlyHint false, etaient des lectures a cause de leur `_version` final ; un second deploiement apres une mise a jour
+    des variables d'environnement etait signale comme une lecture repetee (« reutiliser le dernier etat »)."""
+
+    @staticmethod
+    def _call(tool: str, hint: bool | None = None) -> Call:
+        c = Call(key=tool, client=CLIENT_CODEX, session_id="s", tool_name=f"mcp__srv__{tool}", category=S.CAT_MCP,
+                 mcp_server="srv", mcp_tool=tool)
+        if hint is not None:
+            c.evidence["read_only_hint"] = hint
+        return c
+
+    def test_leading_mutating_verb_or_read_only_hint_false_is_not_a_read(self) -> None:
+        for tool in ("sites.deploy_private_site_version", "sites.save_site_version", "publish_version", "edit_version",
+                     "set_status"):
+            self.assertFalse(I.mcp_is_read(self._call(tool)), tool)
+            self.assertEqual(I.derive(self._call(tool)).op, I.OP_MCP, tool)
+        self.assertFalse(I.mcp_is_read(self._call("get_status", hint=False)), "readOnlyHint false : jamais une lecture")
+
+    def test_read_tools_stay_reads(self) -> None:
+        for tool in ("job_efficiency", "get_run_status", "list_start_targets", "romeo_status", "github.get_commit_combined_status",
+                     "read_remote_file", "job_output"):
+            self.assertTrue(I.mcp_is_read(self._call(tool)), tool)
+        self.assertTrue(I.mcp_is_read(self._call("mcp_update_check", hint=True)), "readOnlyHint true : le nom suffit")
+        self.assertFalse(I.mcp_is_read(self._call("mcp_update_check")), "sans indication, update precede check : action")
+        self.assertFalse(I.mcp_is_read(self._call("js", hint=True)), "readOnlyHint true seul ne fait pas une lecture (REPL)")
+
+    def test_repeated_deploy_is_not_a_repeated_read(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            s = Synth(Path(tmp), client=CLIENT_CODEX, session_id="deploy")
+            s.session_start(); s.user_prompt()
+            args = {"project_id": "p1", "version_id": "v1"}
+            s.mcp("codex_apps", "sites.deploy_private_site_version", args, "deployment d1")
+            s.mcp("codex_apps", "sites.update_environment_variables", {"project_id": "p1", "set_values": "K=V"}, "ok")
+            s.mcp("codex_apps", "sites.deploy_private_site_version", args, "deployment d1")
+            self.assertEqual(s.findings(["redundant_reads"]), [])
 
 
 if __name__ == "__main__":

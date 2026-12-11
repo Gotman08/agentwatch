@@ -19,6 +19,11 @@ ecraser un fichier ; `build_proposals` et `render_proposals_markdown` servent la
 #   variable (branchement). Le texte n'est jamais garde : empreintes courtes seulement.
 # * Consignes : signatures MinHash des paragraphes (cle locale, contrat C4), regroupees par similarite (0,6 par defaut,
 #   estimation a +/- 0,09 pres) ; delegations : empreinte exacte de la consigne transmise.
+# ! Constate le 2026-12-11 : les rangs 2 a 4 (sur 50) etaient des instantanes JSON (snapshot_id, plan_revision differents a
+#   chaque tour) envoyes comme messages « utilisateur » par un pilote d'agents a des sessions `codex exec`, presentes comme
+#   « texte long redonne par l'utilisateur » (~970 000 tokens). Un message fait d'un objet JSON n'est plus une consigne ;
+#   le message « utilisateur » d'une session non interactive vient de l'orchestrateur, et seules ses reprises EXACTES
+#   comptent (ses quasi-doublons sont des instances d'un modele dont changent les identifiants ou les revisions).
 # * Gains (estimations) : suites et chaines = reponses du modele evitees si les etapes partent d'un bloc (fusion : le
 #   contenu reste lu) ; commandes et delegations = sortie pour ecrire le texte (longueur / 4 en bas, part de sortie de
 #   la requete emettrice en haut) ; consignes = texte redonne (longueur / 4 en haut, 0 en bas : le fichier
@@ -48,7 +53,9 @@ from agentwatch.detectors import base as B
 from agentwatch.detectors.repeated_guidance import instructions_file
 from agentwatch.reports import savings as SV
 
-SHAPES_VERSION = 1
+# * 2 : paragraphes des sessions non interactives sous le role de l'orchestrateur, avec leur empreinte exacte (`fp`) ;
+#   messages faits d'un objet JSON ecartes.
+SHAPES_VERSION = 2
 PROPOSALS_VERSION = "1.1"
 KINDS = ("call_sequence", "mcp_chain", "command", "guidance", "delegation")
 ARTIFACTS = ("skill", "mcp_tool", "script", "rule")
@@ -76,6 +83,8 @@ _SETTING_RE = re.compile(r"(?i)(?:^|_)(?:max|min|limit|offset|page|cursor|count|
                          r"language|encoding|verbose|force|recursive|results)(?:_|$)")
 _VOLATILE = {"timeout", "timeout_ms", "yield_time_ms", "max_output_tokens", "run_in_background", "description"}
 _SIG_HEX = 128          # * 32 valeurs de 16 bits (collector/rollouts.py, paragraph_signature)
+# * Origine d'un fil Codex (session_meta.source) sans utilisateur au clavier : `codex exec`, Codex appele comme serveur MCP.
+NON_INTERACTIVE_SOURCES = {"exec", "mcp"}
 _SIG_BANDS = 16         # * bandes de 2 valeurs : paires candidates, verifiees ensuite sur la signature entiere
 _BUCKET_COMPARE = 8
 
@@ -389,30 +398,52 @@ def _delegations(view: SessionView, st: dict[str, Any]) -> tuple[list[dict[str, 
     return out, max(0, len(ranked) - int(st["max_delegations"]))
 
 
+def non_interactive(view: SessionView) -> bool:
+    """Session sans utilisateur au clavier (fil Codex lance par `codex exec` ou comme serveur MCP) : ses messages
+    « utilisateur » sont ecrits par le programme qui la pilote."""
+    return any(m.phase == S.PHASE_SESSION_START and not m.agent_id and m.meta.get("session_source") in NON_INTERACTIVE_SOURCES
+               for m in view.markers)
+
+
 def _paragraphs(view: SessionView, st: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
-    """Paragraphes signes des messages de l'utilisateur (fil principal) et des consignes aux sous-agents."""
-    counts: Counter[str] = Counter()
-    chars: dict[str, int] = {}
-    role: dict[str, str] = {}
+    """Paragraphes signes des messages de l'utilisateur (fil principal) et des consignes aux sous-agents.
+
+    Un message fait d'un objet JSON (etat structure envoye par un programme) est ecarte. Dans une session non interactive,
+    le message « utilisateur » est une consigne de l'orchestrateur : son paragraphe garde son empreinte exacte (`fp`),
+    seules ses reprises exactes seront reunies."""
+    counts: Counter[tuple[str, str]] = Counter()
+    chars: dict[tuple[str, str], int] = {}
+    role: dict[tuple[str, str], str] = {}
     seen: set[str] = set()
+    program = non_interactive(view)
     for m in view.markers:
         r = m.meta.get("role")
         if m.phase != S.PHASE_MESSAGE or r not in ("user", "agent_instruction") or (r == "user" and m.agent_id):
+            continue
+        if m.meta.get("json_object"):
             continue
         mid = str(m.meta.get("message_id") or f"{m.ns}|{m.agent_id}")
         if mid in seen:
             continue
         seen.add(mid)
+        exact = program and r == "user"
+        if exact:
+            r = "agent_instruction"
         sizes = m.meta.get("paragraph_chars") or []
+        fps = m.meta.get("paragraphs") or []
         for i, sig in enumerate(m.meta.get("paragraph_sigs") or []):
             size = sizes[i] if i < len(sizes) and isinstance(sizes[i], int) else 0
             if isinstance(sig, str) and len(sig) == _SIG_HEX and size >= int(st["guidance_min_chars"]):
-                counts[sig] += 1
-                chars[sig] = size
-                role.setdefault(sig, str(r))
-    ranked = sorted(counts, key=lambda s: (counts[s] * chars[s], chars[s], s), reverse=True)
+                fp = fps[i] if exact and i < len(fps) and isinstance(fps[i], str) else ""
+                if exact and not fp:
+                    continue    # ? empreinte exacte absente : une quasi-copie d'un modele ne se distingue pas d'une reprise
+                key = (sig, fp)
+                counts[key] += 1
+                chars[key] = size
+                role.setdefault(key, str(r))
+    ranked = sorted(counts, key=lambda k: (counts[k] * chars[k], chars[k], k), reverse=True)
     kept = ranked[: int(st["max_paragraphs"])]
-    return ([{"sig": s, "chars": chars[s], "role": role[s], "n": counts[s]} for s in kept],
+    return ([{"sig": k[0], "chars": chars[k], "role": role[k], "n": counts[k], **({"fp": k[1]} if k[1] else {})} for k in kept],
             max(0, len(ranked) - len(kept)))
 
 
@@ -629,13 +660,19 @@ def _collect(shapes_iter: Iterable[dict[str, Any]], st: dict[str, Any], case_ins
                 t["seen"][k] += 1
                 if t["keys"].get(k) in (None, "?"):
                     t["keys"][k] = typ
-    roots = _cluster([e["sig"] for _m, e in paragraphs], float(st["similarity"]))
-    for (meta, e), root in zip(paragraphs, roots):
+    # * Paragraphes d'un orchestrateur (empreinte exacte `fp`) : reunis par reprise exacte seulement ; les autres par
+    #   similarite.
+    similar = [(m, e) for m, e in paragraphs if not isinstance(e.get("fp"), str)]
+    exact = [((m, e), "fp:" + e["fp"]) for m, e in paragraphs if isinstance(e.get("fp"), str)]
+    roots = _cluster([e["sig"] for _m, e in similar], float(st["similarity"]))
+    for (meta, e), root in [*zip(similar, roots), *exact]:
         a = acc(("guidance", root), "guidance", "")
         a.add(meta, e)
         role = e.get("role")
         a.extra.setdefault("roles", set()).add(role if role is None or isinstance(role, str) else str(role))
-        a.raw = min(a.raw or e["sig"], e["sig"])
+        # * Cle distincte pour une reprise exacte : le meme paragraphe peut aussi former un groupe par similarite.
+        raw = e["sig"] if isinstance(root, int) else e["sig"] + "|exact"
+        a.raw = min(a.raw or raw, raw)
     return accs, tools, len(seen)
 
 

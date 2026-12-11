@@ -50,7 +50,9 @@ from agentwatch.detectors import base as B
 from agentwatch.detectors.redundant_reads import _touches
 
 RULE_ID = "G.repeated_calls"
-RULE_VERSION = "1.2"
+# * 1.3 : un outil MCP a readOnlyHint false, ou dont le nom commence par un verbe qui modifie, compte comme une action du
+#   serveur qui explique une reprise (core/intent.mcp_is_read).
+RULE_VERSION = "1.3"
 CACHE_KEY = "repeated_calls"
 
 REASONS = ("same_response", "context_loss", "new_input", "after_change", "unavailable", "after_failure", "waiting",

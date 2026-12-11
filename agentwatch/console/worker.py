@@ -69,7 +69,9 @@ BRIEF_VALUE_BYTES = 16_384
 #   sondage limites a ce que le remede retire (signalements G, lignes MCP) ; reglages de fil appliques apres coup et
 #   totaux de fil Codex hors des bornes de session et des couloirs (duree murale, inactivite) ; tokens d'un fil Codex
 #   pagine sommes sur ses pages (`session_tokens`) ; analyse bornee coupee par appel entier, appels et erreurs hors
-#   fenetre comptes dans les totaux ; liens exacts des sous-agents de workflow et des fils spawn_agent.
+#   fenetre comptes dans les totaux ; liens exacts des sous-agents de workflow et des fils spawn_agent ; signalements
+#   D (suites par tour, motif et plage choisis), E (rattachement par nom), A et G (outils MCP qui modifient) et formes
+#   de session (consignes d'orchestrateur, messages JSON ecartes) recalcules.
 WORKER_VERSION = 7
 # * Boucle d'analyse sans session en attente : seul un reveil apporte du travail ; ce tour n'est qu'un filet (au repos,
 #   chaque tour coute une requete et une connexion, quatre fois par seconde avec deux boucles a 0,5 s).

@@ -191,6 +191,18 @@ def paragraph_signature(norm: str, sig: tuple[bytes, list[tuple[int, int]]]) -> 
     return "".join(f"{min(col) & 0xFFFF:04x}" for col in zip(*rows))
 
 
+def is_json_object(text: str) -> bool:
+    """Message fait d'un seul objet JSON : un etat structure envoye par un programme (pilote d'agents, `codex exec`),
+    pas une consigne ecrite. Seul le resultat est garde (un drapeau), jamais le texte."""
+    t = text.strip() if isinstance(text, str) else ""
+    if not (t.startswith("{") and t.endswith("}")):
+        return False
+    try:
+        return isinstance(json.loads(t), dict)
+    except ValueError:
+        return False
+
+
 def signature_similarity(s1: str, s2: str) -> float:
     """Part des valeurs egales entre deux signatures : estimation de la similarite de Jaccard des mots."""
     n = len(s1) // 4
@@ -791,6 +803,8 @@ def _page_of(p: dict[str, Any], page: str, ordinal: Any) -> dict[str, Any]:
 
 def _meta_from_payload(p: dict[str, Any], tid: str | None, page: str | None = None, ordinal: Any = None) -> dict[str, Any]:
     src = p.get("source")
+    # * Origine du fil en clair (`exec` : `codex exec`, non interactif ; `vscode`, `cli`...) ; un sous-agent porte un objet.
+    session_source = src if isinstance(src, str) and not src.startswith("{") else None
     spawn: dict[str, Any] = {}
     if isinstance(src, str) and src.startswith("{"):
         try:
@@ -812,6 +826,7 @@ def _meta_from_payload(p: dict[str, Any], tid: str | None, page: str | None = No
             "cwd": clean_path(p.get("cwd")), "cli_version": p.get("cli_version") if isinstance(p.get("cli_version"), str) else None,
             "originator": p.get("originator") if isinstance(p.get("originator"), str) else None,
             "thread_source": p.get("thread_source") if isinstance(p.get("thread_source"), str) else None,
+            "session_source": session_source[:40] if session_source else None,
             "started": p.get("timestamp") if isinstance(p.get("timestamp"), str) else None}
     if page:
         # * Une page continue un fil : l'historique rejoue d'un fil fourche est en tete de son PREMIER fichier.
@@ -1157,7 +1172,7 @@ class RolloutReader:
         if isinstance(m.get("fork"), dict):
             m["fork"]["burst_ns"] = ns     # * le bloc rejoue du parent suit immediatement ce session_meta
         self.st["cwd"] = self.st.get("cwd") or m.get("cwd")
-        info = {k: m.get(k) for k in ("cli_version", "originator", "thread_source")}
+        info = {k: m.get(k) for k in ("cli_version", "originator", "thread_source", "session_source")}
         if isinstance(m.get("page"), dict):
             # * Page : le fil continue (meme contexte, meme agent) ; ni debut de session ni nouveau debut de sous-agent,
             #   qui compteraient une epoque de contexte ou une reprise de plus.
@@ -1424,6 +1439,8 @@ class RolloutReader:
                 **{k: v for k, v in extra.items() if v is not None}}
         if with_sig and any(sigs):
             meta["paragraph_sigs"] = sigs
+        if with_sig and is_json_object(text):
+            meta["json_object"] = True
         if role == "assistant" and text:
             meta["declared"] = declared_intents(text)
         return meta
