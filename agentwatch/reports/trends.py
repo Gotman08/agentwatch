@@ -163,6 +163,9 @@ def _collect_sessions(store: EventStore, cfg: dict[str, Any], client: str | None
         session_usage = session_totals(view)
         # * Cle de motif calculee UNE fois par signalement : l'agregation, les groupes et le tableau par session la relisent.
         keys = [pattern_key(f) for f in findings]
+        # * Seuls les appels cites par un signalement sont relus ensuite (couts des motifs et de l'union) : garder tous
+        #   les appels de toutes les sessions de la fenetre coutait ~2,5 Ko par appel jusqu'a la fin (+80 Mo sur 30 jours).
+        referenced = {key for f in findings for key in f.calls}
         rows.append({
             "client": c, "session_key": skey, "session_id": view.session_id or skey,
             "project_dir": view.project_dir, "project_key": _project_key(view.project_dir, case_insensitive),
@@ -170,7 +173,7 @@ def _collect_sessions(store: EventStore, cfg: dict[str, Any], client: str | None
             "calls": len(view.calls), "errors": sum(1 for x in view.calls if x.status in _ERRORS),
             "findings": findings, "pattern_keys": keys, "shapes": session_shapes(view, cfg),
             "mcp_servers": mcp_servers_of(view.calls),
-            "call_index": {c.key: c for c in view.calls}, "savings_union": savings_union,
+            "call_index": {c.key: c for c in view.calls if c.key in referenced}, "savings_union": savings_union,
             "tokens": session_usage["all_tokens"] if session_usage else None,
         })
     rows.sort(key=lambda r: r["last_ns"], reverse=True)
