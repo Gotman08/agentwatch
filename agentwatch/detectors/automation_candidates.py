@@ -15,11 +15,18 @@ ni execute.
 #   chaque fois (node_repl.js, unreal_editor_py), classes "mecaniques" parce que les NOMS des parametres ne
 #   changeaient pas. La coordination n'entre plus dans les sequences, et un parametre de contenu qui varie
 #   fait de l'etape une etape de jugement.
+# ! v1.3, constate sur des sessions Claude Code reelles (2026-12-11) : les 12 motifs « toutes mecaniques » de 13 sessions
+#   etaient des `grep -n motif f` suivis de `sed -n 700,790p f`, plages lues dans le resultat du grep, ou des suites
+#   a cheval sur deux tours (fin d'un tour, debut du suivant apres un nouveau message). Le motif d'une recherche et la
+#   plage d'une lecture sont choisis par le modele : jugement. Une cible prise parmi plusieurs chemins rendus par une
+#   etape precedente aussi. Les suites sont cherchees dans un meme tour seulement.
 """
 
 from __future__ import annotations
 
+import json
 import os
+import re
 from collections import defaultdict
 from typing import Any
 
@@ -28,7 +35,7 @@ from agentwatch.core.correlate import Call, SessionView
 from agentwatch.detectors import base as B
 
 RULE_ID = "D.automation_candidates"
-RULE_VERSION = "1.2"
+RULE_VERSION = "1.3"
 # * Coordination (messages et attentes entre agents, plan, questions) : pas une etape de travail a scripter.
 _COORDINATION_PREFIXES = ("collaboration.",)
 _COORDINATION_TOOLS = {"wait", "clock.sleep", "request_user_input_async", "update_plan", "write_stdin", "TodoWrite",
@@ -41,6 +48,15 @@ TARGET_PARAMS = {"path", "file_path", "filePath", "file", "files", "paths", "dir
                  "login", "shell", "run_in_background", "description"}
 DERIVED_PARAMS = {"command", "shell_kind", "shell_heads", "shell_paths", "patch_paths", "patch_chars", "patch_fp",
                   "content_chars", "content_fp", "new_chars", "new_fp", "old_chars", "old_fp", "_input_type", "_dropped"}
+# * Parametres de TARGET_PARAMS que le modele choisit pourtant a chaque recherche ou lecture : le motif d'une recherche
+#   (Grep) et la plage lue (Read). Pour un listage (Glob), `pattern` designe la cible et reste substitue.
+_CHOSEN_PARAMS: dict[str, tuple[str, ...]] = {S.CAT_SEARCH: ("pattern",), S.CAT_READ: ("offset", "limit", "pages")}
+# * Operations shell dont les parametres hors chemins (motif, options, plage, filtres du tube) sont choisis par le modele.
+_SHELL_CHOSEN_OPS = {"read": "plage de lignes (ou filtre de sortie) differente a chaque occurrence : choisie par le modele, "
+                             "souvent d'apres le resultat precedent",
+                     "search": "motif de recherche (ou ses options) different a chaque occurrence : compose par le modele",
+                     "read_multi": "lectures composees differentes a chaque occurrence (motifs, plages) : choisies par le modele"}
+_PART_RE = re.compile(r"^([a-z_]+):(.*?):(\{.*\})$", re.S)
 
 
 def is_coordination(c: Call) -> bool:
@@ -48,19 +64,76 @@ def is_coordination(c: Call) -> bool:
     return name.startswith(_COORDINATION_PREFIXES) or name in _COORDINATION_TOOLS or c.category == S.CAT_AGENT
 
 
+def _param_value(c: Call, k: str) -> str:
+    return json.dumps(c.params.get(k, (c.params.get("_fp") or {}).get(k)), sort_keys=True, default=str)
+
+
 def _varying_content(col: list[Call]) -> list[str]:
     """Parametres de contenu (en clair ou en empreinte) dont la valeur change d'une occurrence a l'autre."""
-    import json as _json
     keys: set[str] = set()
     for c in col:
         keys |= {k for k in c.params if k not in TARGET_PARAMS and k not in DERIVED_PARAMS and k != "_fp"}
         keys |= {k for k in (c.params.get("_fp") or {}) if k not in TARGET_PARAMS}
-    out = []
-    for k in sorted(keys):
-        vals = {_json.dumps(c.params.get(k, (c.params.get("_fp") or {}).get(k)), sort_keys=True, default=str) for c in col}
-        if len(vals) > 1:
-            out.append(k)
-    return out
+    return [k for k in sorted(keys) if len({_param_value(c, k) for c in col}) > 1]
+
+
+def _varying_choice(col: list[Call]) -> list[str]:
+    """Motif de recherche ou plage de lecture (outils natifs) qui change d'une occurrence a l'autre."""
+    return [k for k in _CHOSEN_PARAMS.get(col[0].category, ()) if len({_param_value(c, k) for c in col}) > 1]
+
+
+def _without_paths(params: Any) -> Any:
+    return {k: v for k, v in params.items() if k != "extra_paths"} if isinstance(params, dict) else params
+
+
+def _part_choice(key: Any) -> list[Any]:
+    """Partie d'une lecture composee (`read_multi`) sans sa cible : operation, et pour une lecture ou une recherche ses
+    parametres hors chemins. Un listage garde son operation seule (son motif designe la cible)."""
+    m = _PART_RE.match(str(key))
+    if not m:
+        return [str(key)]
+    if m.group(1) not in ("read", "search"):
+        return [m.group(1)]
+    try:
+        params = json.loads(m.group(3))
+    except ValueError:
+        return [m.group(1), m.group(3)]
+    return [m.group(1), _without_paths(params)]
+
+
+def shell_choice(c: Call) -> str:
+    """Ce que le modele choisit dans une commande shell reconnue de lecture ou de recherche, cible exclue : motif,
+    options, plage lue, filtres du tube. Deux occurrences qui ne different que par leurs chemins ont le meme choix."""
+    params = c.op_params or {}
+    if c.op == "read_multi":
+        parts = sorted((_part_choice(p) for p in params.get("parts") or []), key=lambda p: json.dumps(p, sort_keys=True, default=str))
+        return json.dumps(parts, sort_keys=True, default=str)
+    return json.dumps(_without_paths(params), sort_keys=True, default=str)
+
+
+def _path_of(c: Call) -> str:
+    if c.category == S.CAT_SHELL:
+        return str(c.op_target or "")
+    return (c.target_key or "")[len("path:"):].split("::", 1)[-1]
+
+
+def _chosen_from_result(occ: list[list[Call]], pos: int, case_insensitive: bool) -> tuple[int, int] | None:
+    """(etape, nombre de chemins) si, dans une occurrence, la cible de l'etape `pos` figure parmi PLUSIEURS chemins
+    rendus par une etape precedente (resultat de Glob/Grep) : le modele a lu ce resultat pour choisir sa cible.
+
+    # ? Seuls les chemins des resultats sont conserves : une plage ou un numero de ligne lu dans un resultat ne se
+    #   verifie pas ainsi (voir `shell_choice` et `_varying_choice`).
+    """
+    for o in occ:
+        path = _path_of(o[pos])
+        if not path:
+            continue
+        path = path.lower() if case_insensitive else path
+        for j in range(pos):
+            listed = o[j].result_paths or []
+            if len(listed) > 1 and path in {(p.lower() if case_insensitive else p) for p in listed}:
+                return j + 1, len(listed)
+    return None
 
 
 def call_shape(c: Call) -> str:
@@ -108,14 +181,31 @@ def non_overlapping(positions: list[int], n: int) -> list[int]:
     return kept
 
 
-def _mine(seq: list[Call], n_min: int, n_max: int, min_occ: int) -> list[tuple[tuple[str, ...], list[list[Call]]]]:
-    shapes = [call_shape(c) for c in seq]
+def turn_segments(seq: list[Call]) -> list[list[Call]]:
+    """Appels d'un agent coupes a chaque changement de tour : une suite ne relie jamais la fin d'un tour au debut du
+    suivant (un nouveau message, souvent des minutes plus tard, les separe ; l'aller-retour n'est pas evitable)."""
+    segments: list[list[Call]] = []
+    for c in seq:
+        if segments and segments[-1][-1].turn_index == c.turn_index:
+            segments[-1].append(c)
+        else:
+            segments.append([c])
+    return segments
+
+
+def _mine(segments: list[list[Call]], n_min: int, n_max: int, min_occ: int) -> list[tuple[tuple[str, ...], list[list[Call]]]]:
+    """Motifs repetes, cherches a l'interieur de chaque segment (un tour d'un agent) ; occurrences de tous les segments
+    reunies, dans l'ordre."""
+    shaped = [(seg, [call_shape(c) for c in seg]) for seg in segments]
     found: list[tuple[tuple[str, ...], list[list[Call]]]] = []
     for n in range(n_min, n_max + 1):
-        for gram, positions in ngram_index(shapes, n).items():
-            if len(set(gram)) < 2:
-                continue  # * repetition d'un seul appel : domaine des detecteurs A/C
-            occ = [seq[p:p + n] for p in non_overlapping(positions, n)]
+        by_gram: dict[tuple[str, ...], list[list[Call]]] = defaultdict(list)
+        for seg, shapes in shaped:
+            for gram, positions in ngram_index(shapes, n).items():
+                if len(set(gram)) < 2:
+                    continue  # * repetition d'un seul appel : domaine des detecteurs A/C
+                by_gram[gram].extend(seg[p:p + n] for p in non_overlapping(positions, n))
+        for gram, occ in by_gram.items():
             if len(occ) >= min_occ:
                 found.append((gram, occ))
     # * Motifs fermes : on retire un motif inclus dans un motif plus long de meme frequence.
@@ -154,7 +244,7 @@ def _is_dev_cycle(steps: list[dict[str, Any]]) -> bool:
     return bool(edits) and any(s["category"] in _READ_RUN_CATS for s in steps)
 
 
-def _analyse(gram: tuple[str, ...], occ: list[list[Call]]) -> dict[str, Any]:
+def _analyse(gram: tuple[str, ...], occ: list[list[Call]], case_insensitive: bool = False) -> dict[str, Any]:
     steps: list[dict[str, Any]] = []
     judgment = 0
     for pos in range(len(gram)):
@@ -184,6 +274,8 @@ def _analyse(gram: tuple[str, ...], occ: list[list[Call]]) -> dict[str, Any]:
                 kind, reason = "judgment", "script en ligne different a chaque occurrence : contenu compose"
             elif normalized and len({c.op for c in col}) == 1:
                 reason = "meme operation normalisee, cible ou parametres substitues"
+                if first.op in _SHELL_CHOSEN_OPS and len({shell_choice(c) for c in col}) > 1:
+                    kind, reason = "judgment", _SHELL_CHOSEN_OPS[first.op]
             elif len(heads) > 1:
                 kind, reason = "judgment", "commande de structure variable"
             elif any(c.op == "unknown" for c in col):
@@ -193,9 +285,21 @@ def _analyse(gram: tuple[str, ...], occ: list[list[Call]]) -> dict[str, Any]:
             else:
                 reason = "meme commande, chemins substitues"
         if kind == "mechanical" and first.category not in (S.CAT_EDIT, S.CAT_WRITE, S.CAT_SHELL):
+            chosen = _varying_choice(col)
             content = _varying_content(col)
-            if content:
+            if chosen:
+                kind, reason = "judgment", (
+                    f"motif de recherche different a chaque occurrence ({', '.join(chosen)}) : compose par le modele"
+                    if first.category == S.CAT_SEARCH else
+                    f"plage lue differente a chaque occurrence ({', '.join(chosen)}) : choisie par le modele, souvent "
+                    "d'apres le resultat precedent")
+            elif content:
                 kind, reason = "judgment", f"contenu compose par le modele a chaque occurrence ({', '.join(content[:4])})"
+        if kind == "mechanical" and pos > 0:
+            picked = _chosen_from_result(occ, pos, case_insensitive)
+            if picked is not None:
+                kind, reason = "judgment", (f"cible choisie parmi les {picked[1]} chemins rendus par l'etape {picked[0]} : "
+                                            "le modele lit ce resultat pour decider")
         if len(statuses) > 1:
             kind, reason = "judgment", reason + " ; statut variable selon l'occurrence (branchement)"
         if kind == "judgment":
@@ -217,6 +321,7 @@ def detect(view: SessionView, cfg: dict[str, Any]) -> list[B.Finding]:
     findings: list[B.Finding] = []
     by_agent: dict[str, list[Call]] = defaultdict(list)
     gap_threshold = int(cfg.get("detectors", {}).get("batchable", {}).get("same_response_gap_ms", 2000))
+    case_insensitive = bool(cfg.get("case_insensitive_paths", False))
     for c in view.calls[-max_calls:]:
         if not is_coordination(c):
             by_agent[c.agent_key].append(c)
@@ -224,10 +329,10 @@ def detect(view: SessionView, cfg: dict[str, Any]) -> list[B.Finding]:
         # ! Les filtres s'appliquent AVANT la coupe aux `_TOP_PATTERNS` premiers motifs : couper d'abord laissait des
         #   motifs signalables hors du lot quand les plus frequents etaient tous ecartes.
         kept = 0
-        for gram, occ in _mine(seq, n_min, n_max, min_occ):
+        for gram, occ in _mine(turn_segments(seq), n_min, n_max, min_occ):
             if kept >= _TOP_PATTERNS:
                 break
-            info = _analyse(gram, occ)
+            info = _analyse(gram, occ, case_insensitive)
             n = len(occ)
             if info["judgment_steps"] >= len(info["steps"]):
                 continue  # * aucune etape mecanique : rien a automatiser, on ne signale pas
