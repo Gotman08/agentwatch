@@ -1825,8 +1825,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_sessions)
 
     s = sub.add_parser("report", help="analyser une session et produire un rapport")
-    s.add_argument("--session", help="identifiant (complet ou prefixe) ou cle de dossier")
-    s.add_argument("--latest", action="store_true", help="derniere session enregistree (filtre --client possible)")
+    who = s.add_mutually_exclusive_group()      # * les deux ensemble : --session etait ignore sans un mot
+    who.add_argument("--session", help="identifiant (complet ou prefixe) ou cle de dossier")
+    who.add_argument("--latest", action="store_true", help="derniere session enregistree (filtre --client possible)")
     s.add_argument("--client", choices=SUPPORTED_CLIENTS)
     s.add_argument("--format", default="auto", choices=("auto", "markdown", "json", "json-refs", "rich", "html", "svg"),
                    help="auto = rich si disponible en terminal, sinon markdown ; json = 1.2, json-refs = 2.0 partage ; html/svg = Rich exporte")
@@ -1917,8 +1918,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_trends)
 
     s = sub.add_parser("import-transcripts", help="lire les transcripts Claude Code : appels, tokens, sous-agents (lecture seule)")
-    s.add_argument("--session", help="relire entierement cette session deja connue (identifiant, prefixe ou cle)")
-    s.add_argument("--latest", action="store_true", help="relire entierement la derniere session claude-code enregistree")
+    who = s.add_mutually_exclusive_group()
+    who.add_argument("--session", help="relire entierement cette session deja connue (identifiant, prefixe ou cle)")
+    who.add_argument("--latest", action="store_true", help="relire entierement la derniere session claude-code enregistree")
     s.add_argument("--all", action="store_true", help="tous les transcripts du disque, incremental (sessions sans hooks comprises)")
     s.set_defaults(func=cmd_import_transcripts)
 
@@ -2032,6 +2034,18 @@ def _stdout_pipe_closed(exc: BaseException) -> bool:
     return True
 
 
+def _flush_stdout() -> None:
+    """Vide stdout dans main : un tube ferme par son lecteur (`report --latest | head -1`) se voit ici et se tait, au
+    lieu de « Exception ignored ... BrokenPipeError » et du code 120 a l'arret de l'interpreteur."""
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.flush()
+    except (OSError, ValueError) as exc:
+        if not _stdout_pipe_closed(exc):
+            raise
+
+
 def main(argv: list[str] | None = None) -> int:
     _configure_stdout()
     parser = build_parser()
@@ -2041,8 +2055,14 @@ def main(argv: list[str] | None = None) -> int:
         args = parser.parse_args([*(argv if argv is not None else sys.argv[1:]), "start"])
     set_hint_home(getattr(args, "home", None))      # * commandes conseillees : meme dossier que celle-ci
     try:
-        return int(args.func(args) or 0)
+        code = int(args.func(args) or 0)
+        _flush_stdout()
+        return code
     except SystemExit:
+        try:
+            _flush_stdout()
+        except Exception:  # noqa: BLE001 - le message d'arret passe avant un echec d'ecriture de la sortie
+            pass
         raise
     except KeyboardInterrupt:
         return 130
