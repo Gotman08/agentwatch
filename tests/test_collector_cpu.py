@@ -250,7 +250,8 @@ SECRETS = [
     "access_token=ya29.abcdefgh", "Refresh-Token=1//abcdefgh", "auth_token=abcdefgh", "authorization=Basic_abcdef",
     "https://x.storage.googleapis.com/o?x-goog-signature=abcdef0123456789&x-goog-credential=svc%40p.iam",
     "https://s3.amazonaws.com/b?X-Amz-Credential=AKIDEXAMPLE%2F2026&X-Amz-Signature=fe5f80f77d5f",
-    "https://cdn.example.net/a?Signature=abcdefgh123&Key-Pair-Id=K2JCJMDEHXQW5F", "https://acct.blob.core.windows.net/c?sig=abc%2Bdef%3D",
+    "https://cdn.example.net/a?Signature=abcdefgh123&Key-Pair-Id=K2JCJMDEHXQW5F",
+    "https://acct.blob.core.windows.net/c?sig=abc%2Bdef%3D",
     "AKIAABCDEFGHIJKLMNOP", "asiaABCDEFGHIJKLMNOP", "ghp_" + "a" * 36, "GHO_" + "B" * 30, "ghs_" + "c1" * 12,
     "github_pat_" + "a" * 30, "sk-ant-" + "a" * 20, "SK-proj-" + "Z" * 20, "sk-" + "x" * 16, "xoxb-1234567890-abc",
     "eyJhbGciOiJI.eyJzdWIiOiIx.SflKxwRJSMeKKF2QT4", "AIza" + "a" * 35, "https://user:pa55word@host.example/x",
@@ -557,7 +558,8 @@ class InstalledElsewhereTests(unittest.TestCase):
         self._meta(python=str(Path(self.tmp.name) / "nope" / "python"), hook_entry=str(Path(self.tmp.name) / "x.py"),
                    config_path=str(Path(self.tmp.name) / "settings.json"), home=str(other))
         self.assertEqual(H.check_collection(self.home, self.cfg), [])
-        self.assertIn("autre dossier de donnees", H.installed_elsewhere(self.home, H.read_install_meta(self.home, "claude-code") or {}) or "")
+        meta = H.read_install_meta(self.home, "claude-code") or {}
+        self.assertIn("autre dossier de donnees", H.installed_elsewhere(self.home, meta) or "")
 
     def test_hooks_installed_here_are_still_checked(self) -> None:
         self._meta(python=str(Path(self.tmp.name) / "nope" / "python"), config_path=str(Path(self.tmp.name) / "settings.json"),
