@@ -52,7 +52,30 @@ _SECRET_RE = re.compile(
     r"|(?<=://)(?P<userinfo>[^/\s:@]+:[^/\s@]+)(?=@)",
     re.S | re.I,
 )
+# * Condition NECESSAIRE pour que _SECRET_RE trouve quelque chose dans un texte ASCII (passe avant le motif, qui
+#   coutait le plus cher de la collecte : 99 % des chaines n'ont aucun de ces ancrages). Chaque alternative du motif
+#   contient l'un d'eux, en minuscules (re.I) : `_SECRET_ANCHORS` pour pem, bearer et les jetons, `_KV_ANCHORS` plus
+#   ':' ou '=' pour cle=valeur, '://' et '@' pour l'identifiant d'URL. A tenir a jour avec _SECRET_RE (test :
+#   tests/test_collector_cpu.py). Un texte non ASCII va toujours au motif : re.I y replie U+017F, U+212A, etc.
+_SECRET_ANCHORS = ("-----begin", "bearer", "akia", "asia", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
+                   "sk-", "xox", "eyj", "aiza")
+_KV_ANCHORS = ("key", "secret", "token", "pass", "pwd", "auth", "credential", "sig")
 _ABS_PATH_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|/home/|/Users/|~[\\/])")
+
+
+def _may_hold_secret(text: str) -> bool:
+    """Faux seulement si _SECRET_RE ne peut rien trouver dans `text` (voir _SECRET_ANCHORS)."""
+    if not text.isascii():
+        return True
+    low = text.lower()
+    for a in _SECRET_ANCHORS:
+        if a in low:
+            return True
+    if "=" in text or ":" in text:
+        for a in _KV_ANCHORS:
+            if a in low:
+                return True
+    return "://" in text and "@" in text
 
 
 def sha256_hex(data: bytes) -> str:
@@ -174,7 +197,7 @@ def short_fingerprint(key: bytes, value: str) -> str:
 
 def mask_secrets(text: str, key: bytes) -> str:
     """Remplace les secrets reconnus par <secret:xxxxxxxxxx> (empreinte HMAC courte)."""
-    if not text:
+    if not text or not _may_hold_secret(text):
         return text
 
     def _repl(m: re.Match[str]) -> str:

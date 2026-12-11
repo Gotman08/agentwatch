@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import random
 import tempfile
 import unicodedata
 import unittest
@@ -15,6 +16,7 @@ from pathlib import Path
 from unittest import mock
 
 from agentwatch.collector import daemon as D
+from agentwatch.collector import privacy as P
 from agentwatch.collector import rollouts as R
 from agentwatch.collector.store import EventStore
 from agentwatch.config import load_config
@@ -165,6 +167,132 @@ class RolloutStateSaveTests(unittest.TestCase):
         with mock.patch.object(R, "import_changed_rollouts", wraps=R.import_changed_rollouts) as icr:
             col.run_once()
         self.assertTrue(icr.call_args.kwargs.get("reuse_state"))
+
+
+def _segments(seq: list, limit: int = 20_000) -> list[list[str]]:
+    """Chemins possibles d'un motif sre : pour chacun, les morceaux de texte litteral (en minuscules) qu'une
+    correspondance contient forcement, chacun d'un seul tenant. Un element non litteral coupe le morceau en cours."""
+    try:
+        from re import _constants as C
+    except ImportError:  # pragma: no cover - Python < 3.11
+        import sre_constants as C  # type: ignore[no-redef]
+    paths: list[list[str]] = [[""]]
+
+    def cut(ps: list[list[str]]) -> list[list[str]]:
+        return [p if p[-1] == "" else p + [""] for p in ps]
+
+    def walk(items: list, ps: list[list[str]]) -> list[list[str]]:
+        for op, av in items:
+            if op is C.LITERAL:
+                ps = [p[:-1] + [p[-1] + chr(av).lower()] for p in ps]
+            elif op is C.IN:
+                chars = set()
+                for iop, iav in av:
+                    if iop is C.LITERAL:
+                        chars.add(chr(iav).lower())
+                    elif iop is C.RANGE and iav[1] - iav[0] < 8:
+                        chars.update(chr(c).lower() for c in range(iav[0], iav[1] + 1))
+                    else:
+                        chars = set()
+                        break
+                ps = [p[:-1] + [p[-1] + c] for p in ps for c in sorted(chars)] if 0 < len(chars) <= 8 else cut(ps)
+            elif op is C.SUBPATTERN:
+                ps = walk(list(av[3]), ps)
+            elif op is C.BRANCH:
+                ps = [q for alt in av[1] for q in walk(list(alt), ps)]
+            elif op in (C.MAX_REPEAT, C.MIN_REPEAT):
+                lo, hi, sub = av
+                if lo == 0 and hi == 1:
+                    ps = ps + walk(list(sub), ps)
+                elif lo >= 1:
+                    ps = cut(walk(list(sub), ps))
+                else:
+                    ps = cut(ps)
+            elif op is C.ASSERT:
+                ps = cut(walk(list(av[1]), cut(ps)))   # * texte voisin exige (lookahead, lookbehind)
+            elif op in (C.ASSERT_NOT, C.AT):
+                pass                                   # * largeur nulle : le morceau continue
+            else:
+                ps = cut(ps)
+            if len(ps) > limit:
+                raise AssertionError("motif trop combinatoire pour ce test")
+        return ps
+
+    return walk(seq, paths)
+
+
+def _secret_reference(text: str, key: bytes) -> str:
+    """mask_secrets sans le filtre : le motif applique a toutes les chaines."""
+    with mock.patch.object(P, "_may_hold_secret", return_value=True):
+        return P.mask_secrets(text, key)
+
+
+KEY = b"k" * 32
+SECRETS = [
+    "-----BEGIN RSA PRIVATE KEY-----\nMIIEabc\n-----END RSA PRIVATE KEY-----",
+    "-----begin private key-----\nabc\n-----end private key-----",
+    "Authorization: Bearer abcdefghijklmnop1234",
+    "BEARER abcdefghijklmnop1234",
+    "api_key=abcdef123456", "API-KEY: 'abcdefgh1234'", "apikey = zzzzzzzzzz", "password=hunter2hunter2",
+    "Passwd: s3cr3t!!", "PWD=abcdefgh", "client_secret: zzzzzzzz", "Private-Key=abcdefabcdef", "token: abcdef123",
+    "access_token=ya29.abcdefgh", "Refresh-Token=1//abcdefgh", "auth_token=abcdefgh", "authorization=Basic_abcdef",
+    "https://x.storage.googleapis.com/o?x-goog-signature=abcdef0123456789&x-goog-credential=svc%40p.iam",
+    "https://s3.amazonaws.com/b?X-Amz-Credential=AKIDEXAMPLE%2F2026&X-Amz-Signature=fe5f80f77d5f",
+    "https://cdn.example.net/a?Signature=abcdefgh123&Key-Pair-Id=K2JCJMDEHXQW5F", "https://acct.blob.core.windows.net/c?sig=abc%2Bdef%3D",
+    "AKIAABCDEFGHIJKLMNOP", "asiaABCDEFGHIJKLMNOP", "ghp_" + "a" * 36, "GHO_" + "B" * 30, "ghs_" + "c1" * 12,
+    "github_pat_" + "a" * 30, "sk-ant-" + "a" * 20, "SK-proj-" + "Z" * 20, "sk-" + "x" * 16, "xoxb-1234567890-abc",
+    "eyJhbGciOiJI.eyJzdWIiOiIx.SflKxwRJSMeKKF2QT4", "AIza" + "a" * 35, "https://user:pa55word@host.example/x",
+    "git clone https://oauth2:glpat-abcdefgh@gitlab.example/x.git",
+    "ſecret=abcdefgh",                       # * U+017F : re.I le replie sur s
+    "api_\u212aey=abcdef123456",            # * U+212A (signe kelvin) : replie sur k
+    "mot de passe : password=élan-du-matin",
+]
+CLEAN = ["Get-Content Source/a.cpp -TotalCount 40", "C:\\Users\\x\\proj\\build.ps1", "git status --short",
+         "rien a signaler", "{\"cmd\": \"ls -la\", \"cwd\": \"/home/x\"}", "ratio: 0.5", "https://example.com/a/b",
+         "x = 1 + 2", "keyboard layout", "ghost_town", "task-runner", "the monkey sat", "ébauche du plan"]
+
+
+class SecretPrefilterTests(unittest.TestCase):
+    """Le filtre ecarte avant le motif les chaines qui ne peuvent contenir aucun secret : meme resultat qu'avant."""
+
+    def test_every_alternative_of_the_pattern_needs_one_of_the_anchors(self) -> None:
+        try:
+            from re import _parser as sre_parse
+        except ImportError:  # pragma: no cover - Python < 3.11
+            import sre_parse  # type: ignore[no-redef]
+        tree = sre_parse.parse(P._SECRET_RE.pattern, P._SECRET_RE.flags)
+        paths = _segments(list(tree))
+        self.assertGreater(len(paths), 100)
+        for segs in paths:
+            hit = (any(a in seg for seg in segs for a in P._SECRET_ANCHORS)
+                   or (any(a in seg for seg in segs for a in P._KV_ANCHORS) and any(":" in seg or "=" in seg for seg in segs))
+                   or (any("://" in seg for seg in segs) and any("@" in seg for seg in segs)))
+            self.assertTrue(hit, f"alternative sans ancrage du filtre : {segs}")
+
+    def test_real_secret_forms_are_still_masked(self) -> None:
+        for s in SECRETS:
+            masked = P.mask_secrets(s, KEY)
+            self.assertIn("<secret:", masked, s)
+            self.assertEqual(masked, _secret_reference(s, KEY), s)
+
+    def test_strings_without_anchor_skip_the_pattern_unchanged(self) -> None:
+        for s in CLEAN:
+            self.assertEqual(P.mask_secrets(s, KEY), _secret_reference(s, KEY), s)
+        with mock.patch.object(P, "_SECRET_RE") as rx:
+            self.assertEqual(P.mask_secrets("git status --short", KEY), "git status --short")
+            rx.sub.assert_not_called()
+
+    def test_random_strings_give_the_same_output_as_the_pattern_alone(self) -> None:
+        rnd = random.Random(20261211)
+        parts = ["api", "Key", "_", "-", "=", ":", " ", "token", "Bearer", "bearer ", "sig", "://", "@", "ghp_", "gHs_",
+                 "sk-", "xoxp-", "eyJ", ".", "AKIA", "aIzA", "pass", "PWD", "auth", "-----BEGIN ", "PRIVATE KEY-----",
+                 "-----END ", "'", '"', "/", "ſ", "K", "é", "\n", "x", "Z9", "abcdefgh", "0123456789ABCDEF"]
+        texts = ["".join(rnd.choice(parts) for _ in range(rnd.randint(1, 14))) for _ in range(4000)]
+        with mock.patch.object(P, "_may_hold_secret", return_value=True):
+            expected = [P.mask_secrets(s, KEY) for s in texts]
+        for s, want in zip(texts, expected):
+            self.assertEqual(P.mask_secrets(s, KEY), want, repr(s))
+        self.assertGreater(sum(want != s for s, want in zip(texts, expected)), 100)     # * des secrets dans le lot
 
 
 if __name__ == "__main__":
