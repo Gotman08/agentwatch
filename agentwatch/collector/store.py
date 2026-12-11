@@ -362,7 +362,7 @@ class EventStore:
                             continue
                         seen.add(ev.get("event_id"))
                         lines.append(line)
-                        SI.add(times, ev.get("received_time_ns"), event_origin(ev))
+                        SI.add_event(times, ev)
             except OSError:
                 return 0    # ? segment illisible : on ne fusionne pas plutot que de perdre des evenements
         name = f"segment-{time.time_ns():020d}-{os.getpid()}{suffix}.jsonl"
@@ -459,7 +459,7 @@ class EventStore:
             lines.append(json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
             kept.append(f)
             if isinstance(obj, dict):
-                SI.add(times, obj.get("received_time_ns"), event_origin(obj))
+                SI.add_event(times, obj)
         if not lines:
             return 0
         data = b"\n".join(lines) + b"\n"

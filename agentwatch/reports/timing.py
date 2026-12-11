@@ -384,7 +384,8 @@ def _base(view: SessionView) -> dict[str, Any]:
                 items[agent].append((r["start_ns"], r["end_ns"], MODEL, len(refs) - 1))
                 bound(agent, r["start_ns"], r["end_ns"])
     for m in view.markers:
-        if m.timed and m.ns and m.phase != S.PHASE_USAGE and clip(m.ns, m.ns):
+        # * Reglages de fil appliques apres coup (`S.dates_activity`) : ni debut ni fin d'un couloir.
+        if m.timed and m.ns and m.phase != S.PHASE_USAGE and S.dates_activity(m.phase, m.meta) and clip(m.ns, m.ns):
             bound(_agent(m.agent_id), m.ns, m.ns)
     turns: dict[str, list[tuple[int, int]]] = {}
     marks = _turn_marks(view)

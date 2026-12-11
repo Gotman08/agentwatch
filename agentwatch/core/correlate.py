@@ -367,8 +367,9 @@ def build_session(events: list[dict[str, Any]], cfg: dict[str, Any]) -> SessionV
             view.client_version_seen = ev["client_version"]
         timed = _real_time(ev, origin)
         # * Un import date du moment de l'import ne deplace ni le debut ni la fin de la session. Les evenements lus dans
-        #   un rollout Codex ou un transcript Claude portent l'heure reelle de l'action ou de la ligne.
-        if timed:
+        #   un rollout Codex ou un transcript Claude portent l'heure reelle de l'action ou de la ligne. Des reglages de
+        #   fil appliques apres coup (`S.dates_activity`) ne datent aucune activite.
+        if timed and S.dates_activity(phase, ev.get("session_meta"), ev.get("usage")):
             first_ns, last_ns = view.first_ns, view.last_ns
             if first_ns is None or ns < first_ns:
                 view.first_ns, view.first_time = ns, ev.get("received_time")
@@ -494,7 +495,8 @@ def _timing_unreliable(calls: list[Call], markers: list[Marker]) -> list[str]:
     span: dict[str, list[int]] = {}
     count: dict[str, int] = {}
     for agent, ns, is_call in ([(c.agent_key, c.order_ns, True) for c in calls]
-                               + [(m.agent_id or "main", m.ns, False) for m in markers if m.timed]):
+                               + [(m.agent_id or "main", m.ns, False) for m in markers
+                                  if m.timed and S.dates_activity(m.phase, m.meta)]):
         if not ns:
             continue
         s = span.setdefault(agent, [ns, ns])
@@ -541,7 +543,8 @@ def _agent_slots(view: SessionView) -> dict[str, dict[str, Any]]:
             s["calls"].append(c)
     for m in view.markers:
         # * Autres marqueurs d'un agent observe (messages, releves par requete, tours) : son activite, pas un agent de plus.
-        if m.agent_id and m.timed and m.ns and m.phase not in (S.PHASE_SUBAGENT_START, S.PHASE_SUBAGENT_STOP):
+        if (m.agent_id and m.timed and m.ns and m.phase not in (S.PHASE_SUBAGENT_START, S.PHASE_SUBAGENT_STOP)
+                and S.dates_activity(m.phase, m.meta)):
             s = ids.get(str(m.agent_id))
             if s is not None:
                 s["activity"].append(m.ns)
