@@ -20,6 +20,31 @@ def _fmt(v: Any) -> str:
     return str(v)
 
 
+def _q(v: Any) -> str:
+    """Valeur affichee telle quelle, « ? » si elle manque (jamais « None »)."""
+    return "?" if v is None else str(v)
+
+
+# * Compteurs de correlation de la session (core.correlate.build_session), en clair.
+_CORRELATION_FR = {"events": "evenements", "duplicate_events": "doublons ecartes", "invalid_events": "invalides ecartes",
+                   "orphan_ends": "fins sans debut", "duplicate_phases": "phases en double", "open_calls": "appels ouverts",
+                   "heuristic_pairs": "paires par heuristique", "unmapped_events": "evenements non reconnus",
+                   "inherited_events": "herites du fil parent (exclus)"}
+
+
+def counts_text(counts: dict[str, Any] | None, labels: dict[str, str] | None = None) -> str:
+    """« success 37, error 3 » plutot que la representation Python d'un dict ; « aucun » si vide."""
+    return ", ".join(f"{(labels or {}).get(str(k), str(k))} {_q(v)}" for k, v in (counts or {}).items()) or "aucun"
+
+
+def hook_overhead_text(ho: dict[str, Any] | None) -> str:
+    """Surcharge mesuree des hooks, comme la vue Rich : mediane, p90 et max en ms, sur n evenements."""
+    ho = ho or {}
+    if not ho.get("n"):
+        return "aucune mesure (temps du hook absent des evenements)"
+    return f"mediane {_q(ho.get('median'))} ms, p90 {_q(ho.get('p90'))} ms, max {_q(ho.get('max'))} ms sur {ho['n']} evenements"
+
+
 def _short(value: Any, limit: int = 100) -> str:
     """Cible bornee pour l'affichage : une commande longue reste lisible dans le JSON."""
     if value is None:
@@ -671,7 +696,7 @@ def render_markdown(report: dict[str, Any]) -> str:
                         f"aux hooks) ; AgentWatch {report['agentwatch_version']} ; schema {report['schema_version']}")
     lines = [f"# AgentWatch - rapport de session", "",
              f"- Client : `{s['client']}` ; session `{s['session_id']}` ; modele : `{s['model'] or 'non observe'}` ({s['model_source']})",
-             f"- Projet : `{s['project_dir'] or 'inconnu'}` ; periode : {s['first_time']} -> {s['last_time']}",
+             f"- Projet : `{s['project_dir'] or 'inconnu'}` ; periode : {_q(s['first_time'])} -> {_q(s['last_time'])}",
              f"- Tours : {s['turns']} ; epoques de contexte : {s['context_epochs']} ; agents : "
              f"{', '.join(_agent(report, a) for a in s['agents']) or 'aucun'}",
              version_line]
@@ -735,14 +760,15 @@ def render_markdown(report: dict[str, Any]) -> str:
                 lines.append("")
     st = report["stats"]
     lines += ["## Statistiques descriptives", "",
-              f"- Evenements : {st['events']} ; appels correles : {st['calls']} ; statuts : {st['status']}",
-              f"- Correlation : {st['correlation']}"]
+              f"- Evenements : {st['events']} ; appels correles : {st['calls']} ; statuts : {counts_text(st['status'])}",
+              f"- Correlation : {counts_text(st['correlation'], _CORRELATION_FR)}"]
     passive = ("lecture passive des transcripts Claude Code" if prov.get("collection") == "transcript"
                else "lecture passive des rollouts Codex")
     if rollout_only and not (st.get("hook_overhead_ms") or {}).get("n"):
         lines.append(f"- Surcharge des hooks : sans objet, aucun hook dans cette session ({passive})")
     else:
-        lines.append(f"- Surcharge des hooks (dans le processus, hors demarrage de l'interpreteur) : {st['hook_overhead_ms']}")
+        lines.append(f"- Surcharge des hooks (dans le processus, hors demarrage de l'interpreteur) : "
+                     f"{hook_overhead_text(st['hook_overhead_ms'])}")
     lines.append(f"- Tokens, releves mesures : {st['usage']['status']} ({st['usage']['note']})")
     kinds = st["usage"].get("kinds") or {}
     if kinds:

@@ -453,8 +453,51 @@ def _slice_bounds(args: argparse.Namespace) -> tuple[int | None, int | None]:
     return since, until
 
 
+_JSON_STREAM_MIN = 64       # * conteneur de profondeur 2 ecrit element par element au-dela de ce nombre d'elements
+_JSON_SLICE = 1 << 20       # * caracteres par ecriture
+
+
+def _write_json(obj: Any, fh: Any) -> None:
+    """Ecrit `obj` exactement comme json.dumps(obj, indent=2, ensure_ascii=False), sans construire tout le texte.
+
+    # * Rapport JSON de 176 Mo (session 01a167f7, store complet) : dumps gardait le texte entier (2 octets par
+    #   caractere), puis write_text sa copie encodee : 1179 Mo au pic. Ici les conteneurs du haut (et les grands de
+    #   profondeur 2 : noeuds du graphe...) sont ecrits element par element ; chaque element est encode seul, par le
+    #   codeur C de json (json.dump passe par le codeur Python, environ 3 fois plus lent avec indent).
+    """
+    enc = json.JSONEncoder(indent=2, ensure_ascii=False)
+
+    def emit(o: Any, depth: int) -> None:
+        pad = "  " * depth
+        big = isinstance(o, (dict, list, tuple)) and bool(o) and (depth < 2 or (depth == 2 and len(o) > _JSON_STREAM_MIN))
+        if big and isinstance(o, dict) and all(isinstance(k, str) for k in o):
+            sep = "{\n"
+            for k, v in o.items():
+                fh.write(f"{sep}{pad}  {enc.encode(k)}: ")
+                emit(v, depth + 1)
+                sep = ",\n"
+            fh.write(f"\n{pad}}}")
+        elif big and isinstance(o, (list, tuple)):
+            sep = "[\n"
+            for v in o:
+                fh.write(f"{sep}{pad}  ")
+                emit(v, depth + 1)
+                sep = ",\n"
+            fh.write(f"\n{pad}]")
+        else:
+            # * Ecrit par tranches de 1 Mo : un gros element (un signalement de 46 Mo constate) n'est ni recopie en entier
+            #   par le decalage des lignes, ni encode en UTF-8 d'un bloc.
+            text = enc.encode(o)
+            for i in range(0, len(text), _JSON_SLICE):
+                part = text[i:i + _JSON_SLICE]
+                fh.write(part.replace("\n", "\n" + pad) if depth else part)
+
+    emit(obj, 0)
+
+
 def _analyse(home: Path, cfg: dict[str, Any], client: str, skey: str,
-             since: int | None = None, until: int | None = None, *, shared_json: bool = False) -> dict[str, Any]:
+             since: int | None = None, until: int | None = None, *, shared_json: bool = False,
+             copy_findings: bool = True) -> dict[str, Any]:
     from agentwatch.collector.store import EventStore
     from agentwatch.core.session import load_session
     from agentwatch.detectors import run_detectors
@@ -468,7 +511,7 @@ def _analyse(home: Path, cfg: dict[str, Any], client: str, skey: str,
         view = slice_view(view, since, until)
     findings = run_detectors(view, cfg)
     report = build_report(view, compute_stats(view, cfg), coverage_matrix(view), findings, cfg, load_feedback(home),
-                          _read_install_meta(home, client), copy_findings=not shared_json)
+                          _read_install_meta(home, client), copy_findings=copy_findings and not shared_json)
     report["collection_health"] = _health(home, cfg, store)
     if shared_json:
         from agentwatch.reports.shared_json import compact_report
@@ -479,6 +522,7 @@ def _analyse(home: Path, cfg: dict[str, Any], client: str, skey: str,
 def cmd_report(args: argparse.Namespace) -> int:
     from agentwatch.collector.store import EventStore
     from agentwatch.reports.markdown import render_markdown
+    since, until = _slice_bounds(args)          # * tranche verifiee avant toute lecture du store
     home = home_dir(args.home)
     cfg = load_config(home)
     if args.rank:
@@ -495,7 +539,9 @@ def cmd_report(args: argparse.Namespace) -> int:
         if not args.session:
             raise SystemExit("precisez --session <id> ou --latest")
         client, skey = _resolve_session(store, args.session, args.client)
-    report = _analyse(home, cfg, client, skey, *_slice_bounds(args), shared_json=args.format == "json-refs")
+    # * JSON : rapport encode aussitot, les signalements n'ont pas a etre copies (asdict) avant l'encodage.
+    report = _analyse(home, cfg, client, skey, since, until, shared_json=args.format == "json-refs",
+                      copy_findings=args.format not in ("json", "json-refs"))
     fmt = args.format
     if fmt == "auto":
         # * Rich (optionnel) dans un terminal interactif, Markdown partout ailleurs (tubes, fichiers).
@@ -510,7 +556,15 @@ def cmd_report(args: argparse.Namespace) -> int:
             return 0
         text = rich_view.export(report, "text" if fmt == "rich" else fmt, width=args.width)
     elif fmt in ("json", "json-refs"):
-        text = json.dumps(report, indent=2, ensure_ascii=False)
+        # * Ecrit en flux, meme texte que json.dumps(indent=2) : jamais tout le texte en memoire, ni sa copie encodee.
+        if args.out:
+            with open(args.out, "w", encoding="utf-8") as fh:
+                _write_json(report, fh)
+            _out(f"rapport ecrit : {args.out}")
+        elif sys.stdout is not None:
+            _write_json(report, sys.stdout)
+            sys.stdout.write("\n")
+        return 0
     else:
         text = render_markdown(report)
     if args.out:
@@ -627,46 +681,120 @@ def cmd_compare(args: argparse.Namespace) -> int:
     import json as _json
     from agentwatch.collector.store import EventStore
     from agentwatch.core import schema as S
+    from agentwatch.core.correlate import SessionView
     from agentwatch.core.session import list_sessions, load_session, project_matches
     from agentwatch.core.timeslice import parse_when, slice_view
     from agentwatch.reports import compare as CMP
+    # * Arguments verifies AVANT toute lecture du store : une faute de frappe ne doit pas couter le chargement de toutes
+    #   les sessions (constate le 2026-12-11 : 50 s puis MemoryError sur 354 sessions avant « precisez --at »).
+    try:
+        since = parse_when(args.since) if args.since else None
+        until = parse_when(args.until) if args.until else None
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+    ref: dict[str, Any] = {}
+    at: int | None = None
+    at_label = pref = ""
+    by_md = False                       # * --at agents-md:<empreinte> : instant connu seulement apres lecture de tout
+    if args.save_reference:
+        if since is None or until is None:
+            raise SystemExit("une reference exige une periode explicite : --since et --until")
+        target = Path(args.save_reference)
+        if target.is_dir() or not target.absolute().parent.is_dir():
+            raise SystemExit(f"--save-reference : fichier impossible a ecrire ici : {args.save_reference}")
+    elif args.reference:
+        try:
+            ref = _json.loads(Path(args.reference).read_text(encoding="utf-8"))
+            ref_until = int(ref["period"]["until_ns"])
+            if not isinstance(ref["measure"], dict):
+                raise ValueError("mesure absente")
+            str(ref["period"]["since"]), str(ref["period"]["until"])
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise SystemExit(f"reference illisible : {exc}") from None
+        if since is None:
+            raise SystemExit("--since est requis avec --reference : debut de la periode a comparer (ex. date de l'ajout a AGENTS.md)")
+        if since < ref_until:
+            raise SystemExit("la periode comparee doit commencer apres la fin de la reference")
+    elif args.list_agents_md:
+        pass
+    elif not args.at:
+        raise SystemExit("precisez --at <instant> ou --at agents-md:<empreinte> (voir --list-agents-md)")
+    elif args.at.startswith("agents-md:"):
+        by_md, pref = True, args.at.split(":", 1)[1]
+    else:
+        try:
+            at = parse_when(args.at)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from None
+        at_label = S.now_iso(at / 1e9)
     home = home_dir(args.home)
     cfg = load_config(home)
     store = EventStore(home, cfg)
     _catch_up(home, cfg, store, args.client)
-    rows = list_sessions(store, cfg, client=args.client)
-    if args.project:
-        # * Dossier du projet lu dans la ligne de la session (meme vue) avant de la charger ; verifie apres chargement
-        #   seulement quand la ligne ne le donne pas.
-        rows = [r for r in rows if "project_dir" not in r or project_matches(args.project, r["project_dir"])]
-    views = [load_session(store, r["client"], r["session_key"], cfg) for r in rows]
-    if args.project:
-        views = [v for v in views if project_matches(args.project, v.project_dir)]
-    unreliable = [v for v in views if v.timing_unreliable_agents]
-    views = [v for v in views if not v.timing_unreliable_agents]     # * leur heure reelle est inconnue : aucune periode sure
+    # * --project juge d'abord la ligne de `list_sessions` (meme dossier de projet que la vue, sans l'ouvrir) ; une ligne
+    #   sans dossier connu est gardee et jugee apres chargement. L'ordre de cette liste est garde : CMP.merge et
+    #   CMP.agents_md_versions recoivent les memes parties dans le meme ordre.
+    rows = [r for r in list_sessions(store, cfg, client=args.client)
+            if "project_dir" not in r or project_matches(args.project, r["project_dir"])]
+    want_md = bool(args.save_reference or args.list_agents_md or by_md)
 
-    def period_measure(since_ns: int | None, until_ns: int | None) -> dict[str, Any]:
-        parts = [CMP.measure(slice_view(v, since_ns, until_ns), cfg) for v in views if v.calls
-                 and not (since_ns and (v.last_ns or 0) < since_ns) and not (until_ns and (v.first_ns or 0) >= until_ns)]
-        return CMP.merge(parts)
+    def views(keys: set[tuple[str, str]] | None = None) -> Any:
+        """Vues retenues, UNE A LA FOIS (aucune n'est gardee : 18 a 25 Ko par appel, plus de 2 Go pour tout le store)."""
+        for r in rows:
+            key = (r["client"], r["session_key"])
+            if keys is not None and key not in keys:
+                continue
+            view = load_session(store, key[0], key[1], cfg)
+            if project_matches(args.project, view.project_dir):
+                yield key, view
+            del view                # * rendue avant de charger la suivante
 
-    def bounds() -> tuple[int | None, int | None]:
-        try:
-            return (parse_when(args.since) if args.since else None), (parse_when(args.until) if args.until else None)
-        except ValueError as exc:
-            raise SystemExit(str(exc)) from None
+    def in_window(v: Any) -> bool:
+        return bool(v.calls) and not (since and (v.last_ns or 0) < since) and not (until and (v.first_ns or 0) >= until)
+
+    def split_at(v: Any, at_ns: int, before: list[dict[str, Any]], after: list[dict[str, Any]]) -> None:
+        if (v.first_ns or 0) < at_ns:
+            before.append(CMP.measure(slice_view(v, since, at_ns), cfg))
+        if (v.last_ns or 0) >= at_ns:
+            after.append(CMP.measure(slice_view(v, at_ns, until), cfg))
+
+    # * Un seul passage : chaque vue donne ses mesures, son drapeau d'horodatage et ses marqueurs AGENTS.md (seuls gardes,
+    #   dans une vue reduite), puis elle est rendue. --at agents-md: : l'instant depend de toutes les sessions ; ce
+    #   passage note quelles sessions mesurer, un second les recharge une a une.
+    n_unreliable = 0
+    md_views: list[SessionView] = []
+    parts: list[dict[str, Any]] = []
+    before: list[dict[str, Any]] = []
+    after: list[dict[str, Any]] = []
+    later: set[tuple[str, str]] = set()
+    for key, v in views():
+        if v.timing_unreliable_agents:
+            n_unreliable += 1           # * leur heure reelle est inconnue : aucune periode sure
+            del v
+            continue
+        if want_md:
+            marks = [m for m in v.markers if m.phase == S.PHASE_MESSAGE and m.meta.get("role") == "context"
+                     and m.meta.get("agents_md_fp")]
+            if marks:
+                md_views.append(SessionView(client=v.client, session_id=v.session_id, markers=marks))
+        if in_window(v):
+            if args.save_reference or args.reference:
+                parts.append(CMP.measure(slice_view(v, since, until), cfg))
+            elif at is not None:
+                split_at(v, at, before, after)
+            elif by_md:
+                later.add(key)
+        del v
 
     if args.save_reference:
-        since, until = bounds()
-        if since is None or until is None:
-            raise SystemExit("une reference exige une periode explicite : --since et --until")
-        m = period_measure(since, until)
-        in_period = [r for r in CMP.agents_md_versions(views)]
+        assert since is not None and until is not None
+        m = CMP.merge(parts)
+        in_period = CMP.agents_md_versions(md_views)
         ref = {"kind": "agentwatch-reference", "compare_version": CMP.COMPARE_VERSION, "agentwatch_version": __version__,
                "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                "period": {"since": S.now_iso(since / 1e9), "until": S.now_iso(until / 1e9), "since_ns": since, "until_ns": until},
                "filters": {"client": args.client or "tous", "project": args.project},
-               "excluded_unreliable_sessions": len(unreliable), "measure": m,
+               "excluded_unreliable_sessions": n_unreliable, "measure": m,
                "agents_md_versions": [{k: r[k] for k in ("fingerprint", "chars", "first_time", "last_time")} for r in in_period
                                       if r["first_time"] and r["first_time"] < S.now_iso(until / 1e9)
                                       and r["last_time"] and r["last_time"] >= S.now_iso(since / 1e9)]}
@@ -680,20 +808,12 @@ def cmd_compare(args: argparse.Namespace) -> int:
             _out(f"reference ecrite : {args.save_reference}")
         return 0
     if args.reference:
-        try:
-            ref = _json.loads(Path(args.reference).read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise SystemExit(f"reference illisible : {exc}") from None
-        since, until = bounds()
-        if since is None:
-            raise SystemExit("--since est requis avec --reference : debut de la periode a comparer (ex. date de l'ajout a AGENTS.md)")
-        if since < int(ref["period"]["until_ns"]):
-            raise SystemExit("la periode comparee doit commencer apres la fin de la reference")
-        b, a = ref["measure"], period_measure(since, until)
+        assert since is not None
+        b, a = ref["measure"], CMP.merge(parts)
         result = {"client": args.client or "tous", "at_ns": since,
                   "at_label": f"reference du {ref['period']['since']} au {ref['period']['until']} ; periode comparee a partir du "
                               f"{S.now_iso(since / 1e9)}" + (f" jusqu'au {S.now_iso(until / 1e9)}" if until else ""),
-                  "before": b, "after": a, "excluded_unreliable_sessions": len(unreliable), "comparison": CMP.compare(b, a)}
+                  "before": b, "after": a, "excluded_unreliable_sessions": n_unreliable, "comparison": CMP.compare(b, a)}
         text = _json.dumps(result, ensure_ascii=False, indent=2) if args.format == "json" else CMP.render_markdown(result)
         if args.out:
             Path(args.out).write_text(text, encoding="utf-8")
@@ -702,7 +822,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
             _out(text)
         return 0
     if args.list_agents_md:
-        versions = CMP.agents_md_versions(views)
+        versions = CMP.agents_md_versions(md_views)
         if not versions:
             _out("aucune version d'AGENTS.md observee (marqueurs world_state des rollouts Codex)")
             return 0
@@ -712,39 +832,22 @@ def cmd_compare(args: argparse.Namespace) -> int:
                  f"{r['sessions']} session(s)")
         _out("Comparer avant / apres une version : agentwatch compare --at agents-md:<empreinte>")
         return 0
-    if not args.at:
-        raise SystemExit("precisez --at <instant> ou --at agents-md:<empreinte> (voir --list-agents-md)")
-    if args.at.startswith("agents-md:"):
-        pref = args.at.split(":", 1)[1]
-        match = [r for r in CMP.agents_md_versions(views) if r["fingerprint"].startswith(pref)]
+    if at is None:
+        match = [r for r in CMP.agents_md_versions(md_views) if r["fingerprint"].startswith(pref)]
         if len(match) != 1:
             raise SystemExit(f"empreinte AGENTS.md {pref!r} : {len(match)} version(s) correspondante(s) (voir --list-agents-md)")
         at, at_label = int(match[0]["first_ns"]), f"premiere apparition d'AGENTS.md {pref} ({match[0]['first_time']})"
-    else:
-        try:
-            at = parse_when(args.at)
-        except ValueError as exc:
-            raise SystemExit(str(exc)) from None
-        at_label = S.now_iso(at / 1e9)
-    try:
-        since = parse_when(args.since) if args.since else None
-        until = parse_when(args.until) if args.until else None
-    except ValueError as exc:
-        raise SystemExit(str(exc)) from None
-    before, after = [], []
-    for v in views:
-        if not v.calls or (since and (v.last_ns or 0) < since) or (until and (v.first_ns or 0) >= until):
-            continue
-        if (v.first_ns or 0) < at:
-            before.append(CMP.measure(slice_view(v, since, at), cfg))
-        if (v.last_ns or 0) >= at:
-            after.append(CMP.measure(slice_view(v, at, until), cfg))
+        del md_views
+        for _key, v in views(later):
+            if not v.timing_unreliable_agents and in_window(v):
+                split_at(v, at, before, after)
+            del v
     b, a = CMP.merge(before), CMP.merge(after)
     result = {"client": args.client or "tous", "at_ns": at, "at_label": at_label, "before": b, "after": a,
-              "excluded_unreliable_sessions": len(unreliable), "comparison": CMP.compare(b, a)}
+              "excluded_unreliable_sessions": n_unreliable, "comparison": CMP.compare(b, a)}
     text = _json.dumps(result, ensure_ascii=False, indent=2) if args.format == "json" else CMP.render_markdown(result)
-    if unreliable and args.format != "json":
-        text += f"\n{len(unreliable)} session(s) ecartee(s) : horodatages reecrits d'un bloc, periode reelle inconnue.\n"
+    if n_unreliable and args.format != "json":
+        text += f"\n{n_unreliable} session(s) ecartee(s) : horodatages reecrits d'un bloc, periode reelle inconnue.\n"
     if args.out:
         Path(args.out).write_text(text, encoding="utf-8")
         _out(f"comparaison ecrite : {args.out}")
@@ -753,10 +856,78 @@ def cmd_compare(args: argparse.Namespace) -> int:
     return 0
 
 
+def _inspect_source(home: Path, cfg: dict[str, Any], session: str, client: str | None) -> tuple[str, Any, list[Any]]:
+    """(client, module d'export, fichiers sources) de la session a inspecter, resolus AVANT d'ouvrir la sortie.
+
+    # * Sans --client : le client que le store connait pour cet identifiant, sinon celui dont les journaux contiennent
+    #   la session. Constate le 2026-12-11 : le defaut codex repondait « aucun rollout pour la session » a un identifiant
+    #   Claude Code copie depuis `agentwatch sessions`.
+    """
+    from agentwatch.reports import inspect as codex_export
+    from agentwatch.reports import inspect_claude as claude_export
+    mods = {CLIENT_CODEX: codex_export, CLIENT_CLAUDE_CODE: claude_export}
+    other = {CLIENT_CODEX: CLIENT_CLAUDE_CODE, CLIENT_CLAUDE_CODE: CLIENT_CODEX}
+    if client:
+        candidates = [client]
+    else:
+        from agentwatch.collector.store import EventStore
+        known = {c for c, _k in EventStore(home, cfg).find_session(session) if c in mods}
+        candidates = sorted(known) if len(known) == 1 else [CLIENT_CODEX, CLIENT_CLAUDE_CODE]
+    found: dict[str, list[Any]] = {}
+    errors: list[str] = []
+    for c in candidates:
+        try:
+            files = mods[c].session_files(cfg, session)
+        except ValueError as exc:
+            if not (c == CLIENT_CLAUDE_CODE and str(exc).startswith("aucun transcript")):
+                errors.append(str(exc))         # * prefixe ambigu, identifiant invalide
+            continue
+        if files:
+            found[c] = list(files)
+    if len(found) > 1:
+        raise SystemExit(f"session {session!r} trouvee chez codex et chez claude-code : precisez --client")
+    if found:
+        c, files = next(iter(found.items()))
+        return c, mods[c], files
+    if errors:
+        raise SystemExit(" ; ".join(errors))
+    if client:
+        what = "aucun rollout Codex" if client == CLIENT_CODEX else "aucun transcript Claude Code"
+        raise SystemExit(f"{what} pour la session {session!r} (session {other[client]} ? --client {other[client]}, "
+                         "ou sans --client pour le deduire)")
+    raise SystemExit(f"aucun rollout Codex ni transcript Claude Code pour la session {session!r} (voir `agentwatch sessions`)")
+
+
+def _write_replacing(out_path: Path, write: Any) -> Any:
+    """Ecrit dans un fichier temporaire voisin, renomme sur `out_path` seulement en cas de succes : un echec ne laisse
+    ni fichier vide ni fichier existant tronque (constate le 2026-12-11 : --out sur un fichier existant et une session
+    mal tapee vidaient ce fichier)."""
+    import tempfile
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{out_path.name}.", suffix=".tmp", dir=str(out_path.parent))
+    try:
+        with open(fd, "w", encoding="utf-8", newline="\n") as fh:
+            result = write(fh)
+        # * Memes droits qu'une ecriture directe : ceux du fichier remplace, sinon ceux d'un nouveau fichier.
+        if out_path.exists():
+            shutil.copymode(out_path, tmp)
+        else:
+            mask = os.umask(0)
+            os.umask(mask)
+            os.chmod(tmp, 0o666 & ~mask)
+        os.replace(tmp, out_path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return result
+
+
 def cmd_inspect(args: argparse.Namespace) -> int:
     """Export detaille relu dans les journaux du client, secrets masques, fichier local."""
     from agentwatch.collector.store import EventStore
-    from agentwatch.reports import inspect as INS
     home = home_dir(args.home)
     cfg = load_config(home)
     filters = {k: getattr(args, k, None) for k in ("kinds", "role", "contains", "source_line")}
@@ -767,27 +938,29 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         raise SystemExit("--through-line necessite --run ou --list-runs")
     if getattr(args, "fields_only", False) and not (getattr(args, "run", None) and getattr(args, "fields", None)):
         raise SystemExit("--fields-only necessite --run et --field")
-    if args.client == "claude-code":
-        from agentwatch.reports import inspect_claude as INS
-    else:
-        if run_view or any(v is not None for v in filters.values()):
-            raise SystemExit("les filtres types de cette version concernent --client claude-code")
-        _auto_import_rollouts(home, cfg, EventStore(home, cfg))    # * parts calculees par appel a jour
     since, until = _slice_bounds(args)
+    claude_only = run_view or any(v is not None for v in filters.values())
+    if claude_only and getattr(args, "client", None) == CLIENT_CODEX:
+        raise SystemExit("les filtres types de cette version concernent --client claude-code")
+    # * Session et fichiers sources resolus (introuvable, prefixe ambigu) avant toute ecriture.
+    client, INS, sources = _inspect_source(home, cfg, args.session, getattr(args, "client", None))
+    if claude_only and client != CLIENT_CLAUDE_CODE:
+        raise SystemExit(f"les filtres types de cette version concernent --client claude-code (session {client})")
     ext = "md" if args.format == "markdown" else "jsonl"
     out_path = Path(args.out) if args.out else home / "exports" / f"{args.session[:13]}-{time.strftime('%Y%m%d-%H%M%S')}.{ext}"
     # * L'export ne doit jamais tronquer son propre journal source (ni un autre
     #   fil de la session), meme via un lien ou un chemin relatif equivalent.
-    try:
-        for item in INS.session_files(cfg, args.session):
-            source_path = Path(item[0] if isinstance(item, tuple) else item)
-            same = out_path.resolve() == source_path.resolve()
-            if not same and out_path.exists():
-                same = out_path.samefile(source_path)
-            if same:
-                raise ValueError("le fichier de sortie est un journal source : export refuse pour le preserver")
-    except ValueError as exc:
-        raise SystemExit(str(exc)) from None
+    for item in sources:
+        source_path = Path(item[0] if isinstance(item, tuple) else item)
+        same = out_path.resolve() == source_path.resolve()
+        if not same and out_path.exists():
+            same = out_path.samefile(source_path)
+        if same:
+            raise SystemExit("le fichier de sortie est un journal source : export refuse pour le preserver")
+    if out_path.is_dir():
+        raise SystemExit(f"--out designe un dossier : {out_path}")
+    if client != CLIENT_CLAUDE_CODE:
+        _auto_import_rollouts(home, cfg, EventStore(home, cfg))    # * parts calculees par appel a jour
     if run_view:
         from agentwatch.reports import inspect_runs
         try:
@@ -798,18 +971,15 @@ def cmd_inspect(args: argparse.Namespace) -> int:
                 result = inspect_runs.compact_answer(result)
         except ValueError as exc:
             raise SystemExit(str(exc)) from None
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(out_path, "w", encoding="utf-8", newline="\n") as fh:
-            inspect_runs.render(result, fh, args.format)
+        _write_replacing(out_path, lambda fh: inspect_runs.render(result, fh, args.format))
         _out(f"vue par run ecrite : {out_path} ({out_path.stat().st_size} octets) ; "
              "versions consignees uniquement, aucune consommation API ni economie deduite")
         return 0
-    out_path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        with open(out_path, "w", encoding="utf-8", newline="\n") as fh:
-            summary = INS.export_session(cfg, str(home), args.session, fh, thread=args.thread, since=since, until=until,
-                                         max_chars=args.max_chars, reasoning=args.reasoning, fmt=args.format,
-                                         conclusions=not args.no_conclusions, **(filters if args.client == "claude-code" else {}))
+        summary = _write_replacing(out_path, lambda fh: INS.export_session(
+            cfg, str(home), args.session, fh, thread=args.thread, since=since, until=until, max_chars=args.max_chars,
+            reasoning=args.reasoning, fmt=args.format, conclusions=not args.no_conclusions,
+            **(filters if client == CLIENT_CLAUDE_CODE else {})))
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
     flags = ", ".join(f"{k.strip('[]')} {v}" for k, v in summary["flags"].items() if v) or "aucun"
@@ -1593,6 +1763,20 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------- parseur
+MIN_WIDTH = 20
+
+
+def _width(text: str) -> int:
+    """--width : au moins MIN_WIDTH colonnes (0 ou moins ecrivait un rapport vide avec le code 0)."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"nombre entier attendu : {text!r}") from None
+    if value < MIN_WIDTH:
+        raise argparse.ArgumentTypeError(f"au moins {MIN_WIDTH} colonnes (recu {value})")
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="agentwatch", description="Observateur local passif pour Claude Code et Codex : ce que chaque agent a fait, "
@@ -1652,14 +1836,16 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_sessions)
 
     s = sub.add_parser("report", help="analyser une session et produire un rapport")
-    s.add_argument("--session", help="identifiant (complet ou prefixe) ou cle de dossier")
-    s.add_argument("--latest", action="store_true", help="derniere session enregistree (filtre --client possible)")
+    who = s.add_mutually_exclusive_group()      # * les deux ensemble : --session etait ignore sans un mot
+    who.add_argument("--session", help="identifiant (complet ou prefixe) ou cle de dossier")
+    who.add_argument("--latest", action="store_true", help="derniere session enregistree (filtre --client possible)")
     s.add_argument("--client", choices=SUPPORTED_CLIENTS)
     s.add_argument("--format", default="auto", choices=("auto", "markdown", "json", "json-refs", "rich", "html", "svg"),
                    help="auto = rich si disponible en terminal, sinon markdown ; json = 1.2, json-refs = 2.0 partage ; html/svg = Rich exporte")
     s.add_argument("--rank", choices=("recoverable", "confidence"),
                    help="ordre des signalements : gain estime (recoverable, defaut report.ranking) ou solidite de la preuve")
-    s.add_argument("--width", type=int, default=120, help="largeur du rendu Rich exporte (html/svg/rich vers fichier)")
+    s.add_argument("--width", type=_width, default=120,
+                   help=f"largeur du rendu Rich exporte (html/svg/rich vers fichier), au moins {MIN_WIDTH}")
     s.add_argument("--out", help="fichier de sortie (sinon stdout)")
     s.add_argument("--day", help="seulement ce jour (AAAA-MM-JJ, jour local)")
     s.add_argument("--since", help="seulement a partir de cet instant (AAAA-MM-JJ[THH:MM], heure locale sans fuseau)")
@@ -1668,7 +1854,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("inspect", help="export detaille d'une session (messages, appels, resultats, tokens), "
                                        "relu dans les journaux du client, secrets masques")
-    s.add_argument("--client", choices=SUPPORTED_CLIENTS, default="codex", help="client source (defaut : codex)")
+    s.add_argument("--client", choices=SUPPORTED_CLIENTS,
+                   help="client source (defaut : deduit de la session, par le store puis par les journaux des clients)")
     s.add_argument("--kind", dest="kinds", action="append", help="Claude : type canonique a garder (message, appel, resultat, notification...), repetable")
     s.add_argument("--role", choices=("user", "assistant", "tool"), help="Claude : role du contenu, resultats d'outils separes")
     s.add_argument("--contains", help="Claude : texte litteral insensible a la casse, recherche avant bornage")
@@ -1743,8 +1930,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_trends)
 
     s = sub.add_parser("import-transcripts", help="lire les transcripts Claude Code : appels, tokens, sous-agents (lecture seule)")
-    s.add_argument("--session", help="relire entierement cette session deja connue (identifiant, prefixe ou cle)")
-    s.add_argument("--latest", action="store_true", help="relire entierement la derniere session claude-code enregistree")
+    who = s.add_mutually_exclusive_group()
+    who.add_argument("--session", help="relire entierement cette session deja connue (identifiant, prefixe ou cle)")
+    who.add_argument("--latest", action="store_true", help="relire entierement la derniere session claude-code enregistree")
     s.add_argument("--all", action="store_true", help="tous les transcripts du disque, incremental (sessions sans hooks comprises)")
     s.set_defaults(func=cmd_import_transcripts)
 
@@ -1858,6 +2046,18 @@ def _stdout_pipe_closed(exc: BaseException) -> bool:
     return True
 
 
+def _flush_stdout() -> None:
+    """Vide stdout dans main : un tube ferme par son lecteur (`report --latest | head -1`) se voit ici et se tait, au
+    lieu de « Exception ignored ... BrokenPipeError » et du code 120 a l'arret de l'interpreteur."""
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.flush()
+    except (OSError, ValueError) as exc:
+        if not _stdout_pipe_closed(exc):
+            raise
+
+
 def main(argv: list[str] | None = None) -> int:
     _configure_stdout()
     parser = build_parser()
@@ -1867,8 +2067,14 @@ def main(argv: list[str] | None = None) -> int:
         args = parser.parse_args([*(argv if argv is not None else sys.argv[1:]), "start"])
     set_hint_home(getattr(args, "home", None))      # * commandes conseillees : meme dossier que celle-ci
     try:
-        return int(args.func(args) or 0)
+        code = int(args.func(args) or 0)
+        _flush_stdout()
+        return code
     except SystemExit:
+        try:
+            _flush_stdout()
+        except Exception:  # noqa: BLE001 - le message d'arret passe avant un echec d'ecriture de la sortie
+            pass
         raise
     except KeyboardInterrupt:
         return 130
