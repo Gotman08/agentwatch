@@ -614,25 +614,37 @@ def mcp_section(view: SessionView, cfg: dict[str, Any] | None = None) -> dict[st
     return {"measured": bool(rows), "rows": rows, **merge_mcp_stats(rows, cfg)}
 
 
+def mcp_part(view: SessionView, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Ce que `agentwatch mcp` garde d'une session : client, premiere et derniere heure, lignes `mcp_session_stats`.
+    Objet JSON simple, garde par session (reports/derived_cache.py)."""
+    return {"client": view.client, "first_time": view.first_time, "last_time": view.last_time,
+            "rows": mcp_session_stats(view, cfg)}
+
+
 def mcp_rollup(views: Iterable[SessionView], cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     """Serveurs MCP sur plusieurs sessions (`agentwatch mcp`) : lignes de chaque session fusionnees. Les vues sont lues
     une a une (un generateur suffit) ; seules leurs lignes sont gardees."""
+    return mcp_rollup_parts((mcp_part(v, cfg) for v in views), cfg)
+
+
+def mcp_rollup_parts(parts: Iterable[dict[str, Any]], cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Comme `mcp_rollup`, a partir des parties `mcp_part` de chaque session (relues sans recharger les sessions)."""
     rows: list[dict[str, Any]] = []
     sessions = with_mcp = 0
     clients: Counter[str] = Counter()
     first = last = None
-    for v in views:
+    for p in parts:
         sessions += 1
-        part = mcp_session_stats(v, cfg)
+        part = p["rows"]
         if not part:
             continue
         with_mcp += 1
-        clients[v.client] += 1
+        clients[p["client"]] += 1
         rows += part
-        if v.first_time and (first is None or v.first_time < first):
-            first = v.first_time
-        if v.last_time and (last is None or v.last_time > last):
-            last = v.last_time
+        if p["first_time"] and (first is None or p["first_time"] < first):
+            first = p["first_time"]
+        if p["last_time"] and (last is None or p["last_time"] > last):
+            last = p["last_time"]
     merged = merge_mcp_stats(rows, cfg)
     return {"sessions_read": sessions, "sessions_with_mcp": with_mcp, "clients": dict(clients),
             "first_time": first, "last_time": last, **merged}

@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import time
 from collections import Counter
 from typing import Any, Callable
@@ -21,7 +22,8 @@ from agentwatch import __version__
 from agentwatch.collector.store import EventStore
 from agentwatch.config import config_warnings
 from agentwatch.core import schema as S
-from agentwatch.core.session import load_session, project_matches
+from agentwatch.core.correlate import Call
+from agentwatch.core.session import load_session
 from agentwatch.detectors import run_detectors
 from agentwatch.detectors.base import Finding, cost_tokens, finding_cost_union, observed_cost
 from agentwatch.reports.proposals import mine_patterns, pattern_lines, session_shapes
@@ -121,61 +123,118 @@ def _false_positive(f: Finding, feedback: dict[str, dict[str, Any]]) -> bool:
     return (feedback.get(f.finding_id) or {}).get("mark") == "false-positive"
 
 
+def _fields(obj: Any) -> dict[str, Any]:
+    """Champs d'un signalement ou d'un appel, sans copie (memes objets) : `_restore` le refait a l'identique."""
+    return {f.name: getattr(obj, f.name) for f in dataclasses.fields(obj)}
+
+
+def _restore(cls: Any, values: dict[str, Any]) -> Any:
+    names = dataclasses.fields(cls)
+    obj = cls(**{f.name: values[f.name] for f in names if f.init and f.name in values})
+    for f in names:
+        if not f.init and f.name in values:
+            setattr(obj, f.name, values[f.name])
+    return obj
+
+
+def _session_part(view: Any, cfg: dict[str, Any], feedback: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Ce que les tendances gardent d'une session : signalements complets, appels qu'ils citent, union des gains des
+    signalements actifs (et les faux positifs qui l'ont fixee), tokens, serveurs MCP. Objets JSON simples quand les
+    signalements le sont : partie gardee par session (reports/derived_cache.py)."""
+    findings = run_detectors(view, cfg)
+    from agentwatch.reports.replacements import attach_replacements
+    attach_replacements(view, findings, cfg)
+    # * Gains estimes tant que la vue est la : par signalement, et union des signalements actifs de la session.
+    attach_savings(view, findings, cfg)
+    active = [f for f in findings if not _false_positive(f, feedback)]
+    savings_union = estimate_union(view, active, cfg)
+    # * Tokens de la session, sous-agents compris, selon la ventilation des tokens (source la plus complete de chaque
+    #   agent) : meme perimetre pour Claude et Codex, et une tranche n'en a jamais plus que la session entiere.
+    session_usage = session_totals(view)
+    # * Seuls les appels cites par un signalement sont relus ensuite (couts des motifs et de l'union) : garder tous
+    #   les appels de toutes les sessions de la fenetre coutait ~2,5 Ko par appel jusqu'a la fin (+80 Mo sur 30 jours).
+    referenced = {key for f in findings for key in f.calls}
+    return {
+        "session_id": view.session_id, "project_dir": view.project_dir, "first_time": view.first_time,
+        "last_time": view.last_time, "last_ns": view.last_ns or 0,
+        "calls": len(view.calls), "errors": sum(1 for x in view.calls if x.status in _ERRORS),
+        "findings": [_fields(f) for f in findings],
+        "cited_calls": [_fields(c) for c in view.calls if c.key in referenced],
+        "mcp_servers": {name: sorted(tools) for name, tools in mcp_servers_of(view.calls).items()},
+        "savings_union": savings_union,
+        "false_positives": sorted(f.finding_id for f in findings if _false_positive(f, feedback)),
+        "tokens": session_usage["all_tokens"] if session_usage else None,
+    }
+
+
+def _false_positive_ids(findings: list[dict[str, Any]], feedback: dict[str, dict[str, Any]]) -> list[str]:
+    return sorted(str(d.get("finding_id")) for d in findings
+                  if (feedback.get(d.get("finding_id")) or {}).get("mark") == "false-positive")
+
+
+def _part_ok(part: Any, feedback: dict[str, dict[str, Any]]) -> bool:
+    """Partie relue utilisable : complete, et union des gains calculee avec les memes faux positifs qu'aujourd'hui."""
+    keys = ("session_id", "project_dir", "first_time", "last_time", "last_ns", "calls", "errors", "findings",
+            "cited_calls", "mcp_servers", "savings_union", "false_positives", "tokens")
+    if not isinstance(part, dict) or any(k not in part for k in keys):
+        return False
+    findings, calls = part["findings"], part["cited_calls"]
+    if not isinstance(findings, list) or not isinstance(calls, list) or not isinstance(part["mcp_servers"], dict):
+        return False
+    need_f = {f.name for f in dataclasses.fields(Finding) if f.init and f.default is dataclasses.MISSING
+              and f.default_factory is dataclasses.MISSING}
+    need_c = {f.name for f in dataclasses.fields(Call) if f.init and f.default is dataclasses.MISSING
+              and f.default_factory is dataclasses.MISSING}
+    if not all(isinstance(d, dict) and need_f <= d.keys() for d in findings):
+        return False
+    if not all(isinstance(d, dict) and need_c <= d.keys() for d in calls):
+        return False
+    return _false_positive_ids(findings, feedback) == part["false_positives"]
+
+
+def _row(client: str, skey: str, part: dict[str, Any], shapes: dict[str, Any], case_insensitive: bool) -> dict[str, Any]:
+    findings = [_restore(Finding, d) for d in part["findings"]]
+    return {
+        "client": client, "session_key": skey, "session_id": part["session_id"] or skey,
+        "project_dir": part["project_dir"], "project_key": _project_key(part["project_dir"], case_insensitive),
+        "first_time": part["first_time"], "last_time": part["last_time"], "last_ns": part["last_ns"],
+        "calls": part["calls"], "errors": part["errors"],
+        # * Cle de motif calculee UNE fois par signalement : l'agregation, les groupes et le tableau par session la relisent.
+        "findings": findings, "pattern_keys": [pattern_key(f) for f in findings], "shapes": shapes,
+        "mcp_servers": {name: set(tools) for name, tools in part["mcp_servers"].items()},
+        "call_index": {d["key"]: _restore(Call, d) for d in part["cited_calls"]},
+        "savings_union": part["savings_union"], "tokens": part["tokens"],
+    }
+
+
 def _collect_sessions(store: EventStore, cfg: dict[str, Any], client: str | None, project: str | None,
                       since_ns: int | None, importer: Importer | None,
-                      feedback: dict[str, dict[str, Any]] | None = None) -> tuple[list[dict[str, Any]], dict[str, int]]:
+                      feedback: dict[str, dict[str, Any]] | None = None,
+                      cache: bool = True) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Ligne de chaque session retenue. Fenetre sur le DERNIER evenement : une session longue encore active reste
+    visible. Parties gardees par session (reports/derived_cache.py) : une session inchangee n'est pas rechargee, sauf
+    avec `importer` (import d'usage des transcripts des sessions retenues, puis relecture)."""
+    from agentwatch.reports import derived_cache as DC
     case_insensitive = bool(cfg.get("case_insensitive_paths", False))
-    rows: list[dict[str, Any]] = []
+    fb = feedback or {}
     skipped = {"client_filter": 0, "empty": 0, "out_of_window": 0, "project_filter": 0}
-    from agentwatch.collector import session_index as SI
-    # * Fenetre : les sessions dont le dernier evenement est surement trop ancien ne sont pas ouvertes.
-    summaries = SI.store_summaries(store.home_s) if since_ns is not None else {}
-    for c, skey, _ in store.iter_sessions():
-        if client and c != client:
-            skipped["client_filter"] += 1
-            continue
-        if SI.outside_window(summaries, c, skey, since_ns):
-            skipped["out_of_window"] += 1
-            continue
-        view = load_session(store, c, skey, cfg)
-        if not view.calls and not view.markers:
-            skipped["empty"] += 1
-            continue
-        # * Fenetre sur le DERNIER evenement : une session longue encore active reste visible.
-        if since_ns is not None and (view.last_ns or 0) < since_ns:
-            skipped["out_of_window"] += 1
-            continue
-        if not project_matches(project, view.project_dir):
-            skipped["project_filter"] += 1
-            continue
+
+    def build(view: Any, parts: tuple[str, ...], c: str, skey: str) -> dict[str, Any]:
         if importer is not None:
             # * Import d'usage (transcripts) seulement pour les sessions retenues, puis relecture.
             importer(c, skey)
             view = load_session(store, c, skey, cfg)
-        findings = run_detectors(view, cfg)
-        from agentwatch.reports.replacements import attach_replacements
-        attach_replacements(view, findings, cfg)
-        # * Gains estimes tant que la vue est la : par signalement, et union des signalements actifs de la session.
-        attach_savings(view, findings, cfg)
-        savings_union = estimate_union(view, [f for f in findings if not _false_positive(f, feedback or {})], cfg)
-        # * Tokens de la session, sous-agents compris, selon la ventilation des tokens (source la plus complete de chaque
-        #   agent) : meme perimetre pour Claude et Codex, et une tranche n'en a jamais plus que la session entiere.
-        session_usage = session_totals(view)
-        # * Cle de motif calculee UNE fois par signalement : l'agregation, les groupes et le tableau par session la relisent.
-        keys = [pattern_key(f) for f in findings]
-        # * Seuls les appels cites par un signalement sont relus ensuite (couts des motifs et de l'union) : garder tous
-        #   les appels de toutes les sessions de la fenetre coutait ~2,5 Ko par appel jusqu'a la fin (+80 Mo sur 30 jours).
-        referenced = {key for f in findings for key in f.calls}
-        rows.append({
-            "client": c, "session_key": skey, "session_id": view.session_id or skey,
-            "project_dir": view.project_dir, "project_key": _project_key(view.project_dir, case_insensitive),
-            "first_time": view.first_time, "last_time": view.last_time, "last_ns": view.last_ns or 0,
-            "calls": len(view.calls), "errors": sum(1 for x in view.calls if x.status in _ERRORS),
-            "findings": findings, "pattern_keys": keys, "shapes": session_shapes(view, cfg),
-            "mcp_servers": mcp_servers_of(view.calls),
-            "call_index": {c.key: c for c in view.calls if c.key in referenced}, "savings_union": savings_union,
-            "tokens": session_usage["all_tokens"] if session_usage else None,
-        })
+        out: dict[str, Any] = {}
+        if "trends" in parts:
+            out["trends"] = _session_part(view, cfg, fb)
+        if "shapes" in parts:
+            out["shapes"] = session_shapes(view, cfg)
+        return out
+
+    rows = [_row(c, skey, values["trends"], values["shapes"], case_insensitive) for c, skey, _base, values in
+            DC.collect(store, cfg, ("trends", "shapes"), build, client=client, project=project, since_ns=since_ns,
+                       skipped=skipped, accept=lambda name, part: name != "trends" or _part_ok(part, fb),
+                       cache=cache and importer is None)]
     rows.sort(key=lambda r: r["last_ns"], reverse=True)
     return rows, skipped
 

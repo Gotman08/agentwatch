@@ -924,30 +924,20 @@ def mine_patterns(shapes_iter: Iterable[dict[str, Any]], min_sessions: int = 3,
 
 # ---------------------------------------------------------------------------------------------- rapport multi-sessions
 def collect_shapes(store: Any, cfg: dict[str, Any], *, client: str | None = None, project: str | None = None,
-                   since_ns: int | None = None) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """Formes de chaque session du magasin dans la fenetre (dernier evenement apres `since_ns`), filtrees."""
-    from agentwatch.core.session import load_session, project_matches
-    rows: list[dict[str, Any]] = []
+                   since_ns: int | None = None, cache: bool = True) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Formes de chaque session du magasin dans la fenetre (dernier evenement apres `since_ns`), filtrees.
+
+    # * Formes gardees par session sous `<home>/index/derived` (reports/derived_cache.py) : une session inchangee
+    #   n'est pas rechargee ; la fenetre et `--project` se jugent avant tout chargement quand c'est sur."""
+    from agentwatch.reports import derived_cache as DC
     skipped = {"client_filter": 0, "empty": 0, "out_of_window": 0, "project_filter": 0}
-    from agentwatch.collector import session_index as SI
-    # * Fenetre : les sessions dont le dernier evenement est surement trop ancien ne sont pas ouvertes.
-    summaries = SI.store_summaries(store.home_s) if since_ns is not None else {}
-    for c, skey, _ in store.iter_sessions():
-        if client and c != client:
-            skipped["client_filter"] += 1
-            continue
-        if SI.outside_window(summaries, c, skey, since_ns):
-            skipped["out_of_window"] += 1
-            continue
-        view = load_session(store, c, skey, cfg)
-        if not view.calls and not view.markers:
-            skipped["empty"] += 1
-        elif since_ns is not None and (view.last_ns or 0) < since_ns:
-            skipped["out_of_window"] += 1
-        elif not project_matches(project, view.project_dir):
-            skipped["project_filter"] += 1
-        else:
-            rows.append(session_shapes(view, cfg))
+
+    def build(view: SessionView, _parts: tuple[str, ...], _client: str, _skey: str) -> dict[str, Any]:
+        return {"shapes": session_shapes(view, cfg)}
+
+    rows = [values["shapes"] for _c, _k, _base, values in
+            DC.collect(store, cfg, ("shapes",), build, client=client, project=project, since_ns=since_ns,
+                       skipped=skipped, cache=cache)]
     return rows, skipped
 
 
