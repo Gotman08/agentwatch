@@ -19,10 +19,11 @@
 # ! Confidentialite : appels construits comme des payloads de hook et passes par l'adaptateur Claude Code puis
 #   `sanitize_event` (memes parametres retenus, memes empreintes HMAC). Invites et messages : longueurs, empreintes de
 #   paragraphes et signatures MinHash (helpers des rollouts), jamais le texte. L'etat ne garde aucun texte : l'entree
-#   d'un appel encore ouvert entre deux passages est relue dans le transcript (octet de sa ligne).
+#   d'un appel encore ouvert entre deux passages est relue dans le transcript (octet de sa ligne). Pendant un passage,
+#   la fin d'un appel reprend son debut deja adapte (memoire seulement) : l'entree n'est analysee qu'une fois.
 # * Reprise ou bifurcation d'une session : le nouveau transcript commence par l'historique du parent recopie ligne a
 #   ligne (memes uuid, requestId, heures et usage ; seul sessionId change). Constate le 2026-12-07 : 7 sessions sur 114
-#   recopient 1 064 requetes d'une autre. Les lignes recopiees (uuid connu d'un transcript ne avant, voir
+#   recopient 1 064 requetes d'une autre. Les lignes recopiees (uuid connu du transcript d'origine, voir
 #   transcripts._lineage) sont marquees `inherited_from_parent` (contrat C7) et leurs requetes ne comptent pas.
 # * Une ligne au format inattendu (champ d'un autre type) est comptee et sautee : elle ne bloque jamais la suite du
 #   fichier (sinon relu, et en echec, a chaque passage).
@@ -30,9 +31,11 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import os
+import time
 from typing import Any
 
 from agentwatch import CLIENT_CLAUDE_CODE
@@ -57,6 +60,7 @@ _INTERRUPT = "[Request interrupted by user"
 _RAW = (("input", "input_tokens"), ("cache_write", "cache_creation_input_tokens"),
         ("cache_read", "cache_read_input_tokens"), ("output", "output_tokens"))
 _MAX_CLOSED, _MAX_EMIT, _MAX_API, _MAX_HELD = 50, 2000, 64, 2000
+_MAX_STARTS = 1000                         # * debuts d'appels gardes pour leur fin (`TranscriptReader._starts`)
 _SIGS: dict[bytes, Any] = {}               # * parametres MinHash par cle locale (calcules une fois par processus)
 _LINE_ERRORS = (TypeError, ValueError, KeyError, AttributeError, IndexError, OverflowError, RecursionError)
 # * Evenements d'une ligne recopiee qui restent ceux de la session : son debut, et l'etat de son contexte (inventaire).
@@ -220,6 +224,16 @@ def _init_state(state: dict[str, Any] | None) -> dict[str, Any]:
     return st
 
 
+def _tree_copy(v: Any) -> Any:
+    """Copie profonde d'un evenement (arbre JSON : dict, list, scalaires) ; 2,3 fois plus rapide que copy.deepcopy
+    (mesure le 2026-12-11 sur 635 debuts d'appels : 60 contre 140 us). Autre type : copy.deepcopy."""
+    if isinstance(v, dict):
+        return {k: _tree_copy(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_tree_copy(x) for x in v]
+    return v if v is None or isinstance(v, (str, int, float)) else copy.deepcopy(v)
+
+
 class TranscriptReader:
     """Lignes d'un transcript -> evenements AgentWatch. Etat serialisable (`st`) entre deux passages.
 
@@ -248,6 +262,7 @@ class TranscriptReader:
         self.events: list[dict[str, Any]] = []
         self._src: dict[str, Any] | None = None
         self._inputs: dict[str, Any] = {}       # * entrees des appels ouverts lues pendant CE passage (jamais dans l'etat)
+        self._starts: dict[str, tuple[dict[str, Any], str | None, bool, dict[str, Any]]] = {}   # * voir `_start_event`
         self._inh = False                       # * ligne en cours recopiee de l'historique d'une autre session
         self._more = False                      # * lecture bornee par `max_bytes` : la suite au passage suivant
         self.new_bad_lines = 0
@@ -255,12 +270,21 @@ class TranscriptReader:
         self._init_copy()
 
     def _init_copy(self) -> None:
-        """Copie d'historique a reconnaitre (`info["copied_uuids"]`) : suivie tant que la premiere requete propre n'est
-        pas lue ; jamais pour un fichier dont une requete est deja lue sans copie."""
+        """Copie d'historique a reconnaitre (`info["copied_uuids"]`, origines `copy_paths`) : suivie jusqu'a la premiere
+        ligne posterieure au moment ou elle est decidee (`until_ns`, voir `_check_copied`) ; jamais pour un fichier dont
+        une requete est deja lue sans copie."""
         copied = self.info.get("copied_uuids")
-        if copied is not None and self.st["copy"] is None and not self.st["first_rid"]:
-            self.st["copy"] = {"from": list(self.info.get("copy_from") or []), "done": False, "lines": 0, "requests": 0}
-        self._copied = copied if (self.st["copy"] or {}).get("done") is False else None
+        copy = self.st["copy"]
+        if copied is not None and copy is None and not self.st["first_rid"]:
+            copy = self.st["copy"] = {"from": list(self.info.get("copy_from") or []), "done": False, "lines": 0,
+                                      "requests": 0, "paths": list(self.info.get("copy_paths") or []),
+                                      "until_ns": self.now_ns or time.time_ns()}
+        elif isinstance(copy, dict) and copy.get("done") is False:
+            if copied is None:
+                copy["done"] = True             # * plus aucune origine reconnue (etat d'une version anterieure)
+            elif "until_ns" not in copy:
+                copy.update({"paths": list(self.info.get("copy_paths") or []), "until_ns": self.now_ns or time.time_ns()})
+        self._copied = copied if (copy or {}).get("done") is False else None
 
     # ------------------------------------------------------------------ identite
     @property
@@ -412,9 +436,9 @@ class TranscriptReader:
             self._count("<ligne JSON non objet>")
             return
         t = o.get("type")
-        if self._copied is not None:
-            self._check_copied(o, t)
         ns = iso_to_ns(o.get("timestamp"))
+        if self._copied is not None:
+            self._check_copied(o, ns)
         if ns is not None:
             self.st["last_ns"] = ns
             if self.st["first_ns"] is None:
@@ -440,20 +464,25 @@ class TranscriptReader:
         else:
             self._count(f"ligne {t}" + (f":{o.get('subtype')}" if t == "system" else ""))
 
-    def _check_copied(self, o: dict[str, Any], t: Any) -> None:
-        """Ligne recopiee de l'historique d'une session anterieure (uuid connu) : `_inh` le temps de la ligne. La copie
-        est un bloc au debut du fichier ; la premiere requete propre (uuid nouveau) la termine, la suite est propre."""
-        if self.st["copy"] is None:          # * etat remis a zero (fichier tronque) : plus de copie suivie
+    def _check_copied(self, o: dict[str, Any], ns: int | None) -> None:
+        """Ligne recopiee de l'historique d'une session anterieure (uuid connu) : `_inh` le temps de la ligne. Chaque
+        ligne est cherchee, meme apres une requete propre.
+        # ! S'arreter a la premiere requete inconnue comptait deux fois toute la suite de la copie : constate, une
+        #   requete propre en 28e position de 89af983b, lu comme une copie, y faisait recompter 126 requetes communes
+        #   (43 088 728 tokens). La copie est finie a la premiere ligne datee d'apres le moment ou elle a ete decidee
+        #   (`until_ns`) : une ligne recopiee garde l'heure de son origine, anterieure a la naissance du fichier."""
+        copy = self.st["copy"]
+        if copy is None:                     # * etat remis a zero (fichier tronque) : plus de copie suivie
             self._copied = None
             return
         uuid = o.get("uuid")
         if isinstance(uuid, str) and uuid in (self._copied or ()):
             self._inh = True
-            self.st["copy"]["lines"] += 1
+            copy["lines"] += 1
             return
-        msg = o.get("message") if isinstance(o.get("message"), dict) else {}
-        if t == "assistant" and _str(msg.get("model")) != "<synthetic>" and (_str(o.get("requestId")) or _str(msg.get("id"))):
-            self.st["copy"]["done"] = True
+        until = copy.get("until_ns")
+        if until is not None and ns is not None and ns > until:
+            copy["done"] = True
             self._copied = None
 
     def _note_context(self, o: dict[str, Any]) -> None:
@@ -722,7 +751,14 @@ class TranscriptReader:
                            **R.payload_facts(text, self.fp)})
 
     def _start_event(self, cid: str, call: dict[str, Any], ns: int | None, tool_input: Any) -> None:
-        ev = self._adapt({**self._payload(cid, call, tool_input), "hook_event_name": "PreToolUse"})
+        """Debut d'un appel. Appel encore ouvert : l'evenement rendu par l'adaptateur est garde en memoire pour sa fin
+        (`_starts` : payload hors entree, projet, entree absente, copie de l'evenement ; jamais dans l'etat), qui ne lit
+        alors que la reponse (`_end_event`)."""
+        payload = self._payload(cid, call, tool_input)
+        ev = self._adapt({**payload, "hook_event_name": "PreToolUse"})
+        if cid in self.st["calls"] and len(self._starts) < _MAX_STARTS:
+            payload["tool_input"] = None
+            self._starts[cid] = (payload, self._project(), tool_input is None, _tree_copy(ev))
         self._finish(ev, ns, self._eid("start", cid))
 
     def _held(self, cid: str, kind: str, ns: int | None, call: dict[str, Any]) -> bool:
@@ -861,20 +897,37 @@ class TranscriptReader:
         hook = self._hook(cid)
         if (hook and hook.get("end")) or self._held(cid, "end", ns, call):
             self._inputs.pop(cid, None)
+            self._starts.pop(cid, None)
             return
         self._end_event(cid, call, b, o, ns, text, tbytes, images, docs)
 
     def _end_event(self, cid: str, call: dict[str, Any], b: dict[str, Any], o: dict[str, Any], ns: int | None,
                    text: str, tbytes: int, images: int, docs: int) -> None:
         tur = o.get("toolUseResult")
-        payload = self._payload(cid, call, self._tool_input(cid, call))
+        payload = self._payload(cid, call, None)
+        # * Debut adapte pendant ce passage, dans le meme contexte : l'entree n'est ni relue ni analysee une 2e fois
+        #   (outil, empreinte, parametres, cible, commande shell : resultat identique). Sinon (fin lue a un passage
+        #   suivant, debut ecrit par les hooks ou retenu) : entree relue dans sa ligne et chemin complet.
+        start = self._starts.pop(cid, None)
+        if start is not None and (start[0] != payload or start[1] != self._project()):
+            start = None
+        if start is not None:
+            self._inputs.pop(cid, None)
+            missing = start[2]
+        else:
+            payload["tool_input"] = self._tool_input(cid, call)
+            missing = payload["tool_input"] is None
         if b.get("is_error") is True:
             payload.update({"hook_event_name": "PostToolUseFailure", "error": text or (tur if isinstance(tur, str) else None),
                             "is_interrupt": text.lstrip().startswith(_INTERRUPT)})
         else:
             payload.update({"hook_event_name": "PostToolUse", "tool_response": tur if tur is not None else b.get("content")})
-        ev = self._adapt(payload)
-        if payload["tool_input"] is None:
+        if start is not None:
+            ev = self.adapter.parse_tool_end(start[3], payload, self._ctx_cls(self.cfg, self.fp, self._project()))
+            ev["evidence"].pop("payload_keys", None)
+        else:
+            ev = self._adapt(payload)
+        if missing:
             ev["warnings"].append("tool_input not found again in the transcript")
         # * Taille lue par le modele (le contenu du bloc), pas la reponse structuree de l'outil.
         ev["output_size_bytes"], ev["output_size_source"] = tbytes, "transcript_tool_result_content"
@@ -996,6 +1049,124 @@ class TranscriptReader:
     def calls_without_hooks(self) -> int:
         """Appels du transcript lus dans ce passage et inconnus des hooks (tous, sans hooks)."""
         return max(0, self.st["calls_seen"] - self.st["calls_from_hooks"])
+
+
+class ModelCallsReader(TranscriptReader):
+    """Requetes au modele ecrites hors de la conversation : `<session>/subagents/model-calls/*.record` (resume de
+    compaction, `source: compact`). Chaque reponse (`came`, avec son usage) devient un releve par requete du fil
+    principal (contrat C1), marque `model_call_source` et `compaction`, comptee dans les totaux de la session ; la
+    demande (`sent`) donne le modele. Dedoublonne par identifiant de requete (`came.requestId`).
+
+    # * Constate le 2026-12-11 : 7 sessions, 33 resumes de compaction (348 497 tokens de sortie), aucun dans le
+    #   transcript principal, qui n'en garde que la ligne `compact_boundary` (sans usage) ; ils manquaient a tous les
+    #   totaux et a tous les couts. Format : triplets `attachment` model_call `sent` -> `user` isMeta (la demande, jamais
+    #   lue) -> `attachment` model_call `came`, relies par parentUuid.
+    # ! Aucun texte lu : seuls le modele, l'identifiant de requete, les compteurs et les heures."""
+
+    _LINKS = 64                       # * lignes recentes gardees pour relier une reponse a sa demande
+
+    def __init__(self, *args: Any, **kw: Any) -> None:
+        super().__init__(*args, **kw)
+        self.st["started"] = True     # * aucun debut de session ni de sous-agent : le fichier n'est pas un fil
+        self.st.setdefault("links", {})
+
+    def _feed(self, raw: bytes, offset: int) -> None:
+        self.st["line_no"] += 1
+        self._src = {"file": os.path.basename(self.info["path"]), "line": self.st["line_no"], "offset": offset}
+        try:
+            o = json.loads(raw)
+        except ValueError:
+            self._count("<ligne JSON invalide>")
+            return
+        if not isinstance(o, dict):
+            self._count("<ligne JSON non objet>")
+            return
+        ns = iso_to_ns(o.get("timestamp"))
+        if ns is not None:
+            self.st["last_ns"] = ns
+            if self.st["first_ns"] is None:
+                self.st["first_ns"] = ns
+        self._note_context(o)
+        uid, links = _str(o.get("uuid")), self.st.setdefault("links", {})     # * etat remis a zero : recree
+        a = o.get("attachment") if o.get("type") == "attachment" else None
+        if not isinstance(a, dict) or a.get("type") != "model_call":
+            if uid:
+                links[uid] = [_str(o.get("parentUuid")), None, None]
+            self._count(f"ligne {o.get('type')}")
+        else:
+            sent = a.get("sent") if isinstance(a.get("sent"), dict) else None
+            if uid:
+                links[uid] = [_str(o.get("parentUuid")), _str(sent.get("model")) if sent else None, ns if sent else None]
+            if isinstance(a.get("came"), dict):
+                self._on_came(o, a, a["came"], ns)
+            elif sent is None:
+                self._count("<model_call sans demande ni reponse>")
+        for k in list(links)[:-self._LINKS]:
+            del links[k]
+
+    def _sent_of(self, parent: Any) -> tuple[str | None, int | None]:
+        """(modele, heure) de la demande d'une reponse : en remontant ses parents (demande -> invite -> reponse)."""
+        links = self.st.get("links") or {}
+        for _ in range(4):
+            row = links.get(parent) if isinstance(parent, str) else None
+            if row is None:
+                break
+            if row[1] is not None or row[2] is not None:
+                return row[1], row[2]
+            parent = row[0]
+        return None, None
+
+    def _on_came(self, o: dict[str, Any], a: dict[str, Any], came: dict[str, Any], ns: int | None) -> None:
+        usage = came.get("usage")
+        if not isinstance(usage, dict):
+            self._count("<reponse sans usage ecrit>")         # * demande interrompue ou sans reponse : rien a compter
+            return
+        rid = _str(came.get("requestId")) or _str(o.get("uuid"))
+        if rid is None:
+            self._count("<reponse sans identifiant>")
+            return
+        closed = self.st["closed"]
+        if rid in closed:
+            self._count("<reponse deja lue>")
+            return
+        closed.append(rid)
+        del closed[:-_MAX_CLOSED]
+        model, sent_ns = self._sent_of(o.get("parentUuid"))
+        model = model or self.st.get("model")
+        if model:
+            self.st["model"] = model
+        obs = _observation({"usage": usage, "stop_reason": came.get("stop_reason")})
+        vals = {k: (None if k in obs["mismatch"] else v) for k, v in obs["u"].items()}
+        self.st["requests"] += 1
+        self._add_totals(vals, obs["w"])
+        self.st["first_req_ns"] = self.st["first_req_ns"] or ns
+        self.st["last_req_ns"] = ns or self.st["last_req_ns"]
+        inp, cw, cr, out = vals["input"], vals["cache_write"], vals["cache_read"], vals["output"]
+        source = _str(a.get("source"))
+        # * Ni rang (`index`) ni fenetre : la requete n'appartient a aucune fenetre de la conversation (analyses du
+        #   contexte par rang inchangees) ; elle compte dans les totaux, les couts et le temps du modele.
+        u = {"scope": "response", "source": SOURCE, "thread_id": self.session_id, "agent_id": None,
+             "format": "claude_message", "index": None, "response_id": rid, "window": None,
+             "model_call_source": source, "compaction": source == "compact", "consumed_outputs": 0, "emitted_calls": 0,
+             "input_tokens": inp + cw + cr if None not in (inp, cw, cr) else None, "cached_input_tokens": cr,
+             "cache_write_input_tokens": cw, "cache_write_5m": obs["w"][0], "cache_write_1h": obs["w"][1],
+             "output_tokens": out, "reasoning_output_tokens": 0, "stop_reason": _str(came.get("stop_reason")),
+             "service_tier": obs.get("tier"),
+             "latency_ms": max(0, (ns - sent_ns) // 1_000_000) if ns is not None and sent_ns is not None else None}
+        ev = S.empty_event()
+        ev.update({"phase": S.PHASE_USAGE, "session_id": self.session_id, "agent_id": None, "agent_type": None,
+                   "model": model, "hook_event_name": "transcript_model_call_usage", "cwd": self.st.get("cwd"),
+                   "project_dir": self._project(), "usage": u})
+        ev["evidence"]["usage_basis"] = "terminal" if obs["terminal"] else "last_block_without_stop_reason"
+        if obs["mismatch"]:
+            ev["evidence"]["usage_conflicts"] = obs["mismatch"]
+        if any(v is not None for v in obs["u"].values()):
+            self._finish(ev, ns, self._eid("usage", rid))
+        else:
+            self._count("<requete sans usage ecrit>")
+
+    def _start_marker(self) -> None:
+        self.st["started"] = True
 
 
 def _groups(kind: str, entries: dict[str, Any]) -> list[dict[str, list[Any]]]:

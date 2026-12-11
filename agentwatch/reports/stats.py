@@ -383,15 +383,20 @@ def compaction_requests(view: SessionView) -> dict[str, str]:
     tokens reels mais ne repond pas a la conversation. Seule la ligne `compacted` etablit que l'historique a ete
     remplace : une demande n'est jamais presentee comme une compaction reussie sans elle.
 
-    Base : "identifiant" (compaction_response_id ecrit par Codex dans la ligne `compacted`) ou "position" (imports
+    Base : "identifiant" (compaction_response_id ecrit par Codex dans la ligne `compacted`), "position" (imports
     anterieurs sans cet identifiant : releve du meme fil qui precede la ligne `compacted` de 5 s au plus ; rollouts Codex
-    seulement).
+    seulement) ou "enregistrement" (Claude Code : requete de resume ecrite a part, `subagents/model-calls`, releve marque
+    `compaction` a l'import).
 
     # * Constate le 2026-09-19 : 180 demandes sur 180 designees par leur identifiant sont le releve juste avant la ligne.
     """
     per_agent: dict[str, tuple[list[int], list[str]]] = {}
+    out: dict[str, str] = {}
     for m in view.markers:
         u = m.meta.get("usage") if m.phase == S.PHASE_USAGE else None
+        if isinstance(u, dict) and u.get("scope") == "response" and u.get("compaction") is True and u.get("response_id"):
+            out[str(u["response_id"])] = "enregistrement"
+            continue
         # ! Repli par position : rollouts Codex seulement. Un transcript Claude n'ecrit pas la requete de resume : la
         #   derniere reponse avant une compaction y est une vraie reponse, pas une demande de compaction.
         if isinstance(u, dict) and u.get("scope") == "response" and u.get("response_id") and u.get("source") == _ROLLOUT_SOURCE:
@@ -401,7 +406,6 @@ def compaction_requests(view: SessionView) -> dict[str, str]:
     for ns_list, ids in per_agent.values():
         order = sorted(range(len(ns_list)), key=lambda i: ns_list[i])
         ns_list[:], ids[:] = [ns_list[i] for i in order], [ids[i] for i in order]
-    out: dict[str, str] = {}
     for m in view.markers:
         if m.phase != S.PHASE_COMPACT_END:
             continue
@@ -494,7 +498,10 @@ def _claude_responses_summary(view: SessionView, session: dict[str, Any] | None,
     t = token_breakdown(view)["totals"]
     alloc_n, alloc_split = _allocated_calls(view)
     main, subs = t["split"]["main"], t["split"]["subagents"]
-    status = (f"mesure depuis les transcripts Claude : {t['requests']} requetes du modele ; entree non mise en cache "
+    comp = compaction_requests(view)
+    status = (f"mesure depuis les transcripts Claude : {t['requests']} requetes du modele"
+              + (f", dont {len(comp)} demande(s) de compaction (resume ecrit a part par le client)" if comp else "")
+              + " ; entree non mise en cache "
               f"{t['uncached_input']} (dont ecriture en cache {t['cache_write']}), lue en cache {t['cached_input']}, "
               f"sortie {t['output']} ; fil principal {main['requests']} requete(s), sous-agents {subs['requests']} requete(s)")
     return {

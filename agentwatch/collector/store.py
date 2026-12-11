@@ -102,8 +102,9 @@ def spool_name_info(name: str) -> tuple[int | None, str]:
     return int(head), (_TAG_ORIGINS.get(parts[3], ORIGIN_HOOKS) if len(parts) == 4 else ORIGIN_HOOKS)
 
 
-def atomic_write_bytes(path: str | os.PathLike[str], data: bytes, fsync: bool = True) -> None:
-    """Ecrit `data` dans `path` via un fichier temporaire + os.replace (atomique par volume).
+def atomic_write_bytes(path: str | os.PathLike[str], data: bytes | list[bytes], fsync: bool = True) -> None:
+    """Ecrit `data` dans `path` via un fichier temporaire + os.replace (atomique par volume). Une liste de morceaux est
+    ecrite morceau par morceau, sans les joindre en memoire.
 
     # * `fsync=False` : etat recalculable (curseurs d'import) ; l'atomicite reste, seule la durabilite immediate
     #   est abandonnee (un etat perdu fait relire des lignes, dedoublonnees par event_id)."""
@@ -114,7 +115,8 @@ def atomic_write_bytes(path: str | os.PathLike[str], data: bytes, fsync: bool = 
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
     try:
         with os.fdopen(fd, "wb") as fh:
-            fh.write(data)
+            for chunk in (data if isinstance(data, list) else (data,)):
+                fh.write(chunk)
             fh.flush()
             try:
                 if fsync:
@@ -167,6 +169,16 @@ def reduce_event(ev: dict[str, Any], limit: int) -> bytes | None:
         ev["session_meta"] = {"_dropped": _REDUCED}
     data = _encoded(ev)
     return data if len(data) <= limit else None
+
+
+def encode_import_event(ev: dict[str, Any], limit: int) -> tuple[bytes | None, bool]:
+    """(ligne JSONL de l'evenement importe, fin de ligne comprise, reduite au-dela de `limit` octets comme dans
+    `write_import_events` ; ou None s'il depasse encore la borne : ecarte), reduit ou non."""
+    data = _encoded(ev)
+    if not limit or len(data) <= limit:
+        return data + b"\n", False
+    data = reduce_event(ev, limit)
+    return (None, False) if data is None else (data + b"\n", True)
 
 
 def _read_dropped(path: str) -> int:
@@ -283,6 +295,25 @@ class EventStore:
     def diagnostics_dropped(self) -> int:
         """Nombre d'incidents supprimes par la rotation du journal depuis sa creation."""
         return _read_dropped(os.path.join(self.diagnostics_s, DIAG_DROPPED_NAME))
+
+    def write_import_lines(self, client: str, session_id: str | None, lines: list[bytes], summary: dict[str, Any],
+                           suffix: str, dropped: int = 0) -> str | None:
+        """Lot de lignes deja encodees (`encode_import_event`) -> UN segment de la session, ecrit ligne a ligne (la
+        memoire d'un lot est celle de ses lignes, jamais doublee par leur jonction). `summary` : resume des heures des
+        evenements gardes (session_index.add) ; `dropped` : evenements ecartes du lot (un diagnostic, comme
+        `write_import_events`). Rend le chemin du segment, None s'il n'y a aucune ligne."""
+        from agentwatch.collector import session_index as SI
+        if dropped:
+            self.write_diagnostic("drop", {"client": client, "session_id": session_id, "reason": f"{_REDUCED} (import)",
+                                           "count": dropped})
+        if not lines:
+            return None
+        seg_dir = os.path.join(self.segments_s, client, session_key(session_id))
+        os.makedirs(longpath(seg_dir), exist_ok=True)
+        name = f"segment-{time.time_ns():020d}-{os.getpid()}{suffix}.jsonl"
+        atomic_write_bytes(os.path.join(seg_dir, name), lines)
+        SI.record_segment(seg_dir, name, sum(len(x) for x in lines), summary)
+        return os.path.join(seg_dir, name)
 
     def write_import_events(self, client: str, session_id: str | None, events: list[dict[str, Any]],
                             suffix: str) -> dict[str, Any]:

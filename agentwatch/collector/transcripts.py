@@ -3,19 +3,20 @@
 # * Le hook ne recoit aucun compte de tokens et ne voit rien d'une session anterieure a son installation ; le
 #   transcript JSONL que le client ecrit de toute facon contient tout (voir claude_reader). Lecture seule, jamais
 #   dans le hook ; le fichier n'est jamais modifie.
-# * Decouverte : `<projets>/<slug>/<session>.jsonl` (fil principal) et `<slug>/<session>/subagents/**/agent-*.jsonl`
-#   (sous-agents, avec leur `agent-*.meta.json`). Tout chemin passe par `longpath` : 265 transcripts de sous-agents
+# * Decouverte : `<projets>/<slug>/<session>.jsonl` (fil principal), `<slug>/<session>/subagents/**/agent-*.jsonl`
+#   (sous-agents, avec leur `agent-*.meta.json`) et `<slug>/<session>/subagents/model-calls/*.record` (requetes au modele
+#   hors conversation : resumes de compaction, comptes avec le fil principal, voir CR.ModelCallsReader). Tout chemin passe par `longpath` : 265 transcripts de sous-agents
 #   sur 847 (et 1 fil principal sur 114) atteignent 260 caracteres (releve du 2026-12-07) et etaient ignores en silence.
 # * Import incremental (`import_changed`) : `<home>/import/claude-transcripts.json` (index : signature
 #   taille + date de chaque fichier, octet lu, requete encore ouverte) ; l'etat de lecture de chaque fichier est a
 #   part (`<home>/import/claude-transcripts/`), un passage sans changement ne lit que l'index et la liste des dossiers.
-#   Evenements ecrits en un segment JSONL par session et par passage (`EventStore.write_import_events`).
+#   Evenements ecrits en un segment JSONL par session et par passage (`_Writer`, `EventStore.write_import_lines`).
 # * Session deja suivie par les hooks : rien n'est double (contrat C4) ; s'ajoutent l'usage, l'inventaire du contexte,
 #   les messages, et les appels (ou la moitie d'appel), debuts de session, tours, compactions et sous-agents que les
 #   hooks n'ont pas ecrits (`CR.HookSeen`). Hooks lances en arriere-plan : un debut ou une fin d'appel qu'ils n'ont pas
 #   encore ecrit est retenu `transcripts.hook_grace_s` (30 s) puis ecrit seulement s'ils ne l'ont toujours pas.
 # * Reprise ou bifurcation : l'historique recopie au debut du transcript est marque `inherited_from_parent` et hors des
-#   totaux (contrat C7, `_lineage`).
+#   totaux (contrat C7, `_lineage`) ; le sens de la copie se lit dans les requetes, pas dans les dates des fichiers.
 # * `parse_transcript`, `attribute_calls`, `totals` : lecture historique de l'usage par requete (inspection,
 #   claude_context, exemples), inchangee.
 # ! Seuls des nombres, des identifiants et des empreintes sont extraits : jamais le texte des invites, des reponses ni
@@ -35,8 +36,10 @@ from agentwatch import CLIENT_CLAUDE_CODE
 from agentwatch.collector import claude_reader as CR
 from agentwatch.collector import privacy as P
 from agentwatch.collector.claude_reader import as_count as _int
+from agentwatch.collector.rollout_io import iso_to_ns
 from agentwatch.collector.store import (ORIGIN_HOOKS, SEGMENTS_DIRNAME, SPOOL_DIRNAME, EventStore, atomic_write_json,
-                                        longpath, session_key, shortpath, spool_name_info)
+                                        encode_import_event, event_origin, longpath, session_key, shortpath,
+                                        spool_name_info)
 from agentwatch.core import normalize as N
 from agentwatch.core import schema as S
 from agentwatch.core.correlate import SessionView
@@ -47,7 +50,9 @@ METHOD = ("part de l'entree non mise en cache de la requete qui a consomme le re
 STATE_DIRNAME, STATE_FILENAME, STATES_DIRNAME = "import", "claude-transcripts.json", "claude-transcripts"
 INDEX_VERSION = 1
 SEGMENT_SUFFIX = "-transcript"
-FLUSH_EVENTS = 20_000                      # * evenements gardes en memoire avant d'ecrire un segment
+MODEL_CALLS_DIRNAME = "model-calls"        # * `<session>/subagents/model-calls/*.record` : requetes hors conversation
+FLUSH_EVENTS = 20_000                      # * evenements gardes en memoire (encodes) avant d'ecrire un segment
+FLUSH_BYTES = 16 * 1024 * 1024             # * ... ou octets de leurs lignes (`_Writer`)
 _SLUG_RE = re.compile(r"[^A-Za-z0-9]")
 # (cle AgentWatch, cle du transcript)
 _USAGE_KEYS: tuple[tuple[str, str], ...] = (("input_tokens", "input_tokens"), ("cache_creation_tokens", "cache_creation_input_tokens"),
@@ -61,6 +66,7 @@ _IMPORT_SUFFIXES = (SEGMENT_SUFFIX + ".jsonl", "-rollout.jsonl")
 _HOOK_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
 _HEAD_CACHE: dict[str, tuple[int, str | None]] = {}
 _UUID_CACHE: dict[tuple[tuple[str, int, int], ...], set[str]] = {}
+_PROFILE_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
 _INDEX_CACHE: dict[str, tuple[tuple[int, int] | None, dict[str, Any]]] = {}
 _SAVED_AT: dict[str, float] = {}
 _DIRTY: set[str] = set()           # * index modifie en memoire, ecriture differee (`_commit_index`) : `flush_index`
@@ -119,12 +125,15 @@ def _file_row(e: os.DirEntry[str], root: str, kind: str, session_id: str, agent_
 
 
 def _subagent_rows(sdir: str, root: str, session_id: str, out: dict[str, dict[str, Any]]) -> None:
-    """Transcripts `agent-<id>.jsonl` sous `<session>/subagents`, a toute profondeur (workflows/<wf>/...)."""
+    """Transcripts `agent-<id>.jsonl` sous `<session>/subagents`, a toute profondeur (workflows/<wf>/...), et requetes
+    au modele hors conversation (`model-calls/*.record`, genre "calls")."""
     stack = [sdir]
     while stack:
         metas: dict[str, str] = {}
         rows: list[dict[str, Any]] = []
-        for e in _entries(stack.pop()):
+        cur = stack.pop()
+        calls_dir = os.path.basename(cur) == MODEL_CALLS_DIRNAME
+        for e in _entries(cur):
             name = e.name
             if e.is_dir(follow_symlinks=False):
                 stack.append(shortpath(e.path))
@@ -134,6 +143,10 @@ def _subagent_rows(sdir: str, root: str, session_id: str, out: dict[str, dict[st
                 row = _file_row(e, root, "sub", session_id, name[len("agent-"):-len(".jsonl")])
                 if row is not None:
                     rows.append(row)
+            elif calls_dir and name.endswith(".record"):
+                row = _file_row(e, root, "calls", session_id, None)
+                if row is not None:
+                    out[row["key"]] = row
         for row in rows:
             row["meta_path"] = metas.get(row["agent_id"])
             out[row["key"]] = row
@@ -182,7 +195,7 @@ def find_transcripts(project_dir: str | None, session_id: str | None, cfg: dict[
     rows: dict[str, dict[str, Any]] = {}
     sdir = os.path.join(main[:-len(".jsonl")] if main.endswith(".jsonl") else main, "subagents")
     _subagent_rows(sdir, os.path.dirname(main), os.path.basename(main)[:-len(".jsonl")], rows)
-    return _fs_path(main), [_fs_path(r["path"]) for r in sorted(rows.values(), key=lambda r: r["path"])]
+    return _fs_path(main), [_fs_path(r["path"]) for r in sorted(rows.values(), key=lambda r: r["path"]) if r["kind"] == "sub"]
 
 
 # --------------------------------------------------------------------------- lecture historique de l'usage
@@ -566,6 +579,46 @@ def _agent_entry(row: dict[str, Any], meta: dict[str, Any], summ: dict[str, Any]
             "transcript": row["key"]}
 
 
+def _sum_known(values: list[Any]) -> int | None:
+    """Somme, ou None si une valeur manque (un champ absent n'est jamais un zero)."""
+    return None if any(not isinstance(v, int) for v in values) else sum(values)
+
+
+def merge_summaries(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
+    """Resume du lecteur (`CR.TranscriptReader.summary`) de deux fichiers du meme fil : requetes ajoutees, champs sommes
+    s'ils sont connus des deux cotes (un cote sans requete n'apporte rien), couverture recalculee. Le modele, les heures
+    et la copie d'historique restent ceux de `a`, completes par `b`."""
+    na, nb = int(a.get("requests") or 0), int(b.get("requests") or 0)
+    if not nb:
+        return a
+    if not na:
+        return {**b, "copied": a.get("copied"), "model": a.get("model") or b.get("model")}
+
+    def add(x: Any, y: Any) -> int | None:
+        return x + y if isinstance(x, int) and isinstance(y, int) else None
+    ca, cb = a.get("usage_coverage") or {}, b.get("usage_coverage") or {}
+    fields = {k: int((ca.get("field_requests") or {}).get(k) or 0) + int((cb.get("field_requests") or {}).get(k) or 0)
+              for k in set(ca.get("field_requests") or {}) | set(cb.get("field_requests") or {})}
+    complete = int(ca.get("complete_requests") or 0) + int(cb.get("complete_requests") or 0)
+    observed = [v for v in (a.get("observed_tokens"), b.get("observed_tokens")) if isinstance(v, int)]
+    n = na + nb
+    out = dict(a)
+    out.update({
+        "requests": n, "model": a.get("model") or b.get("model"),
+        "first_ns": min((v for v in (a.get("first_ns"), b.get("first_ns")) if v), default=None),
+        "last_ns": max((v for v in (a.get("last_ns"), b.get("last_ns")) if v), default=None),
+        "totals": {k: add((a.get("totals") or {}).get(k), (b.get("totals") or {}).get(k))
+                   for k in set(a.get("totals") or {}) | set(b.get("totals") or {})},
+        "raw": {k: add((a.get("raw") or {}).get(k), (b.get("raw") or {}).get(k))
+                for k in set(a.get("raw") or {}) | set(b.get("raw") or {})},
+        "total_tokens": add(a.get("total_tokens"), b.get("total_tokens")),
+        "observed_tokens": sum(observed) if observed else None,
+        "usage_coverage": {"requests": n, "complete_requests": complete, "missing_requests": n - complete,
+                           "field_requests": fields,
+                           "status": "complete" if complete == n else "partial" if observed else "missing"}})
+    return out
+
+
 def session_usage_events(session_id: str, files: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]],
                          key: bytes, cfg: dict[str, Any]) -> list[dict[str, Any]]:
     """Total de la session (contrat C3) : fil principal (usage) et un total par sous-agent (`session_meta.agents`).
@@ -581,18 +634,26 @@ def session_usage_events(session_id: str, files: list[tuple[dict[str, Any], dict
     main = next(((r, s) for r, _m, s in files if r["kind"] == "main"), None)
     agents = sorted(((r["agent_id"], _agent_entry(r, m, s)) for r, m, s in files if r["kind"] == "sub" and s.get("requests")),
                     key=lambda kv: (kv[1].get("first_ns") or 0, str(kv[0])))
-    if main is None and not agents:
+    calls = [s for r, _m, s in files if r["kind"] == "calls" and s.get("requests")]
+    if main is None and not agents and not calls:
         return []
     chunks = [dict(agents[i:i + AGENTS_PER_MARKER]) for i in range(0, len(agents), AGENTS_PER_MARKER)] or [{}]
     n = len(chunks)
     summ = main[1] if main else {"requests": 0, "totals": {}, "total_tokens": None, "observed_tokens": None,
                                  "usage_coverage": {"requests": 0, "status": "missing"}, "model": None}
+    for c in calls:
+        summ = merge_summaries(summ, c)
     usage = {"scope": "session", "source": CR.SOURCE, "thread_id": session_id, "agent_id": None, "format": "claude_message",
              "requests": summ["requests"], **summ["totals"], "reasoning_output_tokens": 0,
              "total_tokens": summ["total_tokens"], "observed_tokens": summ["observed_tokens"],
              "usage_coverage": summ["usage_coverage"]}
     meta: dict[str, Any] = {"transcript": os.path.basename(main[0]["path"]) if main else None,
-                            "subagent_transcripts": len(files) - bool(main), "agents": chunks[0]}
+                            "subagent_transcripts": sum(1 for r, _m, _s in files if r["kind"] == "sub"), "agents": chunks[0]}
+    if calls:
+        # * Requetes hors conversation (resumes de compaction) : comprises dans le total ci-dessus, detaillees ici.
+        meta["model_calls"] = {"requests": sum(int(c["requests"]) for c in calls),
+                               **{k: _sum_known([c["totals"].get(k) for c in calls])
+                                  for k in ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens")}}
     if n > 1:
         meta["agents_part"] = [0, n]
     if summ.get("copied"):
@@ -631,7 +692,8 @@ def _read_one(row: dict[str, Any], info: dict[str, Any], key: bytes, cfg: dict[s
     """Un passage du lecteur sur un fichier. `hold` (suivi incremental d'une session avec hooks) : debuts et fins pas
     encore ecrits par les hooks retenus `transcripts.hook_grace_s` (voir CR.TranscriptReader._held)."""
     hold_ns = int(_setting(cfg, "hook_grace_s", CR.HOOK_GRACE_NS / 1e9) * 1e9) if hold and hooks is not None else 0
-    reader = CR.TranscriptReader(info, key, cfg, state, hooks, now_ns=now_ns, hold_ns=hold_ns)
+    cls = CR.ModelCallsReader if row["kind"] == "calls" else CR.TranscriptReader
+    reader = cls(info, key, cfg, state, hooks, now_ns=now_ns, hold_ns=hold_ns)
     got = reader.read_new_lines(int(_setting(cfg, "max_line_bytes", CR.MAX_LINE_BYTES)), max_bytes)
     reader.finish_pass(now_ns, int(_setting(cfg, "request_idle_s", CR.REQUEST_IDLE_NS / 1e9) * 1e9), row.get("mtime_ns"))
     return reader, got
@@ -640,7 +702,11 @@ def _read_one(row: dict[str, Any], info: dict[str, Any], key: bytes, cfg: dict[s
 # --------------------------------------------------------------------------- reprise ou bifurcation (contrat C7)
 # * Un transcript repris (`--resume`, `--continue`) ou bifurque recopie a son debut l'historique de la session d'origine,
 #   ligne a ligne (memes uuid et requestId). Ses lignes recopiees sont reconnues par leur uuid, cherche dans les
-#   transcripts principaux du meme dossier de projet qui commencent par la MEME requete et sont nes avant lui.
+#   transcripts principaux du meme dossier de projet qui commencent par la MEME requete et dont il est la copie.
+# ! Le sens de la copie se lit dans le contenu (`_copy_direction`), jamais dans les dates des fichiers : sous Linux,
+#   Python n'a pas de date de creation et la date de modification est celle de la copie des fichiers (sauvegarde,
+#   synchronisation). Constate le 2026-12-11 : 3 groupes de reprises sur 5 lus a l'envers, une session d'origine a 0
+#   requete et sa reprise comptee pour tout l'historique.
 def _head_rid(path: str) -> str | None:
     """Identifiant de la premiere requete d'un transcript (`HEAD_SCAN_BYTES` lus au plus) ; garde en memoire (il ne
     change plus une fois ecrit), relu seulement si le fichier a change sans en avoir."""
@@ -678,7 +744,8 @@ def _head_rid(path: str) -> str | None:
 
 
 def _birth_ns(path: str) -> int | None:
-    """Date de creation du fichier ; ? a defaut (Linux), sa date de modification, approximative."""
+    """Date de creation du fichier la ou le systeme la donne, sinon sa date de modification. ! Ne departage que deux
+    transcripts aux requetes identiques (`_lineage`) : elle ne dit rien du sens d'une copie de fichiers."""
     try:
         st = os.stat(longpath(path))
     except OSError:
@@ -687,6 +754,83 @@ def _birth_ns(path: str) -> int | None:
     if born is None and os.name == "nt":
         born = st.st_ctime_ns                 # * Windows avant Python 3.12 : date de creation
     return int(born if born is not None else st.st_mtime_ns)
+
+
+def _profile(path: str) -> dict[str, Any] | None:
+    """Requetes d'un transcript dans l'ordre du fichier : {"rids", "set", "ts" (heure de leur premiere ligne),
+    "last_ns"} ; None s'il est illisible. En cache tant qu'il ne change pas (taille, date)."""
+    try:
+        st = os.stat(longpath(path))
+    except OSError:
+        return None
+    sig = (path, int(st.st_size), int(st.st_mtime_ns))
+    hit = _PROFILE_CACHE.get(sig)
+    if hit is not None:
+        return hit
+    rids: list[str] = []
+    times: list[int | None] = []
+    seen: set[str] = set()
+    try:
+        with open(longpath(path), "rb") as fh:
+            for line in iter(lambda: fh.readline(CR.MAX_LINE_BYTES + 1), b""):
+                if b'"assistant"' not in line:
+                    continue
+                try:
+                    o = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                msg = o.get("message") if isinstance(o, dict) and isinstance(o.get("message"), dict) else None
+                if msg is None or o.get("type") != "assistant" or msg.get("model") == "<synthetic>":
+                    continue
+                rid = CR._str(o.get("requestId")) or CR._str(msg.get("id"))
+                if rid and rid not in seen:
+                    seen.add(rid)
+                    rids.append(rid)
+                    times.append(iso_to_ns(o.get("timestamp")))
+    except OSError:
+        return None
+    known = [t for t in times if t is not None]
+    out = {"rids": rids, "set": seen, "ts": times, "last_ns": max(known) if known else None}
+    if len(_PROFILE_CACHE) >= 16:
+        _PROFILE_CACHE.clear()
+    _PROFILE_CACHE[sig] = out
+    return out
+
+
+_NO_EXTRA = object()
+
+
+def _first_extra(p: dict[str, Any], other: dict[str, Any]) -> Any:
+    """Heure de la premiere requete de `p` absente de `other` (None si non datee) ; `_NO_EXTRA` s'il n'y en a pas."""
+    theirs = other["set"]
+    return next((t for r, t in zip(p["rids"], p["ts"]) if r not in theirs), _NO_EXTRA)
+
+
+def _copy_direction(a: dict[str, Any], b: dict[str, Any]) -> bool | None:
+    """Sens de la copie entre deux transcripts qui commencent par la meme requete, d'apres leurs requetes : True si `b`
+    recopie `a`, False si `a` recopie `b`, None si le contenu ne tranche pas (memes requetes, heures absentes).
+
+    # * La copie reprend les requetes de l'origine (sauf une branche abandonnee : constate, la 28e requete de 89af983b
+    #   n'est dans aucune de ses deux reprises) puis ajoute les siennes, toutes posterieures au moment de la copie.
+    #   - L'un contient toutes les requetes de l'autre : si le plus grand a, en plus, une requete AU MILIEU de
+    #     l'historique commun (anterieure a la derniere du plus petit), c'est l'origine, dont le plus petit a saute une
+    #     branche ; sinon le plus petit est l'origine et le plus grand l'a continuee (reprise).
+    #   - Chacun a des requetes propres : l'origine est celui dont la premiere requete propre est la plus ancienne (la
+    #     copie n'ajoute les siennes qu'apres le moment de la copie)."""
+    ea, eb = _first_extra(a, b), _first_extra(b, a)
+    if ea is _NO_EXTRA and eb is _NO_EXTRA:
+        return None
+    if ea is not _NO_EXTRA and eb is not _NO_EXTRA:
+        if ea is None or eb is None or ea == eb:
+            return None
+        return bool(ea < eb)
+    if eb is not _NO_EXTRA:                              # * a est contenu dans b
+        if eb is None or a["last_ns"] is None:
+            return None
+        return bool(eb >= a["last_ns"])
+    if ea is None or b["last_ns"] is None:               # * b est contenu dans a
+        return None
+    return bool(ea < b["last_ns"])
 
 
 def _uuid_set(paths: list[str]) -> set[str]:
@@ -717,44 +861,69 @@ def _uuid_set(paths: list[str]) -> set[str]:
 
 
 def _needs_lineage(state: dict[str, Any] | None) -> bool:
-    """Le lecteur ne sait pas encore si le debut du fichier est recopie (fichier neuf, aucune requete lue), ou lit encore
-    la copie."""
+    """Le lecteur ne sait pas encore si le debut du fichier est recopie (fichier neuf, aucune requete lue), ou peut
+    encore lire des lignes recopiees (fin de la copie pas encore atteinte, voir CR.TranscriptReader._check_copied)."""
     if state is None:
         return True
     copy = state.get("copy")
     return (copy is None and not state.get("first_rid")) or (isinstance(copy, dict) and copy.get("done") is False)
 
 
-def _lineage(row: dict[str, Any], siblings: list[dict[str, Any]], files: dict[str, Any]) -> tuple[set[str] | None, list[str]]:
-    """(uuid des lignes des transcripts dont `row` recopie le debut, leurs sessions) ; (None, []) s'il n'y en a pas.
-    `siblings` : transcripts principaux du meme dossier de projet ; `files` : index (identifiant de premiere requete
-    deja connu)."""
+def _lineage(row: dict[str, Any], siblings: list[dict[str, Any]], files: dict[str, Any]) -> dict[str, Any] | None:
+    """Transcripts dont `row` recopie le debut : {"uuids" (de toutes leurs lignes), "from" (leurs sessions), "paths"} ;
+    None s'il n'y en a pas. `siblings` : transcripts principaux du meme dossier de projet ; `files` : index (identifiant
+    de premiere requete et part deja fixee des transcripts deja lus).
+
+    # * Un transcript deja lu a fixe sa part : il ne recopie `row` que s'il l'a dit (`copied.from` de son resume) ;
+    #   sinon il compte lui-meme ce qu'il partage avec `row`, qui le recopie donc (reprise lue en direct, encore sans
+    #   requete propre). Entre deux transcripts encore jamais lus, le contenu decide (`_copy_direction`) ; la date de
+    #   creation (a defaut, de modification) ne departage que des requetes identiques. Le resultat ne depend ni de
+    #   l'ordre de lecture ni des dates des fichiers : chaque requete commune est comptee une fois."""
     def first(r: dict[str, Any]) -> str | None:
         return (files.get(r["key"]) or {}).get("first_rid") or _head_rid(r["path"])
     rid = first(row)
     if not rid:
-        return None, []
-    born = _birth_ns(row["path"])
-    if born is None:
-        return None, []
+        return None
     sources = []
+    mine: dict[str, Any] | None = None
     for r in siblings:
         if r["key"] == row["key"] or r.get("kind") != "main" or first(r) != rid:
             continue
-        b = _birth_ns(r["path"])
-        if b is not None and (b, r["key"]) < (born, row["key"]):
+        entry = files.get(r["key"]) or {}
+        if entry.get("first_rid"):
+            copied = ((entry.get("summary") or {}).get("copied") or {}).get("from") or []
+            if str(row["session_id"]) not in copied:
+                sources.append(r)
+            continue
+        mine = mine or _profile(row["path"])
+        theirs = _profile(r["path"])
+        verdict = _copy_direction(theirs, mine) if theirs and mine else None
+        if verdict is None:
+            b, own = _birth_ns(r["path"]), _birth_ns(row["path"])
+            verdict = b is not None and own is not None and (b, r["key"]) < (own, row["key"])
+        if verdict:
             sources.append(r)
     if not sources:
-        return None, []
-    return _uuid_set([r["path"] for r in sources]), sorted(str(r["session_id"]) for r in sources)
+        return None
+    paths = sorted(r["path"] for r in sources)
+    return {"uuids": _uuid_set(paths), "from": sorted(str(r["session_id"]) for r in sources), "paths": paths}
 
 
 def _with_lineage(info: dict[str, Any], row: dict[str, Any], state: dict[str, Any] | None,
                   siblings: list[dict[str, Any]] | None, files: dict[str, Any]) -> dict[str, Any]:
-    if row["kind"] == "main" and siblings and _needs_lineage(state):
-        copied, sources = _lineage(row, siblings, files)
-        if copied is not None:
-            info = {**info, "copied_uuids": copied, "copy_from": sources}
+    if row["kind"] != "main" or not _needs_lineage(state):
+        return info
+    copy = (state or {}).get("copy")
+    if isinstance(copy, dict) and copy.get("paths"):
+        # * Copie dont la fin n'est pas encore lue : origines deja decidees, seul l'ensemble de leurs uuid est relu (en
+        #   cache tant qu'elles ne changent pas).
+        return {**info, "copied_uuids": _uuid_set(list(copy["paths"])), "copy_from": list(copy.get("from") or []),
+                "copy_paths": list(copy["paths"])}
+    if not siblings:
+        return info
+    found = _lineage(row, siblings, files)
+    if found is not None:
+        info = {**info, "copied_uuids": found["uuids"], "copy_from": found["from"], "copy_paths": found["paths"]}
     return info
 
 
@@ -768,12 +937,27 @@ def _note_bad_lines(store: EventStore, row: dict[str, Any], reader: CR.Transcrip
 
 
 class _Writer:
-    """Evenements d'une session ecrits par lots (un segment par lot), filtres par identifiant deja present."""
+    """Evenements d'une session ecrits par lots (un segment par lot), filtres par identifiant deja present.
+
+    # * Chaque evenement est encode des son ajout (reduit ou ecarte au-dela de `max_event_bytes`, comme
+    #   `EventStore.write_import_events`) : le lot garde ses lignes, pas les evenements, puis le segment est ecrit ligne
+    #   a ligne. Lot ecrit apres un ajout qui atteint `FLUSH_EVENTS` evenements ou `FLUSH_BYTES` octets. Constate le
+    #   2026-12-11 (session 430e9532, 305 sous-agents) : 19 848 evenements gardes en dicts, puis encodes et joints,
+    #   fixaient le pic de memoire de l'import (203 a 214 Mo)."""
 
     def __init__(self, store: EventStore, session_id: str, existing: set[str] | None = None) -> None:
+        from agentwatch.collector import session_index as SI
         self.store, self.session_id, self.existing = store, session_id, existing
-        self.buf: list[dict[str, Any]] = []
+        self._si = SI
+        self.limit = int(store.config.get("max_event_bytes", 0) or 0)
+        self._reset()
         self.stats = {"events": 0, "written": 0, "skipped": 0, "reduced": 0, "dropped": 0}
+
+    def _reset(self) -> None:
+        self.lines: list[bytes] = []
+        self.nbytes = 0
+        self.summary = self._si.empty()
+        self.reduced = self.dropped = 0
 
     def add(self, events: list[dict[str, Any]]) -> None:
         self.stats["events"] += len(events)
@@ -783,17 +967,26 @@ class _Writer:
                     self.stats["skipped"] += 1
                     continue
                 self.existing.add(ev["event_id"])
-            self.buf.append(ev)
-        if len(self.buf) >= FLUSH_EVENTS:
+            line, reduced = encode_import_event(ev, self.limit)
+            if line is None:
+                self.dropped += 1
+                continue
+            self.reduced += reduced
+            self.lines.append(line)
+            self.nbytes += len(line)
+            self._si.add(self.summary, ev.get("received_time_ns"), event_origin(ev))
+        if len(self.lines) >= FLUSH_EVENTS or self.nbytes >= FLUSH_BYTES:
             self.flush()
 
     def flush(self) -> None:
-        if not self.buf:
+        if not self.lines and not self.dropped:
             return
-        res = self.store.write_import_events(CLIENT_CLAUDE_CODE, self.session_id, self.buf, SEGMENT_SUFFIX)
-        self.buf = []
-        for k in ("written", "reduced", "dropped"):
-            self.stats[k] += res[k]
+        self.store.write_import_lines(CLIENT_CLAUDE_CODE, self.session_id, self.lines, self.summary, SEGMENT_SUFFIX,
+                                      self.dropped)
+        self.stats["written"] += len(self.lines)
+        self.stats["reduced"] += self.reduced
+        self.stats["dropped"] += self.dropped
+        self._reset()
 
 
 def _imported_ids(store: EventStore, session_id: str) -> set[str] | None:
@@ -1106,6 +1299,10 @@ def _session_rows(cfg: dict[str, Any], view: SessionView) -> list[dict[str, Any]
                         "agent_id": name[len("agent-"):-len(".jsonl")] if kind == "sub" else None,
                         "size": int(st.st_size), "mtime_ns": int(st.st_mtime_ns),
                         "meta_path": path[:-len(".jsonl")] + ".meta.json" if kind == "sub" else None})
+        calls: dict[str, dict[str, Any]] = {}
+        main_s = shortpath(str(main))
+        _subagent_rows(os.path.join(main_s[:-len(".jsonl")], "subagents"), root, str(view.session_id), calls)
+        out.extend(r for r in sorted(calls.values(), key=lambda r: r["key"]) if r["kind"] == "calls")
         return out
     return [r for r in discover_transcripts(cfg).values() if view.session_id and r["session_id"] == view.session_id]
 
@@ -1137,8 +1334,9 @@ def import_session(store: EventStore, cfg: dict[str, Any], client: str, skey: st
     summaries = []
     now_ns = time.time_ns()
     siblings = _main_siblings(main)
+    files = _index_for(store.home_s)["files"]        # * part deja fixee des transcripts lus par le suivi (`_lineage`)
     for row in sorted(rows, key=lambda r: (r["kind"] != "main", r["key"])):
-        info = _with_lineage(_info(row, metas.get(row["key"], {}), spawned), row, None, siblings, {})
+        info = _with_lineage(_info(row, metas.get(row["key"], {}), spawned), row, None, siblings, files)
         try:
             # * Relecture complete sans etat : rien n'est retenu pour les hooks (aucun passage suivant pour l'ecrire).
             reader, _got = _read_one(row, info, key, cfg, None, hooks, now_ns, hold=False)
@@ -1150,9 +1348,12 @@ def import_session(store: EventStore, cfg: dict[str, Any], client: str, skey: st
         summary["calls_matched"] += reader.st["allocations"]          # * appels avec une part d'usage attribuee
         summary["calls_without_hook_events"] += reader.calls_without_hooks()
         summary["warnings"].extend(_reader_warnings(row, reader))
-        if row is main:
-            summary.update({k: reader.summary()[k] for k in ("requests", "total_tokens", "observed_tokens", "usage_coverage",
-                                                              "copied")})
+    thread = next((s for r, _m, s in summaries if r is main), None)
+    for r, _m, s in summaries:
+        if r["kind"] == "calls" and thread is not None:
+            thread = merge_summaries(thread, s)          # * requetes hors conversation : comptees avec le fil principal
+    if thread is not None:
+        summary.update({k: thread[k] for k in ("requests", "total_tokens", "observed_tokens", "usage_coverage", "copied")})
     writer.add(session_usage_events(view.session_id, summaries, key, cfg))
     try:
         writer.flush()
@@ -1161,7 +1362,8 @@ def import_session(store: EventStore, cfg: dict[str, Any], client: str, skey: st
             mark_reimported(store.home_s, view.session_id)
     except OSError as exc:
         summary["warnings"].append(f"ecriture impossible ({type(exc).__name__}: {exc})")
-    summary.update({"transcript": main["path"], "subagent_transcripts": len(rows) - 1, "written": writer.stats["written"],
+    summary.update({"transcript": main["path"], "subagent_transcripts": sum(1 for r in rows if r["kind"] == "sub"),
+                    "written": writer.stats["written"],
                     "skipped": writer.stats["skipped"]})
     if writer.stats["dropped"]:
         summary["warnings"].append(f"{writer.stats['dropped']} evenement(s) trop volumineux ecarte(s) (max_event_bytes)")
@@ -1169,9 +1371,12 @@ def import_session(store: EventStore, cfg: dict[str, Any], client: str, skey: st
 
 
 def _main_siblings(main: dict[str, Any]) -> list[dict[str, Any]]:
-    """Transcripts principaux du dossier de projet de `main` (reprise ou bifurcation, voir `_lineage`)."""
+    """Transcripts principaux du dossier de projet de `main` (reprise ou bifurcation, voir `_lineage`), avec les cles
+    de l'index (`<projet>/<fichier>`)."""
     folder = os.path.dirname(main["path"])
-    rows = [{"key": e.name, "path": os.path.join(folder, e.name), "kind": "main", "session_id": e.name[:-len(".jsonl")]}
+    prefix = main["key"].rsplit("/", 1)[0] + "/" if "/" in main["key"] else ""
+    rows = [{"key": prefix + e.name, "path": os.path.join(folder, e.name), "kind": "main",
+             "session_id": e.name[:-len(".jsonl")]}
             for e in _entries(folder) if e.name.endswith(".jsonl") and e.is_file()]
     return [r if r["session_id"] != main["session_id"] else {**r, "key": main["key"]} for r in rows]
 
