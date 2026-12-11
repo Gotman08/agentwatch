@@ -136,6 +136,18 @@ def paragraph_signature(norm: str, sig: tuple[bytes, list[tuple[int, int]]]) -> 
     return "".join(f"{min((a * h + b) % _SIG_P for h in hs) & 0xFFFF:04x}" for a, b in params)
 
 
+def is_json_object(text: str) -> bool:
+    """Message fait d'un seul objet JSON : un etat structure envoye par un programme (pilote d'agents, `codex exec`),
+    pas une consigne ecrite. Seul le resultat est garde (un drapeau), jamais le texte."""
+    t = text.strip() if isinstance(text, str) else ""
+    if not (t.startswith("{") and t.endswith("}")):
+        return False
+    try:
+        return isinstance(json.loads(t), dict)
+    except ValueError:
+        return False
+
+
 def signature_similarity(s1: str, s2: str) -> float:
     """Part des valeurs egales entre deux signatures : estimation de la similarite de Jaccard des mots."""
     n = len(s1) // 4
@@ -599,6 +611,8 @@ def read_thread_meta(path: str, max_lines: int = 40) -> dict[str, Any] | None:
 
 def _meta_from_payload(p: dict[str, Any], tid: str | None) -> dict[str, Any]:
     src = p.get("source")
+    # * Origine du fil en clair (`exec` : `codex exec`, non interactif ; `vscode`, `cli`...) ; un sous-agent porte un objet.
+    session_source = src if isinstance(src, str) and not src.startswith("{") else None
     spawn: dict[str, Any] = {}
     if isinstance(src, str) and src.startswith("{"):
         try:
@@ -620,6 +634,7 @@ def _meta_from_payload(p: dict[str, Any], tid: str | None) -> dict[str, Any]:
             "cwd": clean_path(p.get("cwd")), "cli_version": p.get("cli_version") if isinstance(p.get("cli_version"), str) else None,
             "originator": p.get("originator") if isinstance(p.get("originator"), str) else None,
             "thread_source": p.get("thread_source") if isinstance(p.get("thread_source"), str) else None,
+            "session_source": session_source[:40] if session_source else None,
             "started": p.get("timestamp") if isinstance(p.get("timestamp"), str) else None}
     fork = _fork_of(p)
     if fork:
@@ -938,7 +953,7 @@ class RolloutReader:
         if isinstance(m.get("fork"), dict):
             m["fork"]["burst_ns"] = ns     # * le bloc rejoue du parent suit immediatement ce session_meta
         self.st["cwd"] = self.st.get("cwd") or m.get("cwd")
-        info = {k: m.get(k) for k in ("cli_version", "originator", "thread_source")}
+        info = {k: m.get(k) for k in ("cli_version", "originator", "thread_source", "session_source")}
         if self.agent_id:
             info.update({"agent_id": self.agent_id, "agent_type": self.agent_type, "agent_nickname": m.get("agent_nickname"),
                          "agent_path": m.get("agent_path"), "parent_thread_id": m.get("parent_id"), "depth": m.get("depth")})
@@ -1178,6 +1193,8 @@ class RolloutReader:
                 **{k: v for k, v in extra.items() if v is not None}}
         if with_sig and any(sigs):
             meta["paragraph_sigs"] = sigs
+        if with_sig and is_json_object(text):
+            meta["json_object"] = True
         if role == "assistant" and text:
             meta["declared"] = declared_intents(text)
         return meta

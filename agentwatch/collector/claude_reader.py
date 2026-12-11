@@ -331,6 +331,8 @@ class TranscriptReader:
                 **{k: v for k, v in extra.items() if v is not None}}
         if with_sig and any(sigs):
             meta["paragraph_sigs"] = sigs
+        if with_sig and R.is_json_object(text):
+            meta["json_object"] = True
         if role == "assistant" and text:
             meta["declared"] = R.declared_intents(text)
         return meta
