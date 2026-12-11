@@ -49,7 +49,7 @@ from agentwatch.detectors.repeated_guidance import instructions_file
 from agentwatch.reports import savings as SV
 
 SHAPES_VERSION = 1
-PROPOSALS_VERSION = "1.0"
+PROPOSALS_VERSION = "1.1"
 KINDS = ("call_sequence", "mcp_chain", "command", "guidance", "delegation")
 ARTIFACTS = ("skill", "mcp_tool", "script", "rule")
 DEFAULTS: dict[str, Any] = {
@@ -919,7 +919,14 @@ def mine_patterns(shapes_iter: Iterable[dict[str, Any]], min_sessions: int = 3,
     patterns.sort(key=_rank_key, reverse=True)
     for rank, p in enumerate(patterns, 1):
         p["rank"] = rank
-    return patterns[: int(st["max_patterns"])]
+    kept_patterns = patterns[: int(st["max_patterns"])]
+    # * Deux motifs differents au meme libelle (deux consignes de meme longueur...) : debut de leur cle ajoute, celui
+    #   qu'accepte `--draft`.
+    same = Counter(p["label"] for p in kept_patterns)
+    for p in kept_patterns:
+        if same[p["label"]] > 1:
+            p["label"] = f"{p['label']} [{p['key'].split(':', 1)[-1][:6]}]"
+    return kept_patterns
 
 
 # ---------------------------------------------------------------------------------------------- rapport multi-sessions

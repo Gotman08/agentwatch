@@ -19,6 +19,7 @@ from agentwatch.collector import session_index as SI
 from agentwatch.collector.store import EventStore
 from agentwatch.config import load_config
 from agentwatch.core import session as CS
+from agentwatch.detectors.base import Finding
 from agentwatch.reports import derived_cache as DC
 from agentwatch.reports import mcp_report as MR
 from agentwatch.reports import proposals as PR
@@ -313,6 +314,102 @@ class ProjectPrefilterTests(_Store):
             self.assertEqual(cli.main(argv), 0)
         self.assertEqual(set(seen), {("claude-code", "p2s1")})
         self.assertEqual(json.loads(out.getvalue())["client"], "tous")
+
+
+def _d_finding(pattern: list[str], recipe: str) -> Finding:
+    return Finding(rule_id="D.automation_candidates", rule_version="1", kind="automation_candidate", title="t",
+                   confidence="high", confidence_rationale="", calls=["k1"], call_refs=[], evidence={"pattern": pattern},
+                   explanation="", counter_indications=[], missing_data=[], observed_cost={},
+                   proposal={"recipe": {"name": recipe}}, validation_protocol=[])
+
+
+class DistinctLabelsTests(unittest.TestCase):
+    """Tableaux multi-sessions : deux lignes differentes ne se lisent jamais pareil (essai reel : 35 projets sur 49 au
+    meme chemin tronque, `sequence Read -> Edit` aux rangs 6, 11 et 28, deux consignes au meme libelle)."""
+
+    def test_sequence_label_comes_from_operation_and_target_class(self) -> None:
+        md = TR.pattern_key(_d_finding(["read|path.md|limit,offset", "edit|path.md|"], "Read -> Edit"))
+        py = TR.pattern_key(_d_finding(["read|path.py|limit,offset", "edit|path.py|"], "Read -> Edit"))
+        self.assertNotEqual(md[0], py[0])
+        self.assertEqual(md[1], "sequence read *.md -> edit *.md")
+        self.assertEqual(py[1], "sequence read *.py -> edit *.py")
+        shell = TR.pattern_key(_d_finding(["Bash|shell|cmd:git/status:read|", "Bash|shell|cmd:pytest:run_tests|"], "Bash -> Bash"))
+        self.assertEqual(shell[1], "sequence shell git status (read) -> shell pytest (run_tests)")
+
+    def test_colliding_labels_get_a_short_fingerprint(self) -> None:
+        patterns = {k: {"pattern_key": k, "label": "sequence read *.md -> edit *.md"}
+                    for k in ("D|read|path.md|limit,offset\x1fedit|path.md|", "D|read|path.md|\x1fedit|path.md|")}
+        patterns["A|x"] = {"pattern_key": "A|x", "label": "autre"}
+        added = TR._distinct_labels(patterns)
+        self.assertEqual(set(added), set(patterns) - {"A|x"})
+        labels = [p["label"] for p in patterns.values()]
+        self.assertEqual(len(set(labels)), 3)
+        self.assertEqual(patterns["A|x"]["label"], "autre")
+        self.assertRegex(labels[0], r"^sequence read \*\.md -> edit \*\.md \[[0-9a-f]{6}\]$")
+
+    def test_table_cells_cut_to_the_same_text_are_told_apart(self) -> None:
+        head = "outil en echec `" + "x" * 100
+        rows = [{"pattern_key": "B|a", "label": head + "a`"}, {"pattern_key": "B|b", "label": head + "b`"},
+                {"pattern_key": "C|c", "label": "court"}]
+        cells = TR._label_cells(rows)
+        self.assertEqual(len(set(cells)), 3)
+        self.assertEqual(cells[2], "court")
+        self.assertTrue(all(c.endswith("]") and len(c) <= 93 for c in cells[:2]))
+        self.assertTrue(TR._cell("y" * 120 + " [abc123]").endswith("... [abc123]"))
+
+    def test_project_paths_keep_their_distinguishing_tail(self) -> None:
+        base = "C:\\Users\\nicol\\AppData\\Roaming\\Claude\\scratch-workspaces\\5c587efe-b2e0-4b6c-9f2f-2c7d1b8a9e01\\"
+        paths = [base + f"scratch-2026-12-0{i}-efd48e" for i in range(1, 10)]
+        cells = TR._path_cells(paths + ["C:\\court"], 70)
+        self.assertEqual(len(set(cells.values())), 10)
+        self.assertEqual(cells["C:\\court"], "C:\\court")
+        for p in paths:
+            self.assertLessEqual(len(cells[p]), 70)
+            self.assertTrue(cells[p].startswith("C:\\Users\\nicol\\"))
+            self.assertTrue(cells[p].endswith(p.rsplit("\\", 1)[1]))
+        # * Meme debut et meme fin, milieu different : la fin du dossier coupe, puis une empreinte, les separent.
+        ws = [f"~/Documents/Codex/2026-10-23/work/engine-study-r3/{n}/worker/conversations/{n}abcdef0123456789/workspace"
+              for n in ("776290", "775815")]
+        cells = TR._path_cells(ws, 50)
+        self.assertEqual(len(set(cells.values())), 2)
+        self.assertTrue(all(c.endswith("/workspace") and len(c) <= 50 for c in cells.values()))
+        same = TR._path_cells(["/a/" + "m" * 80 + "1/z", "/a/" + "m" * 80 + "2/z"], 30)
+        self.assertEqual(len(set(same.values())), 2)
+
+    def test_markdown_tables_show_distinct_project_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            cfg = load_config(home)
+            base = "C:\\Users\\nicol\\AppData\\Roaming\\Claude\\scratch-workspaces\\5c587efe-b2e0-4b6c-9f2f\\"
+            for i in range(3):
+                s = Synth(home, session_id=f"w{i}", cwd=base + f"scratch-2026-12-0{i + 1}-efd48e")
+                s.n = i * 100
+                _read_twice_and_fail(s)
+            report = TR.build_trends(EventStore(home, cfg), cfg, {}, days=0, now_ns=NOW)
+            md = TR.render_trends_markdown(report)
+        part = md.split("## Par projet", 1)[1].split("\n\n", 2)[1]
+        rows = [line.split("|")[1].strip() for line in part.splitlines()[2:] if line.startswith("| `")]
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(len(set(rows)), 3)
+        self.assertTrue(all("efd48e" in r for r in rows))
+
+    def test_proposals_labels_are_distinct_and_usable_with_draft(self) -> None:
+        def shape(sid: str) -> dict[str, Any]:
+            cmd = {"op": "run_script", "label": "python script.py", "n": 2, "rt": 2, "st": 1, "chars": 400,
+                   "sv": PR._pack({"uncached_low": 10, "uncached_high": 20, "total_low": 10, "total_high": 20})}
+            return {"version": PR.SHAPES_VERSION, "client": "codex", "session_id": sid, "project": "/p", "model": "m",
+                    "first_ns": None, "last_ns": None, "first_time": "2026-12-01T08:00:00Z",
+                    "last_time": "2026-12-01T09:00:00Z", "calls": 10, "shapes": [], "tools": {}, "sequences": [],
+                    "chains": [], "commands": [dict(cmd, h="aaaa"), dict(cmd, h="bbbb")], "paragraphs": [],
+                    "delegations": [], "dropped": {}, "error": None}
+        patterns = PR.mine_patterns([shape(f"s{i}") for i in range(3)], 3)
+        labels = [p["label"] for p in patterns]
+        self.assertEqual(len(labels), 2)
+        self.assertEqual(len(set(labels)), 2)
+        for p in patterns:
+            fp = p["label"].rsplit("[", 1)[1].rstrip("]")
+            self.assertTrue(p["label"].startswith("commande run_script : python script.py ["))
+            self.assertIs(PR.select_pattern(patterns, fp), p)
 
 
 if __name__ == "__main__":

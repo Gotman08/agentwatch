@@ -14,6 +14,8 @@
 from __future__ import annotations
 
 import dataclasses
+import hashlib
+import re
 import time
 from collections import Counter
 from typing import Any, Callable
@@ -26,17 +28,18 @@ from agentwatch.core.correlate import Call
 from agentwatch.core.session import load_session
 from agentwatch.detectors import run_detectors
 from agentwatch.detectors.base import Finding, cost_tokens, finding_cost_union, observed_cost
-from agentwatch.reports.proposals import mine_patterns, pattern_lines, session_shapes
+from agentwatch.reports.proposals import _shape_label, mine_patterns, pattern_lines, session_shapes
 from agentwatch.reports.proposals import settings as proposal_settings
 from agentwatch.reports.savings import attach_savings, estimate_union, range_text, sum_estimates, token_range
 from agentwatch.reports.tokens import session_totals
 from agentwatch.detectors.tool_gap import mcp_servers_of, related_servers
 
-TRENDS_VERSION = "1.1"
+TRENDS_VERSION = "1.2"
 RULE_LETTERS = ("A", "B", "C", "D", "E", "F", "G", "H")
 UNKNOWN_PROJECT = "(inconnu)"
 _ERRORS = (S.STATUS_ERROR, S.STATUS_TIMEOUT, S.STATUS_DENIED)
 _CONF_RANK = {"high": 3, "medium": 2, "low": 1}
+_FP_SUFFIX = re.compile(r" \[[0-9a-f]{6}\]$")
 Importer = Callable[[str, str], Any]
 
 
@@ -80,7 +83,10 @@ def pattern_key(f: Finding) -> tuple[str, str]:
         pattern = [str(p) for p in (ev.get("pattern") or [])]
         recipe = f.proposal.get("recipe") if isinstance(f.proposal, dict) else None
         name = recipe.get("name") if isinstance(recipe, dict) else None
-        return "D|" + "\x1f".join(pattern), f"sequence {name or ' -> '.join(pattern)}"
+        # * Libelle tire de la cle : operation et classe de cible de chaque etape (`read *.md -> edit *.md`). Le nom de
+        #   la recette (outils seuls, `Read -> Edit`) donnait le meme libelle a des motifs differents.
+        steps = " -> ".join(_shape_label(p)[0] for p in pattern)
+        return "D|" + "\x1f".join(pattern), f"sequence {steps or name or '?'}"
     if letter == "E":
         family, target = ev.get("family") or "?", ev.get("target") or "?"
         return f"E|{family}|{target}", f"commandes {family} vers {target!r} faites a la main"
@@ -271,6 +277,22 @@ def _aggregate_patterns(rows: list[dict[str, Any]], feedback: dict[str, dict[str
     return patterns
 
 
+def _fingerprint(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:6]
+
+
+def _distinct_labels(patterns: dict[str, dict[str, Any]]) -> dict[str, str]:
+    """Deux motifs differents (cles distinctes) au meme libelle : empreinte courte de la cle ajoutee a chacun, pour
+    qu'aucun tableau ne montre deux lignes qu'on ne peut pas distinguer. Rend {cle: suffixe ajoute}."""
+    count = Counter(p["label"] for p in patterns.values())
+    added: dict[str, str] = {}
+    for key, p in patterns.items():
+        if count[p["label"]] > 1:
+            added[key] = f" [{_fingerprint(key)}]"
+            p["label"] += added[key]
+    return added
+
+
 def _confidence_max(p: dict[str, Any]) -> str | None:
     counts = p["confidence_counts"]
     return max(counts, key=lambda c: _CONF_RANK.get(c, 0)) if counts else None
@@ -398,6 +420,7 @@ def build_trends(store: EventStore, cfg: dict[str, Any], feedback: dict[str, dic
     since_ns = now_ns - int(days) * 86_400 * 1_000_000_000 if days > 0 else None
     rows, skipped = _collect_sessions(store, cfg, client, project, since_ns, importer, feedback)
     patterns = _aggregate_patterns(rows, feedback)
+    suffixes = _distinct_labels(patterns)
     servers: dict[str, set[str]] = {}
     for r in rows:
         for name, tools in r["mcp_servers"].items():
@@ -428,7 +451,7 @@ def build_trends(store: EventStore, cfg: dict[str, Any], feedback: dict[str, dic
             by_rule[letter] = by_rule.get(letter, 0) + 1
             by_rule_total[letter] = by_rule_total.get(letter, 0) + 1
             if key in recurring_keys and not (f.feedback and f.feedback.get("mark") == "false-positive"):
-                shared[key] = label
+                shared[key] = label + suffixes.get(key, "")
         by_session.append({
             "session_id": r["session_id"], "session_key": r["session_key"], "client": r["client"],
             "project_dir": r["project_dir"], "first_time": r["first_time"], "last_time": r["last_time"],
@@ -491,9 +514,77 @@ def _day(t: str | None) -> str:
     return (t or "?")[:10]
 
 
+def _middle(s: str, limit: int) -> str:
+    """Texte coupe au milieu : le debut et la fin restent."""
+    if len(s) <= limit:
+        return s
+    tail = max(1, (limit - 3) // 3)
+    return s[: max(1, limit - 3 - tail)] + "..." + s[-tail:]
+
+
 def _cell(text: Any, limit: int = 90) -> str:
+    """Cellule coupee a `limit` caracteres ; l'empreinte finale d'un libelle (` [a1b2c3]`) reste toujours visible."""
     s = str(text).replace("|", "\\|").replace("\n", " ")
-    return s if len(s) <= limit else s[:limit] + "..."
+    if len(s) <= limit:
+        return s
+    fp = _FP_SUFFIX.search(s)
+    if fp is None:
+        return s[:limit] + "..."
+    return s[: max(1, limit - len(fp.group(0)))] + "..." + fp.group(0)
+
+
+def _label_cells(rows: list[dict[str, Any]], limit: int = 90) -> list[str]:
+    """Libelles des lignes d'un tableau de motifs ; deux motifs differents que la coupe rendrait identiques recoivent
+    l'empreinte courte de leur cle."""
+    cells = [_cell(r["label"], limit) for r in rows]
+    keys: dict[str, set[str]] = {}
+    for r, c in zip(rows, cells):
+        keys.setdefault(c, set()).add(r["pattern_key"])
+    return [c if len(keys[c]) == 1 or _FP_SUFFIX.search(c)
+            else _cell(f"{r['label']} [{_fingerprint(r['pattern_key'])}]", limit) for r, c in zip(rows, cells)]
+
+
+def _short_path(path: str, limit: int, partial: bool = False) -> str:
+    """Chemin raccourci au milieu, par dossiers entiers : les premiers dossiers (au plus un tiers de la place) et les
+    derniers, qui distinguent deux projets voisins (`C:\\Users\\nicol\\AppData\\...\\scratch-2026-12-02-efd48e`).
+    `partial` : la place qui reste prend aussi la fin du dossier coupe (`...4b6c9f2f\\workspace`)."""
+    if len(path) <= limit:
+        return path
+    sep = "\\" if path.count("\\") > path.count("/") else "/"
+    parts = path.split(sep)
+    head = parts[0]
+    i = 1
+    while i < len(parts) - 1 and len(head) + 1 + len(parts[i]) <= limit // 3:
+        head += sep + parts[i]
+        i += 1
+    room = limit - len(head) - len(sep) * 2 - 3
+    tail: list[str] = []
+    for part in reversed(parts[i:]):
+        if len(sep.join([part, *tail])) > room:
+            break
+        tail.insert(0, part)
+    if not tail:
+        return _middle(path, limit)
+    kept = sep.join(tail)
+    cut = parts[i:len(parts) - len(tail)]
+    spare = room - len(kept)
+    if partial and cut and spare >= 4:
+        return f"{head}{sep}...{cut[-1][-spare:]}{sep}{kept}"
+    return f"{head}{sep}...{sep}{kept}"
+
+
+def _path_cells(paths: Any, limit: int) -> dict[str, str]:
+    """{chemin: cellule} : chemin raccourci au milieu ; deux chemins differents qui donneraient la meme cellule prennent
+    aussi la fin du dossier coupe, puis, s'ils se confondent encore, une empreinte courte du chemin."""
+    full = sorted({str(p) for p in paths})
+    cells = {p: _short_path(p.replace("\n", " "), limit) for p in full}
+    for step in (1, 2):
+        count = Counter(cells.values())
+        for p in full:
+            if count[cells[p]] > 1:
+                cells[p] = (_short_path(p.replace("\n", " "), limit, partial=True) if step == 1
+                            else f"{cells[p]} [{_fingerprint(p)}]")
+    return {p: c.replace("|", "\\|") for p, c in cells.items()}
 
 
 def _conf_cell(row: dict[str, Any]) -> str:
@@ -523,8 +614,8 @@ def _pattern_table(rows: list[dict[str, Any]], with_projects: bool = True) -> li
               "Confiance max | Retours |")
     sep = "|---|---|---|---|" + ("---|" if with_projects else "") + "---|---|---|---|---|---|---|---|"
     out = [head, sep]
-    for i, r in enumerate(rows, 1):
-        out.append(f"| {i} | {_cell(r['label'])} | `{r['rule_id']}` | {r['sessions']} |" + (f" {r['projects']} |" if with_projects else "")
+    for i, (r, label) in enumerate(zip(rows, _label_cells(rows)), 1):
+        out.append(f"| {i} | {label} | `{r['rule_id']}` | {r['sessions']} |" + (f" {r['projects']} |" if with_projects else "")
                    + f" {', '.join(r['clients'])} | {r['occurrences']} | {r['calls']} | {_n(r['tokens_sum'])} | "
                    f"{_savings_cell(r.get('savings'))} | {_n(r['output_bytes_sum'])} | "
                    f"{_conf_cell(r)} | {_feedback_cell(r['feedback'])} |")
@@ -624,9 +715,10 @@ def render_trends_markdown(report: dict[str, Any]) -> str:
     lines += ["## Par projet", "",
               "| Projet | Sessions | Clients | Appels | Erreurs | Tokens mesures | Signalements (" + "/".join(RULE_LETTERS) + ") | Motifs recurrents dans le projet | Derniere activite |",
               "|---|---|---|---|---|---|---|---|---|"]
+    project_cells = _path_cells((g["project"] for g in report["by_project"]), 70)
     for g in report["by_project"]:
         br = g["findings_by_rule"]
-        lines.append(f"| `{_cell(g['project'], 70)}` | {g['sessions']} | {', '.join(g['clients'])} | {g['calls']} | {g['errors']} | {_n(g['tokens'])} | "
+        lines.append(f"| `{project_cells[str(g['project'])]}` | {g['sessions']} | {', '.join(g['clients'])} | {g['calls']} | {g['errors']} | {_n(g['tokens'])} | "
                      f"{g['findings']} ({'/'.join(str(br.get(k, 0)) for k in RULE_LETTERS)}) | {len(g['recurring'])} | {_day(g['last_time'])} |")
     lines.append("")
     for g in report["by_project"]:
@@ -656,11 +748,12 @@ def render_trends_markdown(report: dict[str, Any]) -> str:
     lines += ["## Par session", "",
               "| Debut | Client | Projet | Session | Appels | Erreurs | Tokens | " + " | ".join(RULE_LETTERS) + " | Motifs recurrents |",
               "|" + "---|" * (8 + len(RULE_LETTERS))]
+    session_cells = _path_cells((s["project_dir"] or UNKNOWN_PROJECT for s in report["by_session"]), 50)
     for s in report["by_session"]:
         br = s["findings_by_rule"]
         labels = " ; ".join(_cell(x, 50) for x in s["recurring_labels"])
         shared = f"{s['recurring_patterns']}" + (f" ({labels})" if labels else "")
-        lines.append(f"| {_day(s['first_time'])} | {s['client']} | `{_cell(s['project_dir'] or UNKNOWN_PROJECT, 50)}` | `{s['session_id'][:12]}` | "
+        lines.append(f"| {_day(s['first_time'])} | {s['client']} | `{session_cells[str(s['project_dir'] or UNKNOWN_PROJECT)]}` | `{s['session_id'][:12]}` | "
                      f"{s['calls']} | {s['errors']} | {_n(s['tokens'])} | " + " | ".join(str(br.get(k, 0)) for k in RULE_LETTERS) + f" | {shared} |")
     lines += ["", "La colonne 'Motifs recurrents' compte les motifs de cette session qui reviennent ailleurs dans la fenetre ; "
               "le detail de chaque session : `agentwatch report --session <id>`.", ""]
