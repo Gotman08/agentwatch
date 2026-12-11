@@ -195,7 +195,8 @@ class ClaudeBreakdownTests(_Case):
         fam = {f["family"]: f for f in self.tb["by_family"]}
         self.assertEqual((fam["Read"]["tokens_added"], fam["Read"]["tokens_reread"]), (2900, 4000))
         self.assertEqual((fam["mcp:linear/get_issue"]["tokens_added"], fam["mcp:linear/get_issue"]["tokens_reread"]), (800, 1600))
-        self.assertEqual(fam["Read"]["allocated"], {"uncached_input": 2900, "output": 200, "known_for": 2})
+        self.assertEqual(fam["Read"]["allocated"], {"uncached_input": 2900, "output": 200, "known_for": 2,
+                                                     "uncached_input_known_for": 2, "output_known_for": 2})
         self.assertEqual((fam["Agent"]["calls"], fam["Agent"]["measured_calls"]), (1, 0))
         d = fam["definitions"]
         self.assertTrue(d["estimate"])
@@ -431,6 +432,32 @@ class CacheRebuildTests(unittest.TestCase):
         # * La section des couts prise au meme tarif d'une heure : cout exact (bas = haut) pour le fil principal.
         main = next(r for r in tb["by_agent"] if r["agent_id"] == "main")
         self.assertEqual(main["cost_usd_low"], main["cost_usd_high"])
+
+
+class AllocationPartsTests(unittest.TestCase):
+    def test_input_share_is_summed_without_the_output_share(self) -> None:
+        # * Scenario de la session 01a11536 : appel Codex dont la reponse emettrice n'est pas reliee (sortie inconnue) ;
+        #   sa part d'entree calculee entrait dans les appels mais pas dans les tableaux par outil.
+        cx, src = CLIENT_CODEX, "codex:rollout"
+        events = [_ev(S.PHASE_SESSION_START, T0, client=cx, session_meta={"model": "gpt-6.1-sol"}),
+                  _resp(None, 0, T0 + SEC, 20000, 0, None, 100, "gpt-6.1-sol", source=src, client=cx),
+                  _resp(None, 1, T0 + 5 * SEC, 23000, 19000, None, 100, "gpt-6.1-sol", source=src, client=cx),
+                  _ev(S.PHASE_USAGE, T0 + 6 * SEC, client=cx,
+                      usage={"scope": "thread", "source": src, "thread_id": "s1", "agent_id": None, "requests": 2,
+                             "input_tokens": 43000, "cached_input_tokens": 19000, "output_tokens": 200})]
+        events += _call("e1", T0 + 2 * SEC, T0 + 3 * SEC, tool="Bash", category=S.CAT_SHELL, client=cx,
+                        usage=_alloc(1500, 60, 1, "main-r0", 20000, source=src))
+        orphan = {**_alloc(2500, 0, 1, "main-r0", 20000, source=src), "output_tokens": None, "emitter_request_id": None}
+        events += _call("e2", T0 + 2 * SEC, T0 + 4 * SEC, tool="Bash", category=S.CAT_SHELL, client=cx, usage=orphan)
+        view = build_session(events, {})
+        tb = TK.token_breakdown(view)
+        bash = next(r for r in tb["by_tool"] if r["tool"] == "Bash")
+        self.assertEqual(bash["allocated"], {"uncached_input": 4000, "output": 60, "known_for": 2,
+                                             "uncached_input_known_for": 2, "output_known_for": 1})
+        self.assertEqual(TK.allocation_counts(view), {"any": 2, "input": 2, "output": 1})
+        text = compute_stats(view, {})["usage"]["kinds"]["allocated"]
+        self.assertIn("2/2 appels ont une part CALCULEE", text)
+        self.assertIn("part d'entree sommee pour 2 appel(s), part de sortie pour 1", text)
 
 
 class PerformanceTests(unittest.TestCase):

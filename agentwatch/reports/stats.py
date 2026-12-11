@@ -13,7 +13,7 @@ from agentwatch.core import normalize as N
 from agentwatch.core.correlate import ORIGIN_ROLLOUT, RECONSTRUCTED_SOURCES, STATUS_OPEN, SessionView
 from agentwatch.core.usage import as_count, usage_parts
 from agentwatch.detectors.base import MEASURED_SOURCES
-from agentwatch.reports.tokens import token_breakdown, tool_token_rows
+from agentwatch.reports.tokens import allocation_counts, token_breakdown, tool_token_rows
 
 # * Capacites documentees par client (source : docs officielles, voir docs/compatibility.md).
 #   Valeurs : supported | partial | absent. "observed" / "not_tested" viennent des donnees.
@@ -470,11 +470,21 @@ def _claude_parts_text(session: dict[str, Any]) -> str:
             f"lue en cache {p.get('cached_input')}, sortie {p.get('output')}")
 
 
+def _allocated_calls(view: SessionView) -> tuple[str, str]:
+    """("n/N", detail) : appels dont la part calculee a l'import est sommee dans les ventilations ; detail par part
+    quand certains n'en ont qu'une (Codex : reponse emettrice non reliee, part de sortie inconnue)."""
+    n = allocation_counts(view)
+    split = ("" if n["input"] == n["output"] == n["any"] else
+             f" ; part d'entree sommee pour {n['input']} appel(s), part de sortie pour {n['output']}")
+    return f"{n['any']}/{len(view.calls)}", split
+
+
 def _claude_responses_summary(view: SessionView, session: dict[str, Any] | None, transcript_calls: int,
                               rows: list[dict[str, Any]], imported: list[dict[str, Any]]) -> dict[str, Any]:
     """Session Claude importee avec ses releves par requete (contrat C1) : totaux du fil principal et des sous-agents,
     sommes separement (section Tokens)."""
     t = token_breakdown(view)["totals"]
+    alloc_n, alloc_split = _allocated_calls(view)
     main, subs = t["split"]["main"], t["split"]["subagents"]
     status = (f"mesure depuis les transcripts Claude : {t['requests']} requetes du modele ; entree non mise en cache "
               f"{t['uncached_input']} (dont ecriture en cache {t['cache_write']}), lue en cache {t['cached_input']}, "
@@ -484,9 +494,9 @@ def _claude_responses_summary(view: SessionView, session: dict[str, Any] | None,
         "note": "releves ecrits par le client dans ses transcripts, un par requete du modele (dedoublonnes), sommes sans conversion",
         "kinds": {
             "measured": "par reponse du modele : releves ecrits par le client dans ses transcripts, sommes par agent et pour la session",
-            "allocated": (f"par appel d'outil : {transcript_calls}/{len(view.calls)} appels ont une part CALCULEE par AgentWatch "
+            "allocated": (f"par appel d'outil : {alloc_n} appels ont une part CALCULEE par AgentWatch "
                           "(entree non mise en cache de la requete qui a consomme le resultat, au prorata des tailles, + part "
-                          "de la sortie de la requete emettrice) ; ce n'est pas une mesure par appel"),
+                          "de la sortie de la requete emettrice) ; ce n'est pas une mesure par appel" + alloc_split),
             "estimated": _ESTIMATED,
         },
         "session": session, "transcript_calls": transcript_calls, "agents": rows, "imported": imported,
@@ -503,6 +513,7 @@ def _usage_summary(view: SessionView) -> dict[str, Any]:
     imported = [c.usage for c in view.calls if c.usage and c.usage.get("source") not in
                 (None, "claude-code:Agent.tool_response", _TRANSCRIPT_SOURCE, _ROLLOUT_SOURCE, _CLAUDE_RESPONSES_SOURCE)]
     transcript_calls = sum(1 for c in view.calls if isinstance(c.usage, dict) and c.usage.get("source") in MEASURED_SOURCES)
+    alloc_n, alloc_split = _allocated_calls(view)
     session = session_tokens(view)
     if (not session or session.get("source") != _ROLLOUT_SOURCE) and any(
             m.phase == S.PHASE_USAGE and isinstance(m.meta.get("usage"), dict) and m.meta["usage"].get("scope") == "response"
@@ -521,9 +532,9 @@ def _usage_summary(view: SessionView) -> dict[str, Any]:
             "note": "releves token_usage_record ecrits par Codex, un par reponse du modele, additionnes sans conversion",
             "kinds": {
                 "measured": "par reponse du modele : releves ecrits par le client (token_usage_record), sommes par fil et par session",
-                "allocated": (f"par appel d'outil : {transcript_calls}/{len(view.calls)} appels ont une part CALCULEE par AgentWatch "
+                "allocated": (f"par appel d'outil : {alloc_n} appels ont une part CALCULEE par AgentWatch "
                               "(entree non mise en cache de la reponse qui a consomme la sortie, au prorata des tailles, + part de "
-                              "la sortie de la reponse emettrice) ; ce n'est pas une mesure par appel"),
+                              "la sortie de la reponse emettrice) ; ce n'est pas une mesure par appel" + alloc_split),
                 "estimated": _ESTIMATED,
             },
             "session": session, "transcript_calls": transcript_calls, "agents": rows, "imported": imported,
@@ -546,9 +557,9 @@ def _usage_summary(view: SessionView) -> dict[str, Any]:
             "note": "comptes tels qu'ecrits par le client dans son transcript, dedoublonnes par requete",
             "kinds": {
                 "measured": "par requete API : comptes ecrits par le client dans son transcript, sommes pour la session",
-                "allocated": (f"par appel d'outil : {transcript_calls}/{len(view.calls)} appels ont une part CALCULEE par AgentWatch "
+                "allocated": (f"par appel d'outil : {alloc_n} appels ont une part CALCULEE par AgentWatch "
                               "(entree non mise en cache de la requete qui a consomme le resultat + part de la sortie de la requete "
-                              "emettrice) ; ce n'est pas une mesure par appel"),
+                              "emettrice) ; ce n'est pas une mesure par appel" + alloc_split),
                 "estimated": _ESTIMATED,
             },
             "session": session, "transcript_calls": transcript_calls, "agents": rows, "imported": imported,

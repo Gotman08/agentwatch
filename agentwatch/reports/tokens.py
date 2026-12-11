@@ -375,21 +375,26 @@ def _allocated(c: Call) -> tuple[int | None, int | None]:
     return _int(u.get("uncached_input_tokens")), _int(u.get("output_tokens"))
 
 
-_ROW_FIELDS = ("calls", "measured_calls", "added", "reread", "alloc_in", "alloc_out", "alloc_known", "output_bytes",
-               "bytes_known", "truncated")
+_ROW_FIELDS = ("calls", "measured_calls", "added", "reread", "alloc_in", "alloc_out", "alloc_known", "alloc_in_known",
+               "alloc_out_known", "output_bytes", "bytes_known", "truncated")
 # * Cles de ventilation calculees en un seul passage : outil, famille d'outils, serveur MCP ("" hors MCP).
 _ROW_KEYS: dict[str, Any] = {"tool": lambda c: c.tool_name or "?", "family": family_key,
                              "server": lambda c: c.mcp_server or ""}
 
 
 def _call_row(c: Call, added: dict[str, float], resid: dict[str, int]) -> tuple[Any, ...]:
-    """Contribution d'un appel aux lignes de ventilation, dans l'ordre de `_ROW_FIELDS`."""
+    """Contribution d'un appel aux lignes de ventilation, dans l'ordre de `_ROW_FIELDS`.
+
+    # ! Parts d'entree et de sortie sommees chacune avec son propre compte : un appel Codex dont la reponse emettrice
+    #   n'est pas reliee (sortie inconnue) garde sa part d'entree calculee. Exiger les deux parts retirait 442 299 tokens
+    #   d'entree (214 appels sur 2 385) des tableaux de la session 01a11536.
+    """
     a = added.get(c.key)
     a_in, a_out = _allocated(c)
-    alloc = a_in is not None and a_out is not None
     nbytes = c.output_size_bytes if isinstance(c.output_size_bytes, int) and not isinstance(c.output_size_bytes, bool)         else None
-    return (1, int(a is not None), a or 0.0, (a or 0.0) * resid.get(c.key, 0), a_in if alloc else 0,
-            a_out if alloc else 0, int(alloc), nbytes or 0, int(nbytes is not None), int(bool(c.output_truncated)))
+    return (1, int(a is not None), a or 0.0, (a or 0.0) * resid.get(c.key, 0), a_in or 0, a_out or 0,
+            int(a_in is not None or a_out is not None), int(a_in is not None), int(a_out is not None),
+            nbytes or 0, int(nbytes is not None), int(bool(c.output_truncated)))
 
 
 def _add_row(rows: dict[str, dict[str, Any]], key: str, contrib: tuple[Any, ...]) -> None:
@@ -434,9 +439,11 @@ def _tool_rows_all(view: SessionView, attr: dict[str, Any]) -> dict[str, dict[st
 
 
 def _publish_row(row: dict[str, Any]) -> dict[str, Any]:
+    # * `known_for` : appels avec au moins une part ; chaque part dit combien d'appels elle somme.
     return {"calls": row["calls"], "measured_calls": row["measured_calls"], "tokens_added": round(row["added"]),
             "tokens_reread": round(row["reread"]),
-            "allocated": {"uncached_input": row["alloc_in"], "output": row["alloc_out"], "known_for": row["alloc_known"]}
+            "allocated": {"uncached_input": row["alloc_in"], "output": row["alloc_out"], "known_for": row["alloc_known"],
+                          "uncached_input_known_for": row["alloc_in_known"], "output_known_for": row["alloc_out_known"]}
             if row["alloc_known"] else None,
             "output_bytes": row["output_bytes"] if row["bytes_known"] else None, "truncated_calls": row["truncated"]}
 
@@ -444,6 +451,14 @@ def _publish_row(row: dict[str, Any]) -> dict[str, Any]:
 def tool_token_rows(view: SessionView) -> dict[str, dict[str, Any]]:
     """Outil -> appels, tokens ajoutes au contexte et relus (mesure), parts calculees a l'import, octets bruts."""
     return {k: _publish_row(r) for k, r in _tool_rows_all(view, attribute_added(view))["tool"].items()}
+
+
+def allocation_counts(view: SessionView) -> dict[str, int]:
+    """Appels dont la part calculee a l'import est sommee dans les ventilations : au moins une part (`any`), part
+    d'entree (`input`), part de sortie (`output`)."""
+    rows = _tool_rows_all(view, attribute_added(view))["tool"].values()
+    return {"any": sum(r["alloc_known"] for r in rows), "input": sum(r["alloc_in_known"] for r in rows),
+            "output": sum(r["alloc_out_known"] for r in rows)}
 
 
 def _family_kind(key: str) -> str:
