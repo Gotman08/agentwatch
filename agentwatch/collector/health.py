@@ -190,8 +190,13 @@ def _fmt(ts: float) -> str:
 
 
 def _iso(ns: int | None) -> str | None:
+    from agentwatch.core.schema import iso_ns
+    return iso_ns(ns) if ns else None
+
+
+def _iso_s(ts: float | None) -> str | None:
     from agentwatch.core.schema import now_iso
-    return now_iso(ns / 1e9) if ns else None
+    return now_iso(ts) if ts else None
 
 
 # --------------------------------------------------------------------------- etat par client (contrat K1)
@@ -225,7 +230,7 @@ def _row(client: str, state: str, code: str, origins: dict[str, int], expected: 
     last_ns = max(origins.values(), default=None)
     return {"client": client, "state": state, "code": code, "last_event_ns": last_ns, "last_event_iso": _iso(last_ns),
             "source": _source(origins, expected), "detail_fr": detail, "fix_fr": fix,
-            "activity_iso": _iso(int(activity * 1e9)) if activity else None,
+            "activity_iso": _iso_s(activity),
             "origins": {o: _iso(ns) for o, ns in sorted(origins.items())}}
 
 

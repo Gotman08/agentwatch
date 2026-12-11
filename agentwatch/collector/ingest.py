@@ -216,7 +216,7 @@ def ingest_payload(payload: Any, client: str, home: str | os.PathLike[str], cfg:
         ev["event_id"] = P.sha256_hex(f"{client}|{canonical_json(payload)}".encode("utf-8"))[:32]
     if started_ns is not None:
         ev["received_time_ns"] = started_ns
-        ev["received_time"] = S.now_iso(started_ns / 1e9)
+        ev["received_time"] = S.iso_ns(started_ns)
     ev["evidence"]["stdin_bytes"] = stdin_bytes
     if stdin_truncated:
         ev["warnings"].append("stdin truncated by max_stdin_bytes")

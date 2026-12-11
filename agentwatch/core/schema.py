@@ -90,11 +90,30 @@ def new_event_id() -> str:
     return os.urandom(16).hex()
 
 
+# * Texte des dernieres secondes formatees (strftime + gmtime : 9 us, l'essentiel du cout d'un horodatage). Borne.
+_SECOND_TEXT: dict[int, str] = {}
+
+
+def iso_ns(ns: int) -> str:
+    """Horodatage UTC ISO 8601 a la milliseconde (tronquee) d'une heure en nanosecondes, calcule en entiers.
+    # ! Jamais par ns / 1e9 : le flottant arrondi faisait ecrire la milliseconde precedente une fois sur deux
+    #   (constate : .736Z dans `sessions` pour .737Z dans le transcript)."""
+    secs, rem = divmod(int(ns), 1_000_000_000)
+    text = _SECOND_TEXT.get(secs)
+    if text is None:
+        if len(_SECOND_TEXT) >= 64:
+            _SECOND_TEXT.clear()
+        text = _SECOND_TEXT[secs] = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(secs))
+    return f"{text}.{rem // 1_000_000:03d}Z"
+
+
 def now_iso(t: float | None = None) -> str:
-    """Horodatage UTC ISO 8601 a la milliseconde."""
-    t = time.time() if t is None else t
-    frac = int((t - int(t)) * 1000)
-    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t)) + f".{frac:03d}Z"
+    """Horodatage UTC ISO 8601 a la milliseconde : maintenant, ou `t` en secondes (time.time()). Une heure connue en
+    nanosecondes passe par `iso_ns`. `t` est ramene a la microseconde la plus proche (la precision d'un flottant
+    aujourd'hui), puis formate en entiers : 1764000000.737 donne .737, jamais .736."""
+    if t is None:
+        return iso_ns(time.time_ns())
+    return iso_ns(round(t * 1_000_000) * 1000)
 
 
 def empty_event() -> dict[str, Any]:
@@ -103,8 +122,9 @@ def empty_event() -> dict[str, Any]:
     ev["schema_version"] = SCHEMA_VERSION
     ev["event_id"] = new_event_id()
     ev["source"] = SOURCE_HOOK
-    ev["received_time"] = now_iso()
-    ev["received_time_ns"] = time.time_ns()
+    ns = time.time_ns()                 # * une seule lecture de l'horloge : received_time et received_time_ns d'accord
+    ev["received_time"] = iso_ns(ns)
+    ev["received_time_ns"] = ns
     ev["params"] = {}
     ev["warnings"] = []
     ev["evidence"] = {}

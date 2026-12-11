@@ -13,8 +13,10 @@ import os
 import random
 import re
 import tempfile
+import time
 import unicodedata
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -23,7 +25,9 @@ from agentwatch.collector import daemon as D
 from agentwatch.collector import privacy as P
 from agentwatch.collector import rollouts as R
 from agentwatch.collector.store import EventStore
+from agentwatch.collector.rollout_io import iso_to_ns
 from agentwatch.config import load_config
+from agentwatch.core import schema as S
 from tests.test_rollouts import ROOT, RolloutBuilder
 
 
@@ -372,6 +376,74 @@ class TimeNeutralizationTests(unittest.TestCase):
         b = B.result_facts("Job 7 still running (elapsed 14 min, 2026-12-11T09:59:30Z)", "success", fp, tool="job_status")
         self.assertEqual(a["state_fp"], b["state_fp"])
         self.assertEqual(a["result_phase"], "in_progress")
+
+
+def _iso_reference(ns: int) -> str:
+    secs, rem = divmod(ns, 1_000_000_000)
+    return datetime.fromtimestamp(secs, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S") + f".{rem // 1_000_000:03d}Z"
+
+
+class TimestampTests(unittest.TestCase):
+    """Heures ecrites a la milliseconde : calculees en entiers, jamais la milliseconde precedente."""
+
+    def test_the_raw_millisecond_is_kept(self) -> None:
+        ns = iso_to_ns("2026-11-23T09:27:16.737Z")       # * cas reel : `sessions` affichait .736Z
+        assert ns is not None
+        self.assertEqual(S.iso_ns(ns), "2026-11-23T09:27:16.737Z")
+        self.assertEqual(S.now_iso(ns / 1e9), "2026-11-23T09:27:16.737Z")
+        self.assertEqual(S.now_iso(1758276000.1), "2025-09-19T10:00:00.100Z")
+
+    def test_millisecond_and_microsecond_times_round_trip(self) -> None:
+        rnd = random.Random(11)
+        for _ in range(20_000):
+            ms = rnd.randrange(1_600_000_000_000, 1_900_000_000_000)
+            us = ms * 1000 + rnd.randrange(1000)
+            for ns in (ms * 1_000_000, us * 1000):
+                want = _iso_reference(ns)
+                self.assertEqual(S.iso_ns(ns), want)
+                self.assertEqual(S.now_iso(ns / 1e9), want)
+
+    def test_any_nanosecond_time_is_truncated_to_the_millisecond(self) -> None:
+        rnd = random.Random(12)
+        for ns in [0, 999_999, 1_000_000, 1_764_000_000_736_999_999, 1_764_000_000_737_000_000] + \
+                  [rnd.randrange(10 ** 18, 2 * 10 ** 18) for _ in range(5000)]:
+            self.assertEqual(S.iso_ns(ns), _iso_reference(ns))
+
+    def test_now_and_empty_event_use_one_clock_reading(self) -> None:
+        before = time.time_ns()
+        ev = S.empty_event()
+        self.assertGreaterEqual(ev["received_time_ns"], before)
+        self.assertEqual(ev["received_time"], S.iso_ns(ev["received_time_ns"]))
+        self.assertRegex(S.now_iso(), r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$")
+
+    def test_imported_rollout_events_keep_their_line_time(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home, sessions = root / "home", root / "sessions"
+            day = sessions / "2026" / "11" / "23"
+            day.mkdir(parents=True)
+            home.mkdir()
+            (home / "config.json").write_text(json.dumps({"health": {"codex_sessions_dir": str(sessions)},
+                                                          "rollouts": {"background_priority": False}}), encoding="utf-8")
+            cfg = load_config(home)
+            store = EventStore(home, cfg)
+            b = RolloutBuilder(ROOT)
+            b.t = datetime(2026, 11, 23, 9, 27, 16, 637_000, tzinfo=timezone.utc)
+            b.meta().turn("turn-1", "Merci de verifier le build.")
+            b.exec_("call_1", [b.cmd("exec-a", "git status", "ok")])
+            b.end_turn("turn-1")
+            p = day / f"rollout-2026-11-23T09-27-16-{ROOT}.jsonl"
+            p.write_text(b.text(), encoding="utf-8")
+            R.import_rollouts(store, cfg, [str(p)])
+            line_times = {json.loads(line)["timestamp"] for line in b.lines}
+            events = [json.loads(line) for f in (home / "segments").rglob("segment-*.jsonl")
+                      for line in f.read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertTrue(events)
+            for ev in events:
+                self.assertEqual(ev["received_time"], S.iso_ns(ev["received_time_ns"]))
+            self.assertIn("2026-11-23T09:27:16.737Z", {ev["received_time"] for ev in events})
+            stamped = [ev["received_time"] for ev in events if ev["received_time"] in line_times]
+            self.assertGreater(len(stamped), len(events) // 2)
 
 
 if __name__ == "__main__":
