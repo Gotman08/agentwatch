@@ -190,6 +190,37 @@ def _merge_lines(seg_dir: str, names: list[str], times: dict[str, Any]) -> Itera
             raise _UnreadableSegment(n) from exc
 
 
+# * Lecture d'un segment par paquets de lignes decodes d'un seul json.loads : le decodeur de CPython ne partage les
+#   chaines des cles qu'au sein d'un appel. Une ligne par appel donnait a chaque evenement ses propres cles : 118 Mo de
+#   JSONL devenaient ~500 Mo d'objets (constate le 2026-12-11 sur une session Claude de 54 301 evenements ; ~300 Mo par
+#   paquets, memes evenements). Le texte joint est borne : une suite de grosses lignes n'est pas recopiee en bloc.
+_DECODE_LINES = 256
+_DECODE_CHARS = 1 << 20
+
+
+def _decode_lines(buf: list[tuple[int, str]], seg_name: str, events: list[Any], warnings: list[str]) -> None:
+    """Ajoute a `events` les evenements des lignes `buf` ([(numero, ligne non vide)]), comme un json.loads par ligne.
+
+    # ! Le paquet n'est accepte que s'il rend exactement un element par ligne. Sinon (ligne invalide, ou ligne corrompue
+    #   dont une virgule de premier niveau ferait deux evenements) il est relu ligne a ligne, avec les memes
+    #   avertissements qu'avant. Le saut de ligne du separateur est interdit dans une chaine JSON : une chaine restee
+    #   ouverte (ligne tronquee) ne peut pas deborder sur la ligne suivante.
+    """
+    if len(buf) > 1:
+        try:
+            items = json.loads("[" + ",\n".join(line for _, line in buf) + "]")
+        except (ValueError, RecursionError):
+            items = None
+        if isinstance(items, list) and len(items) == len(buf):
+            events.extend(items)
+            return
+    for lineno, line in buf:
+        try:
+            events.append(json.loads(line))
+        except ValueError:
+            warnings.append(f"{seg_name}:{lineno}: ligne JSON invalide ignoree")
+
+
 def _encoded(ev: dict[str, Any]) -> bytes:
     return json.dumps(ev, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
@@ -465,18 +496,25 @@ class EventStore:
         seg_dir = self.segments / client / skey
         if seg_dir.is_dir():
             for seg in sorted(seg_dir.glob("segment-*.jsonl")):
+                buf: list[tuple[int, str]] = []
+                chars = 0
+                failure: OSError | None = None
                 try:
                     with seg.open("r", encoding="utf-8") as fh:
                         for lineno, line in enumerate(fh, 1):
                             line = line.strip()
                             if not line:
                                 continue
-                            try:
-                                events.append(json.loads(line))
-                            except ValueError:
-                                warnings.append(f"{seg.name}:{lineno}: ligne JSON invalide ignoree")
+                            buf.append((lineno, line))
+                            chars += len(line)
+                            if len(buf) >= _DECODE_LINES or chars >= _DECODE_CHARS:
+                                _decode_lines(buf, seg.name, events, warnings)
+                                buf, chars = [], 0
                 except OSError as exc:
-                    warnings.append(f"{seg.name}: lecture impossible ({exc})")
+                    failure = exc
+                _decode_lines(buf, seg.name, events, warnings)     # * lignes lues avant une erreur : gardees
+                if failure is not None:
+                    warnings.append(f"{seg.name}: lecture impossible ({failure})")
         sdir = self.spool / client / skey
         if sdir.is_dir():
             for f in sorted(sdir.iterdir()):

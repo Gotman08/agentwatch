@@ -154,5 +154,89 @@ class MergeStreamingTests(unittest.TestCase):
         self.assertLess(peak, total // 2, f"pic {peak} octets pour {total} octets fusionnes")
 
 
+def _per_line(path: Path) -> tuple[list[Any], list[str]]:
+    """Lecture d'avant : un json.loads par ligne."""
+    events: list[Any] = []
+    warnings: list[str] = []
+    with path.open("r", encoding="utf-8") as fh:
+        for lineno, line in enumerate(fh, 1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                events.append(json.loads(line))
+            except ValueError:
+                warnings.append(f"{path.name}:{lineno}: ligne JSON invalide ignoree")
+    return events, warnings
+
+
+class ChunkedReadTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.store = EventStore(self.home, {})
+        self.seg_dir = self.home / "segments" / "claude-code" / "s"
+        self.seg_dir.mkdir(parents=True)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _write(self, lines: list[str]) -> Path:
+        p = self.seg_dir / "segment-00000000000000000001-1.jsonl"
+        p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return p
+
+    def test_chunked_decoding_matches_line_by_line(self) -> None:
+        good = [json.dumps({"event_id": f"e{i}", "n": i, "t": "é→"}, ensure_ascii=False) for i in range(700)]
+        lines = list(good)
+        # * Lignes corrompues dans certains paquets seulement : les autres restent decodes d'un bloc.
+        lines[3] = '{"event_id":"a"},{"event_id":"b"}'           # * virgule de premier niveau : pas deux evenements
+        lines[10] = '{"event_id":"tronque","texte":"debut sans fin'  # * chaine ouverte : ne deborde pas
+        lines[11] = ""
+        lines[12] = "   " + good[12] + "\t"
+        lines[300] = "17"
+        lines[301] = '"texte"'
+        lines[302] = "[1, 2]"
+        lines[303] = "﻿" + good[303]
+        lines[600] = "{pas du json"
+        lines[650] = '{"a": NaN}'
+        p = self._write(lines)
+        events, warnings = self.store.read_session_events("claude-code", "s")
+        ref_events, ref_warnings = _per_line(p)
+        self.assertEqual(events, ref_events)
+        self.assertEqual(warnings, ref_warnings)
+        self.assertEqual(len(warnings), 4)
+        self.assertNotIn({"event_id": "a"}, events)
+
+    def test_keys_are_shared_between_events_of_a_segment(self) -> None:
+        self._write([json.dumps({"event_id": f"e{i}", "params": {"command": "ls"}}) for i in range(10)])
+        events, _ = self.store.read_session_events("claude-code", "s")
+        first, second = (list(e) for e in events[:2])
+        # * Une seule chaine par cle (avant : une par evenement, d'ou ~500 Mo d'objets pour 118 Mo de JSONL).
+        self.assertIs(first[0], second[0])
+        self.assertIs(next(iter(events[0]["params"])), next(iter(events[9]["params"])))
+
+    def test_lines_read_before_a_read_error_are_kept_with_their_warnings(self) -> None:
+        lines = [json.dumps({"event_id": "e1"}), "{casse", json.dumps({"event_id": "e2"})]
+        p = self._write(lines)
+
+        class Failing:
+            def __enter__(self) -> "Failing":
+                return self
+
+            def __exit__(self, *exc: Any) -> None:
+                return None
+
+            def __iter__(self) -> Any:
+                yield from (line + "\n" for line in lines)
+                raise OSError(5, "erreur d'entree-sortie")
+
+        with mock.patch.object(Path, "open", return_value=Failing()):
+            events, warnings = self.store.read_session_events("claude-code", "s")
+        self.assertEqual([e["event_id"] for e in events], ["e1", "e2"])
+        self.assertEqual(warnings, [f"{p.name}:2: ligne JSON invalide ignoree",
+                                    f"{p.name}: lecture impossible ([Errno 5] erreur d'entree-sortie)"])
+
+
 if __name__ == "__main__":
     unittest.main()
