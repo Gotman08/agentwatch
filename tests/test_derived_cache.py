@@ -198,6 +198,22 @@ class DerivedCacheTests(_Store):
         finally:
             derived.chmod(0o700)
 
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0), "droits POSIX non appliques")
+    def test_session_with_an_unreadable_file_is_not_kept(self) -> None:
+        # * Lecture incomplete (fichier illisible) : resultat recalcule a chaque appel, jamais garde tel quel.
+        spool = sorted((self.home / "spool" / "claude-code" / "p1s1").glob("*.json"))
+        self.assertTrue(spool)
+        with mock.patch.object(self.store().__class__, "maybe_compact", return_value=0):
+            spool[0].chmod(0)
+            try:
+                with self.original():
+                    ref = self.mcp()
+                self.assertEqual(self.mcp(), ref)
+                self.assertNotIn("p1s1", [p.stem for p in self.entries()])
+                self.assertEqual(len(self.entries()), 4)
+            finally:
+                spool[0].chmod(0o600)
+
     def test_entries_of_removed_sessions_are_pruned(self) -> None:
         self.mcp()
         self.assertEqual(len(self.entries()), 5)

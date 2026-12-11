@@ -102,13 +102,16 @@ def env_key(cfg: dict[str, Any]) -> str | None:
 
 # ---------------------------------------------------------------------------------------------- signature d'une session
 def _listing(path: str, match: Callable[[str], bool]) -> list[list[Any]] | None:
-    """[[nom, taille, date ns]] des fichiers retenus d'un dossier ; [] s'il n'existe pas, None s'il est illisible."""
+    """[[nom, taille, date ns]] des fichiers retenus d'un dossier ; [] s'il n'existe pas, None si le dossier ou l'un
+    de ces fichiers est illisible (lecture incomplete : rien n'est garde, comme les lignes de list_sessions)."""
     out: list[list[Any]] = []
     try:
         with os.scandir(longpath(path)) as it:
             for e in it:
                 if match(e.name):
                     st = e.stat()
+                    if not os.access(e.path, os.R_OK):
+                        return None
                     out.append([e.name, st.st_size, st.st_mtime_ns])
     except FileNotFoundError:
         return []
@@ -127,7 +130,7 @@ def _spool_name(name: str) -> bool:
 
 
 def session_sig(home: str, client: str, skey: str) -> list[Any] | None:
-    """Signature des fichiers lus par `read_session_events` ; None si un dossier est illisible (rien n'est garde)."""
+    """Signature des fichiers lus par `read_session_events` ; None si l'un est illisible (rien n'est garde)."""
     seg = _listing(os.path.join(home, SEGMENTS_DIRNAME, client, skey), _segment_name)
     spool = _listing(os.path.join(home, SPOOL_DIRNAME, client, skey), _spool_name)
     if seg is None or spool is None:
