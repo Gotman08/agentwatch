@@ -189,10 +189,12 @@ class CodexAdapter:
         if err:
             ev["error_summary"] = err
         elif ev["tool_category"] == S.CAT_MCP and status == S.STATUS_SUCCESS:
-            hint = base.mcp_error_hint(resp)
+            hint, failed_state = base.mcp_result_hints(resp)
             if hint:
                 ev["evidence"]["error_hint"] = "mcp response text looks like an error although isError=false (heuristic)"
                 ev["error_summary"] = hint[: int(cfg.get("max_error_chars", 400))]
+            elif failed_state:
+                ev["evidence"]["payload_failed_state"] = failed_state[:200]   # * etat de l'objet decrit, pas un echec
         elif status == S.STATUS_ERROR:
             text = _output_text(resp)
             if text:

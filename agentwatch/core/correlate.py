@@ -846,6 +846,7 @@ def _apply_tool_event(ev: dict[str, Any], phase: str, ns: int, agent: str, epoch
         if isinstance(ev.get("duration_ms"), int):
             call.duration_ms, call.duration_source = ev["duration_ms"], ev.get("duration_source") or "client"
         for k in ("result_count", "numLines", "totalLines", "stdout_chars", "stderr_chars", "status_basis", "exit_code_source", "error_hint",
+                  "payload_failed_state",
                   "spawned_agent_id", "spawned_agent_type", "spawned_agent_model", "spawned_agent_status",
                   "spawned_agent_duration_ms", "spawned_agent_tool_calls", "spawned_agent_tool_stats",
                   "state_fp", "result_phase", "timed_out", "exec_call_id", "read_only_hint", "call_identity_basis",

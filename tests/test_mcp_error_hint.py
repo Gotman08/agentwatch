@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 
 from agentwatch import CLIENT_CODEX
-from agentwatch.adapters.base import mcp_error_hint
+from agentwatch.adapters.base import mcp_error_hint, mcp_result_hints
 from agentwatch.selftest import Synth
 
 
@@ -32,6 +32,41 @@ class McpErrorHintTests(unittest.TestCase):
     def test_plain_text_keeps_the_textual_rule(self) -> None:
         self.assertIsNotNone(mcp_error_hint(_resp("Erreur : session SSH interrompue, reconnexion necessaire")))
         self.assertIsNone(mcp_error_hint(_resp("Job 42 en file (Priority), rien a signaler")))
+
+    def test_failed_state_of_the_described_object_is_not_a_call_error(self) -> None:
+        # * Cas reel (01a16a04, finding db76228d) : diagnose_job reussit et decrit un job SLURM en echec.
+        diag = {"etat": "FAILED", "exit_code": "1:0", "causes": ["oom"], "ok": True, "job_id": "781230"}
+        self.assertIsNone(mcp_error_hint(_resp(diag)))
+        self.assertEqual(mcp_result_hints(_resp(diag)), (None, "etat: FAILED"))
+        self.assertIsNone(mcp_error_hint(_resp({"found": True, "job_id": 7, "state": "FAILED"})))
+        # * Recherche reussie dont une source a echoue : echec partiel, pas un echec de l'appel.
+        partial = {"ok": True, "results": [{"title": "x"}], "errors": [{"source": "wiki", "error": "timeout"}]}
+        self.assertIsNone(mcp_error_hint(_resp(partial)))
+        self.assertTrue((mcp_result_hints(_resp(partial))[1] or "").startswith("errors:"))
+
+    def test_success_flag_keeps_a_top_level_error_and_false_flags(self) -> None:
+        self.assertIn("quota", mcp_error_hint(_resp({"ok": True, "state": "FAILED", "error": "quota depasse"})) or "")
+        # * Lecture echouee (read_remote_file) : ok faux, l'erreur reste une erreur.
+        self.assertIn("No such file", mcp_error_hint(_resp({"ok": False, "error": "No such file"})) or "")
+        self.assertIsNotNone(mcp_error_hint(_resp({"ok": True, "found": False, "state": "FAILED"})))
+        # ! isError faux n'exempte pas : panne SSH rendue comme un resultat normal.
+        self.assertIsNotNone(mcp_error_hint(_resp({"erreur": "session SSH interrompue", "etat": "FAILED"})))
+
+    def test_error_status_keys_are_the_intended_set(self) -> None:
+        # * `outcome` etait ignore (jeu remplace en silence par celui du detecteur G) ; `phase` en faisait partie.
+        self.assertIsNotNone(mcp_error_hint(_resp({"outcome": "failed"})))
+        self.assertIsNone(mcp_error_hint(_resp({"phase": "failed", "job_state": "FAILED"})))
+
+    def test_succeeding_job_monitor_is_not_an_error_loop(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            s = Synth(Path(d), client=CLIENT_CODEX, session_id="j")
+            s.session_start(); s.user_prompt()
+            for i in range(4):
+                s.call("mcp__romeo__diagnose_job", {"job_id": str(i)}, _resp({"etat": "FAILED", "ok": True, "job_id": str(i)}))
+            self.assertEqual(s.findings(["error_loops"]), [])
+            calls = s.view().calls
+            self.assertTrue(all(not c.evidence.get("error_hint") for c in calls))
+            self.assertEqual({c.evidence.get("payload_failed_state") for c in calls}, {"etat: FAILED"})
 
     def test_polling_a_pending_job_is_not_an_error_loop(self) -> None:
         with tempfile.TemporaryDirectory() as d:

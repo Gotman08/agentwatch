@@ -321,12 +321,14 @@ class ClaudeCodeAdapter:
         if err:
             ev["error_summary"] = err
         if ev["tool_category"] == S.CAT_MCP and status == S.STATUS_SUCCESS and not err:
-            hint = base.mcp_error_hint(resp)
+            hint, failed_state = base.mcp_result_hints(resp)
             if hint:
                 # * Le statut reste celui du client (succes) ; l'indice permet a l'analyse de
                 #   traiter l'appel comme un echec probable et d'en tirer une signature.
                 ev["evidence"]["error_hint"] = "mcp response text looks like an error although isError=false (heuristic)"
                 ev["error_summary"] = hint[: int(cfg.get("max_error_chars", 400))]
+            elif failed_state:
+                ev["evidence"]["payload_failed_state"] = failed_state[:200]   # * etat de l'objet decrit, pas un echec
         _client_duration(ev, payload, resp)
         if isinstance(resp, dict) and ev["tool_name"] in ("Agent", "Task"):
             self._parse_agent_response(ev, resp)
