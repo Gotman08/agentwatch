@@ -37,6 +37,20 @@ FLAGS = ("[masque]", "[tronque]", "[absent]", "[non compris]", "[omis]", "[chiff
          "[endommage]")
 
 
+def local_iso(ns: int) -> str:
+    """Instant en heure locale ISO avec son decalage (2026-11-02T08:15:00+01:00), comme --since et --until sont saisis."""
+    from datetime import datetime
+    dt = datetime.fromtimestamp(ns // 1_000_000_000).astimezone().replace(microsecond=(ns % 1_000_000_000) // 1000)
+    return dt.isoformat(timespec="milliseconds" if dt.microsecond else "seconds")
+
+
+def period_text(since: int | None, until: int | None) -> str:
+    """Bornes d'une periode d'export, en heure locale avec decalage (jamais des nanosecondes)."""
+    start = f"a partir du {local_iso(since)}" if since is not None else "depuis le debut"
+    end = f"jusqu'au {local_iso(until)} exclu" if until is not None else "jusqu'a la fin"
+    return f"{start} {end} (heure locale)"
+
+
 def session_files(cfg: dict[str, Any], session: str) -> list[tuple[str, dict[str, Any]]]:
     """Rollouts d'une session (fil racine et sous-agents), lus dans leur en-tete : principal d'abord, puis par
     profondeur et date de creation. `session` : identifiant complet ou prefixe du fil racine ou d'un fil."""
@@ -676,8 +690,8 @@ def export_session(cfg: dict[str, Any], home: str, session: str, out: IO[str], *
     ex.w(f"- Session : `{root}` ; {len(files)} fil(s) ; export v{EXPORT_VERSION} ; texte borne a {max_chars} car. par champ ; "
          f"secrets masques (`<secret:empreinte>`) ; lu dans les rollouts, en lecture seule")
     if since or until:
-        ex.w(f"- Periode : a partir de {since or 'debut'} jusqu'a {until or 'fin'} (ns UTC) ; les fils aux horodatages non fiables "
-             "sont exportes en entier")
+        ex.w(f"- Periode : {period_text(since, until)} ; heures des evenements ci-dessous en UTC ; les fils aux horodatages "
+             "non fiables sont exportes en entier")
     ex.w("- Legende : [masque] secret remplace ; [tronque] texte coupe ; [absent] donnee attendue manquante ; [non compris] "
          "type non interprete (montre quand meme) ; [omis] laisse de cote par defaut ; [chiffre] illisible ; "
          "[horodatage non fiable] fil reecrit d'un bloc ; [endommage] rollout compresse illisible a partir de la ligne. "

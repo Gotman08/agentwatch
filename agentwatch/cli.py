@@ -1766,6 +1766,20 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------- parseur
+MIN_WIDTH = 20
+
+
+def _width(text: str) -> int:
+    """--width : au moins MIN_WIDTH colonnes (0 ou moins ecrivait un rapport vide avec le code 0)."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"nombre entier attendu : {text!r}") from None
+    if value < MIN_WIDTH:
+        raise argparse.ArgumentTypeError(f"au moins {MIN_WIDTH} colonnes (recu {value})")
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="agentwatch", description="Observateur local passif pour Claude Code et Codex : ce que chaque agent a fait, "
@@ -1833,7 +1847,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="auto = rich si disponible en terminal, sinon markdown ; json = 1.2, json-refs = 2.0 partage ; html/svg = Rich exporte")
     s.add_argument("--rank", choices=("recoverable", "confidence"),
                    help="ordre des signalements : gain estime (recoverable, defaut report.ranking) ou solidite de la preuve")
-    s.add_argument("--width", type=int, default=120, help="largeur du rendu Rich exporte (html/svg/rich vers fichier)")
+    s.add_argument("--width", type=_width, default=120,
+                   help=f"largeur du rendu Rich exporte (html/svg/rich vers fichier), au moins {MIN_WIDTH}")
     s.add_argument("--out", help="fichier de sortie (sinon stdout)")
     s.add_argument("--day", help="seulement ce jour (AAAA-MM-JJ, jour local)")
     s.add_argument("--since", help="seulement a partir de cet instant (AAAA-MM-JJ[THH:MM], heure locale sans fuseau)")

@@ -553,6 +553,12 @@ def _usage_summary(view: SessionView) -> dict[str, Any]:
             },
             "session": session, "transcript_calls": transcript_calls, "agents": rows, "imported": imported,
         }
+    if not rows and not imported and view.window is not None:
+        # * Tranche sans releve : la session peut en avoir hors de la tranche, « non mesure » serait faux.
+        return {"status": "aucun releve dans la tranche",
+                "note": "aucun releve d'usage date dans la tranche ; les releves hors de la tranche et les totaux non "
+                        "decoupables ne sont pas comptes ; voir les avertissements de lecture",
+                "session": None, "transcript_calls": 0, "agents": [], "imported": []}
     if not rows and not imported:
         return {"status": "non mesure", "note": "aucune donnee d'usage fournie par les hooks ; voir agentwatch import-transcripts (Claude Code) ou import-usage",
                 "session": None, "transcript_calls": 0, "agents": [], "imported": []}

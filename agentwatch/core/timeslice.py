@@ -38,7 +38,10 @@ def parse_when(text: str) -> int:
 
 def day_bounds(day: str) -> tuple[int, int]:
     """[debut, fin[ d'un jour local."""
-    d = datetime.fromisoformat(day.strip()[:10])
+    try:
+        d = datetime.fromisoformat(day.strip()[:10])
+    except ValueError:
+        raise ValueError(f"jour illisible : {day!r} (attendu : AAAA-MM-JJ, jour local)") from None
     return parse_when(d.strftime("%Y-%m-%d")), parse_when((d + timedelta(days=1)).strftime("%Y-%m-%d"))
 
 
@@ -152,7 +155,11 @@ def slice_view(view: SessionView, since: int | None, until: int | None) -> Sessi
     prev_lo, prev_hi = view.window or (None, None)        # * tranche d'une tranche : intersection des deux
     window = (max((x for x in (since, prev_lo) if x is not None), default=None),
               min((x for x in (until, prev_hi) if x is not None), default=None))
+    # * Evenements de la tranche : ceux de ses appels et de ses marqueurs (les totaux recalcules ne sont pas des
+    #   evenements). Les autres compteurs de correlation restent ceux de la session.
+    counts = {**view.counts, "events": sum(len(c.event_ids) for c in calls) + len(kept)}
     out = replace(view, calls=calls, markers=markers, cache={}, warnings=[*view.warnings, note, *notes], window=window,
+                  counts=counts,
                   first_ns=first, last_ns=last, first_time=first_time,
                   last_time=by_ns.get(last) if last else None,
                   turns=main_turns or len({c.turn_id for c in calls if c.turn_id and not c.agent_id}),
