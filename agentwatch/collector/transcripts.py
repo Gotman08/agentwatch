@@ -10,7 +10,7 @@
 # * Import incremental (`import_changed`) : `<home>/import/claude-transcripts.json` (index : signature
 #   taille + date de chaque fichier, octet lu, requete encore ouverte) ; l'etat de lecture de chaque fichier est a
 #   part (`<home>/import/claude-transcripts/`), un passage sans changement ne lit que l'index et la liste des dossiers.
-#   Evenements ecrits en un segment JSONL par session et par passage (`EventStore.write_import_events`).
+#   Evenements ecrits en un segment JSONL par session et par passage (`_Writer`, `EventStore.write_import_lines`).
 # * Session deja suivie par les hooks : rien n'est double (contrat C4) ; s'ajoutent l'usage, l'inventaire du contexte,
 #   les messages, et les appels (ou la moitie d'appel), debuts de session, tours, compactions et sous-agents que les
 #   hooks n'ont pas ecrits (`CR.HookSeen`). Hooks lances en arriere-plan : un debut ou une fin d'appel qu'ils n'ont pas
@@ -38,7 +38,8 @@ from agentwatch.collector import privacy as P
 from agentwatch.collector.claude_reader import as_count as _int
 from agentwatch.collector.rollout_io import iso_to_ns
 from agentwatch.collector.store import (ORIGIN_HOOKS, SEGMENTS_DIRNAME, SPOOL_DIRNAME, EventStore, atomic_write_json,
-                                        longpath, session_key, shortpath, spool_name_info)
+                                        encode_import_event, event_origin, longpath, session_key, shortpath,
+                                        spool_name_info)
 from agentwatch.core import normalize as N
 from agentwatch.core import schema as S
 from agentwatch.core.correlate import SessionView
@@ -50,7 +51,8 @@ STATE_DIRNAME, STATE_FILENAME, STATES_DIRNAME = "import", "claude-transcripts.js
 INDEX_VERSION = 1
 SEGMENT_SUFFIX = "-transcript"
 MODEL_CALLS_DIRNAME = "model-calls"        # * `<session>/subagents/model-calls/*.record` : requetes hors conversation
-FLUSH_EVENTS = 20_000                      # * evenements gardes en memoire avant d'ecrire un segment
+FLUSH_EVENTS = 20_000                      # * evenements gardes en memoire (encodes) avant d'ecrire un segment
+FLUSH_BYTES = 16 * 1024 * 1024             # * ... ou octets de leurs lignes (`_Writer`)
 _SLUG_RE = re.compile(r"[^A-Za-z0-9]")
 # (cle AgentWatch, cle du transcript)
 _USAGE_KEYS: tuple[tuple[str, str], ...] = (("input_tokens", "input_tokens"), ("cache_creation_tokens", "cache_creation_input_tokens"),
@@ -935,12 +937,27 @@ def _note_bad_lines(store: EventStore, row: dict[str, Any], reader: CR.Transcrip
 
 
 class _Writer:
-    """Evenements d'une session ecrits par lots (un segment par lot), filtres par identifiant deja present."""
+    """Evenements d'une session ecrits par lots (un segment par lot), filtres par identifiant deja present.
+
+    # * Chaque evenement est encode des son ajout (reduit ou ecarte au-dela de `max_event_bytes`, comme
+    #   `EventStore.write_import_events`) : le lot garde ses lignes, pas les evenements, puis le segment est ecrit ligne
+    #   a ligne. Lot ecrit apres un ajout qui atteint `FLUSH_EVENTS` evenements ou `FLUSH_BYTES` octets. Constate le
+    #   2026-12-11 (session 430e9532, 305 sous-agents) : 19 848 evenements gardes en dicts, puis encodes et joints,
+    #   fixaient le pic de memoire de l'import (203 a 214 Mo)."""
 
     def __init__(self, store: EventStore, session_id: str, existing: set[str] | None = None) -> None:
+        from agentwatch.collector import session_index as SI
         self.store, self.session_id, self.existing = store, session_id, existing
-        self.buf: list[dict[str, Any]] = []
+        self._si = SI
+        self.limit = int(store.config.get("max_event_bytes", 0) or 0)
+        self._reset()
         self.stats = {"events": 0, "written": 0, "skipped": 0, "reduced": 0, "dropped": 0}
+
+    def _reset(self) -> None:
+        self.lines: list[bytes] = []
+        self.nbytes = 0
+        self.summary = self._si.empty()
+        self.reduced = self.dropped = 0
 
     def add(self, events: list[dict[str, Any]]) -> None:
         self.stats["events"] += len(events)
@@ -950,17 +967,26 @@ class _Writer:
                     self.stats["skipped"] += 1
                     continue
                 self.existing.add(ev["event_id"])
-            self.buf.append(ev)
-        if len(self.buf) >= FLUSH_EVENTS:
+            line, reduced = encode_import_event(ev, self.limit)
+            if line is None:
+                self.dropped += 1
+                continue
+            self.reduced += reduced
+            self.lines.append(line)
+            self.nbytes += len(line)
+            self._si.add(self.summary, ev.get("received_time_ns"), event_origin(ev))
+        if len(self.lines) >= FLUSH_EVENTS or self.nbytes >= FLUSH_BYTES:
             self.flush()
 
     def flush(self) -> None:
-        if not self.buf:
+        if not self.lines and not self.dropped:
             return
-        res = self.store.write_import_events(CLIENT_CLAUDE_CODE, self.session_id, self.buf, SEGMENT_SUFFIX)
-        self.buf = []
-        for k in ("written", "reduced", "dropped"):
-            self.stats[k] += res[k]
+        self.store.write_import_lines(CLIENT_CLAUDE_CODE, self.session_id, self.lines, self.summary, SEGMENT_SUFFIX,
+                                      self.dropped)
+        self.stats["written"] += len(self.lines)
+        self.stats["reduced"] += self.reduced
+        self.stats["dropped"] += self.dropped
+        self._reset()
 
 
 def _imported_ids(store: EventStore, session_id: str) -> set[str] | None:
