@@ -507,45 +507,112 @@ def _top_outputs(view: SessionView, attr: dict[str, Any], top: int) -> list[dict
 
 
 # ---------------------------------------------------------------------------------------------- cache
+# * Prefixe minimal qu'un fournisseur met en cache (OpenAI : 1 024 tokens) : sous ce seuil, une entree sans lecture en
+#   cache n'est pas une reconstruction.
+MIN_CACHED_PREFIX = 1024
+REBUILD_WRITE, REBUILD_READ_DROP = "write", "read_drop"
+
+
+def _request_rates(entry: dict[str, Any], prompt: Any) -> dict[str, float]:
+    """Tarifs d'UNE requete, comme `cost_of` : tarif long contexte au-dela de `long_above` tokens d'entree."""
+    if entry.get("long_above") and (prompt or 0) > entry["long_above"]:
+        return entry["long"]
+    return entry["rates"]
+
+
+def _rebuild_of(r: dict[str, Any], prev: dict[str, Any] | None, first: bool, writes_reported: bool) -> tuple[str, int] | None:
+    """(sorte, tokens reecrits) si la requete reconstruit le cache, sinon None.
+
+    # * Client qui rapporte ses ecritures (Claude) : ecriture > 50 % de l'entree, hors premiere requete de la fenetre.
+    # * Client qui n'en rapporte aucune (Codex : `cache_write_input_tokens` a 0 ou absent sur chaque reponse) : la lecture
+    #   en cache tombe sous 50 % de l'entree de la requete precedente de la MEME fenetre ; le prefixe renvoye hors cache
+    #   (entree precedente, ou entree courante si plus petite, moins la lecture) est paye au tarif d'entree puis remis en
+    #   cache par le fournisseur : il compte comme reecrit.
+    """
+    prompt = r.get("prompt")
+    if first or prev is None or not prompt:
+        return None
+    if writes_reported:
+        write = r.get("cache_write")
+        return (REBUILD_WRITE, write) if write and write > REBUILD_SHARE * prompt else None
+    before, cached = prev.get("prompt"), r.get("cached_input")
+    if prev["window"] != r["window"] or cached is None or not before or before < MIN_CACHED_PREFIX:
+        return None
+    resent = min(before, prompt) - cached
+    return (REBUILD_READ_DROP, resent) if cached < REBUILD_SHARE * before and resent > 0 else None
+
+
+def _rebuild_extra(kind: str, r: dict[str, Any], tokens: int, rates: dict[str, float]) -> tuple[float, float]:
+    """Surcout (bas, haut) en $ d'une reconstruction par rapport a une lecture en cache des memes tokens.
+
+    # * Ecriture dont la requete donne la repartition 5 min / 1 h : chaque part a son tarif (cout exact, comme
+    #   `cost_of`) ; repartition inconnue : tarif court (bas) a tarif long (haut). Chute de lecture : tarif d'entree.
+    """
+    read = rates["read"]
+    if kind == REBUILD_READ_DROP:
+        v = tokens * (rates["input"] - read) / _MTOK
+        return v, v
+    w5, w1 = r.get("cache_write_5m"), r.get("cache_write_1h")
+    if w5 is not None and w1 is not None and w5 + w1 == tokens:
+        v = (w5 * (rates["write_short"] - read) + w1 * (rates["write_long"] - read)) / _MTOK
+        return v, v
+    return tokens * (rates["write_short"] - read) / _MTOK, tokens * (rates["write_long"] - read) / _MTOK
+
+
 def _cache(records: dict[str, list[dict[str, Any]]], totals: dict[str, Any], model_of: Any, cap: int) -> dict[str, Any]:
-    """Taux de lecture en cache et reconstructions : requete (pas la premiere de sa fenetre) dont l'ecriture en cache
-    depasse la moitie de l'entree. L'ecart avant elle (moins sa latence quand elle est connue) dit souvent pourquoi :
-    cache expire apres une pause."""
+    """Taux de lecture en cache et reconstructions (`_rebuild_of`). L'ecart avant une reconstruction (moins sa latence
+    quand elle est connue) dit souvent pourquoi : cache expire apres une pause."""
     recs = [r for L in records.values() for r in L]
     cached = sum(r["cached_input"] or 0 for r in recs) if recs else totals.get("cached_input") or 0
     uncached = sum(r["uncached_input"] or 0 for r in recs) if recs else totals.get("uncached_input") or 0
     rebuilds = []
     for agent, L in records.items():
+        writes_reported = any(r.get("cache_write") for r in L)
         seen_windows: set[int] = set()
         prev = None
         for r in L:
             first = r["window"] not in seen_windows
             seen_windows.add(r["window"])
-            write, prompt = r.get("cache_write"), r.get("prompt")
-            if not first and prev is not None and write and prompt and write > REBUILD_SHARE * prompt:
+            hit = _rebuild_of(r, prev, first, writes_reported)
+            if hit is not None:
+                kind, tokens = hit
+                prompt = r["prompt"]
                 gap_ms = (r["ns"] - prev["ns"]) / 1e6 if r["ns"] and prev["ns"] else None
                 if gap_ms is not None and r.get("latency_ms") is not None:
                     gap_ms -= r["latency_ms"]
                 model = r["model"] or model_of(agent)
                 _key, entry = price_for(model)
-                extra = (write * (entry["rates"]["write_short"] - entry["rates"]["read"]) / _MTOK) if entry else None
+                low, high = _rebuild_extra(kind, r, tokens, _request_rates(entry, prompt)) if entry else (None, None)
                 rebuilds.append({"agent_id": agent, "index": r["index"], "window": r["window"], "ns": r["ns"], "time": r["time"],
-                                 "input_tokens": prompt, "cache_write_tokens": write, "share": round(write / prompt, 3),
+                                 "kind": kind, "input_tokens": prompt, "cache_write_tokens": tokens,
+                                 "cached_input_tokens": r.get("cached_input"),
+                                 "previous_input_tokens": prev.get("prompt") if kind == REBUILD_READ_DROP else None,
+                                 "share": round(tokens / prompt, 3),
                                  "idle_gap_ms": None if gap_ms is None else max(0, round(gap_ms)), "model": model,
-                                 "extra_cost_usd_est": None if extra is None else round(extra, 6)})
+                                 "extra_cost_usd_est": None if low is None else round((low + high) / 2, 6),
+                                 "extra_cost_usd_low": None if low is None else round(low, 6),
+                                 "extra_cost_usd_high": None if high is None else round(high, 6)})
             prev = r
     rebuilds.sort(key=lambda x: -x["cache_write_tokens"])
     known = sum(1 for r in recs if r.get("cache_write") is not None)
-    extras = [x["extra_cost_usd_est"] for x in rebuilds if x["extra_cost_usd_est"] is not None]
+    priced = [x for x in rebuilds if x["extra_cost_usd_low"] is not None]
     return {"hit_ratio": round(cached / (cached + uncached), 4) if cached + uncached else None,
             "basis": ("entree lue en cache / entree totale, sur les releves par requete" if recs
                       else "entree lue en cache / entree totale, sur les totaux"),
             "requests": len(recs), "cache_write_known_for": known, "threshold_share": REBUILD_SHARE,
             "rebuilds_total": len(rebuilds), "rebuild_write_tokens": sum(x["cache_write_tokens"] for x in rebuilds),
-            "rebuild_extra_cost_usd_est": round(sum(extras), 6) if extras else None,
+            "rebuilds_by_kind": {k: n for k in (REBUILD_WRITE, REBUILD_READ_DROP)
+                                 if (n := sum(1 for x in rebuilds if x["kind"] == k))},
+            "rebuild_extra_cost_usd_est": round(sum(x["extra_cost_usd_est"] for x in priced), 6) if priced else None,
+            "rebuild_extra_cost_usd_low": round(sum(x["extra_cost_usd_low"] for x in priced), 6) if priced else None,
+            "rebuild_extra_cost_usd_high": round(sum(x["extra_cost_usd_high"] for x in priced), 6) if priced else None,
             "rebuilds": rebuilds[:cap],
-            "note": ("reconstruction : ecriture en cache > 50 % de l'entree apres la premiere requete de la fenetre ; "
-                     "ecriture inconnue (non ecrite par le client) : non comptee" if recs else "aucun releve par requete")}
+            "note": ("reconstruction : ecriture en cache > 50 % de l'entree apres la premiere requete de la fenetre ; client "
+                     "qui ne rapporte aucune ecriture en cache (Codex) : lecture en cache < 50 % de l'entree de la requete "
+                     "precedente de la meme fenetre, le prefixe renvoye hors cache comptant comme reecrit ; surcout estime "
+                     "= tokens reecrits x (tarif d'ecriture 5 min ou 1 h selon la repartition donnee par la requete, "
+                     "sinon fourchette tarif court - tarif long ; tarif d'entree pour une chute de lecture) - tarif de "
+                     "lecture" if recs else "aucun releve par requete")}
 
 
 # ---------------------------------------------------------------------------------------------- assemblage
