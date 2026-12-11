@@ -144,17 +144,51 @@ def signature_params(key: bytes) -> tuple[bytes, list[tuple[int, int]]]:
     return wkey, params
 
 
+# * Les 32 valeurs permutees d'un mot ne dependent que de (cle, mot) : gardees par cle, bornees a `_SIG_CACHE_WORDS`
+#   mots (les premiers rencontres ; au-dela, calculees sans etre gardees). array('Q') : 32 x 8 octets par mot, environ
+#   8 Mo pour 20 000 mots (30 Mo en tuples d'entiers). Mesure sur 334 paragraphes reels : 2,30 -> 1,33 s, memes signatures.
+_SIG_CACHE_WORDS = 20_000
+_SIG_CACHE_KEYS = 4
+_SIG_CACHE: dict[bytes, tuple[list[tuple[int, int]], dict[str, Any]]] = {}
+
+
+def _word_rows(wkey: bytes, params: list[tuple[int, int]]) -> dict[str, Any]:
+    """Cache des valeurs permutees des mots pour une cle (vide de nouveau si les permutations different)."""
+    entry = _SIG_CACHE.get(wkey)
+    if entry is not None and (entry[0] is params or entry[0] == params):
+        return entry[1]
+    if len(_SIG_CACHE) >= _SIG_CACHE_KEYS:
+        _SIG_CACHE.clear()
+    rows: dict[str, Any] = {}
+    _SIG_CACHE[wkey] = (params, rows)
+    return rows
+
+
 def paragraph_signature(norm: str, sig: tuple[bytes, list[tuple[int, int]]]) -> str | None:
     """Signature MinHash (128 caracteres hexadecimaux) d'un paragraphe normalise ; None s'il a moins de 4 mots utiles."""
     import hashlib
-    import unicodedata
-    plain = "".join(ch for ch in unicodedata.normalize("NFKD", norm) if not unicodedata.combining(ch))
+    from array import array
+    if norm.isascii():
+        plain = norm                # * NFKD laisse l'ASCII inchange et n'y trouve aucun accent a retirer
+    else:
+        import unicodedata
+        plain = "".join(ch for ch in unicodedata.normalize("NFKD", norm) if not unicodedata.combining(ch))
     words = {w[:6] for w in _WORD_RE.findall(plain) if w not in _STOP}
     if len(words) < 4:
         return None
     wkey, params = sig
-    hs = [int.from_bytes(hashlib.blake2b(w.encode("utf-8"), key=wkey, digest_size=8).digest(), "big") for w in words]
-    return "".join(f"{min((a * h + b) % _SIG_P for h in hs) & 0xFFFF:04x}" for a, b in params)
+    cache = _word_rows(wkey, params)
+    rows = []
+    for w in words:
+        row = cache.get(w)
+        if row is None:
+            h = int.from_bytes(hashlib.blake2b(w.encode("utf-8"), key=wkey, digest_size=8).digest(), "big")
+            row = array("Q", [(a * h + b) % _SIG_P for a, b in params])
+            if len(cache) < _SIG_CACHE_WORDS:
+                cache[w] = row
+        rows.append(row)
+    # * Minimum par permutation (colonne) sur les mots, puis ses 16 bits de poids faible : comme avant le cache.
+    return "".join(f"{min(col) & 0xFFFF:04x}" for col in zip(*rows))
 
 
 def signature_similarity(s1: str, s2: str) -> float:
@@ -2033,13 +2067,38 @@ def state_path(home: str) -> str:
     return os.path.join(home, STATE_DIRNAME, STATE_FILENAME)
 
 
-def load_state(home: str) -> dict[str, Any]:
+# * Etat garde en memoire par le collecteur continu entre deux passages (`import_changed_rollouts(reuse_state=True)`) :
+#   relu seulement si le fichier a change sur disque (date, taille, inode) depuis. A pleine echelle (251 rollouts
+#   suivis, 1 Mo de JSON), la relecture coutait 25 a 40 ms a chaque passage, meme sans rien a lire.
+_KEPT_STATE: dict[str, tuple[tuple[int, int, int] | None, dict[str, Any]]] = {}
+
+
+def _state_stamp(home: str) -> tuple[int, int, int] | None:
+    try:
+        st = os.stat(longpath(state_path(home)))
+    except OSError:
+        return None
+    return st.st_mtime_ns, st.st_size, st.st_ino
+
+
+def load_state(home: str, reuse: bool = False) -> dict[str, Any]:
+    """Etat de l'import. `reuse` : l'etat garde par `keep_state` s'il n'a pas change sur disque depuis ; il est retire
+    de la memoire (un passage interrompu par une exception ne laisse pas un etat a moitie modifie)."""
+    if reuse:
+        kept = _KEPT_STATE.pop(home, None)
+        if kept is not None and kept[0] is not None and kept[0] == _state_stamp(home):
+            return kept[1]
     try:
         with open(longpath(state_path(home)), encoding="utf-8") as fh:
             obj = json.load(fh)
         return obj if isinstance(obj, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+def keep_state(home: str, state: dict[str, Any]) -> None:
+    """Garde `state`, identique au fichier sur disque, pour le prochain `load_state(home, reuse=True)`."""
+    _KEPT_STATE[home] = (_state_stamp(home), state)
 
 
 def save_state(home: str, state: dict[str, Any]) -> None:
@@ -2443,14 +2502,16 @@ def live_first(paths: list[str], state: dict[str, Any], now_ns: int | None = Non
 
 
 def import_changed_rollouts(store: EventStore, cfg: dict[str, Any], days: float | None = None, sink: Any = None,
-                            deadline: float | None = None, max_bytes: int | None = None) -> dict[str, Any]:
+                            deadline: float | None = None, max_bytes: int | None = None,
+                            reuse_state: bool = False) -> dict[str, Any]:
     """Passage incremental : rollouts nouveaux ou modifies seulement (`plan_rollouts`), dans l'ordre `live_first`, puis
     import. Un passage sans changement n'ouvre aucun rollout et ne reecrit pas l'etat. `deadline` et `max_bytes` :
-    voir `import_rollouts`. Resultat : celui d'`import_rollouts`, plus files_checked, skipped_unchanged,
+    voir `import_rollouts`. `reuse_state` (collecteur continu) : l'etat reste en memoire d'un passage au suivant, relu
+    seulement s'il a change sur disque. Resultat : celui d'`import_rollouts`, plus files_checked, skipped_unchanged,
     outside_window, skipped_zstd, duration_ms."""
     t0 = time.perf_counter()
     home = store.home_s
-    state = load_state(home)
+    state = load_state(home, reuse=reuse_state)
     todo, stats = plan_rollouts(cfg, state, days)
     if todo:
         out = import_rollouts(store, cfg, live_first(todo, state), sink=sink, state=state, deadline=deadline,
@@ -2463,6 +2524,8 @@ def import_changed_rollouts(store: EventStore, cfg: dict[str, Any], days: float 
     stats.pop("seen_changed")
     out.update(stats, skipped_zstd=stats["skipped_zstd"] + out.get("skipped_zstd", 0), files_read=out["files"],
                duration_ms=round((time.perf_counter() - t0) * 1000, 1))
+    if reuse_state and not out["errors"]:
+        keep_state(home, state)     # * passage sans erreur : l'etat en memoire est celui du disque
     return out
 
 
@@ -2518,6 +2581,7 @@ def import_rollouts(store: EventStore, cfg: dict[str, Any], paths: list[str], si
     step = min(budget, CHUNK_BYTES) if budget else CHUNK_BYTES
     zst_ok = zstd_support()[0]
     paths = _bases_first(list(paths))
+    saved: tuple[dict[str, Any], dict[str, Any] | None] | None = None
     for i, path in enumerate(paths):
         if deadline is not None and i and time.monotonic() >= deadline:
             out["deferred"] += len(paths) - i
@@ -2555,13 +2619,17 @@ def import_rollouts(store: EventStore, cfg: dict[str, Any], paths: list[str], si
                 merge_segments(store, summ.get("session_id"), int(rcfg.get("max_segments", 30) or 30))
             files[norm] = new_state
             seen.pop(norm, None)
+            for k in done:
+                done[k] += summ[k]
+            # * La trace du passage part avec la tranche : si rien ne change ensuite, la fin du passage ne reecrit pas
+            #   l'etat une seconde fois (1 Mo a pleine echelle, avec fsync, a chaque passage du suivi en direct).
+            saved = _run_trace(len(paths), out, done)
+            _stamp_run(state, saved)
             save_state(home, state)
             if sink is not None and events:
                 sink(summ, events)
             if summ.get("warning"):
                 out["errors"].append(f"{os.path.basename(path)} : {summ['warning']}")
-            for k in done:
-                done[k] += summ[k]
             if (not summ.get("more") or (budget and done["bytes"] >= budget)
                     or (deadline is not None and time.monotonic() >= deadline)):
                 break
@@ -2576,21 +2644,45 @@ def import_rollouts(store: EventStore, cfg: dict[str, Any], paths: list[str], si
             sess = out["sessions"].setdefault(summ.get("session_id") or "?", {"threads": 0, "events": 0})
             sess["threads"] += 1
             sess["events"] += done["events"]
+    phantoms_changed = False
     if state.get("phantom_pages"):
+        pending_before = dict(state["phantom_pages"])
         _retire_pending(store, state, out)
+        phantoms_changed = pending_before != (state.get("phantom_pages") or {})
     # * Trace du passage, pour verifier apres coup la derniere collecte et ses erreurs (`doctor`). Les erreurs des
     #   passages precedents sont gardees (20 au plus) avec leur date : une erreur passee ne disparait pas en silence.
-    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    state["last_run"] = {"time": now, "files_checked": len(paths), "files_read": out["files"], "lines": out["lines"],
-                         "events": out["events"], "errors": len(out["errors"])}
-    if out["skipped_zstd"]:
-        state["last_run"]["skipped_zstd"] = out["skipped_zstd"]
-    if out["events"]:
-        state["last_import"] = {"time": now, "files": out["files"], "events": out["events"]}
-    if out["errors"]:
-        state["errors"] = ([{"time": now, "error": e[:300]} for e in out["errors"]] + list(state.get("errors") or []))[:20]
-    try:
-        save_state(home, state)
-    except OSError as exc:
-        out["errors"].append(f"etat de l'import non enregistre : {type(exc).__name__}: {exc}")
+    #   Deja enregistree avec la derniere tranche si rien n'a change depuis : un seul enregistrement par passage.
+    trace = _run_trace(len(paths), out)
+    if out["errors"] or trace != saved or phantoms_changed:   # * sessions fantomes retirees : etat a enregistrer
+        now = _stamp_run(state, trace)
+        if out["errors"]:
+            state["errors"] = ([{"time": now, "error": e[:300]} for e in out["errors"]] + list(state.get("errors") or []))[:20]
+        try:
+            save_state(home, state)
+        except OSError as exc:
+            out["errors"].append(f"etat de l'import non enregistre : {type(exc).__name__}: {exc}")
     return out
+
+
+def _run_trace(files_checked: int, out: dict[str, Any],
+               done: dict[str, int] | None = None) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """(last_run, last_import) d'un passage, sans leur heure. `done` : tranches deja lues du fichier en cours, pas encore
+    comptees dans `out`."""
+    d = done or {}
+    files = out["files"] + bool(d.get("lines"))
+    lines, events = out["lines"] + d.get("lines", 0), out["events"] + d.get("events", 0)
+    run = {"files_checked": files_checked, "files_read": files, "lines": lines, "events": events,
+           "errors": len(out["errors"])}
+    if out["skipped_zstd"]:
+        run["skipped_zstd"] = out["skipped_zstd"]
+    return run, ({"files": files, "events": events} if events else None)
+
+
+def _stamp_run(state: dict[str, Any], trace: tuple[dict[str, Any], dict[str, Any] | None]) -> str:
+    """Ecrit la trace `_run_trace` dans l'etat, a l'heure presente ; rend cette heure."""
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    run, imported = trace
+    state["last_run"] = {"time": now, **run}
+    if imported:
+        state["last_import"] = {"time": now, **imported}
+    return now

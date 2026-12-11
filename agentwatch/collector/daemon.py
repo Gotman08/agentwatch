@@ -341,7 +341,9 @@ class Collector:
     def _codex(self, budget_s: float | None, chunk: int, progress: Callable[[dict[str, Any]], None] | None) -> dict[str, Any]:
         sink = self.codex_sink if progress is None else self._progress_sink(progress)
         deadline = time.monotonic() + budget_s if budget_s else None
-        raw = R.import_changed_rollouts(self.store, self.cfg, days=None, sink=sink, deadline=deadline, max_bytes=chunk)
+        # * Etat de l'import garde en memoire d'un passage a l'autre (relu seulement s'il a change sur disque).
+        raw = R.import_changed_rollouts(self.store, self.cfg, days=None, sink=sink, deadline=deadline, max_bytes=chunk,
+                                        reuse_state=True)
         return _source_stats(raw["files_checked"], raw["files_read"], raw["events"], raw["errors"], raw["duration_ms"],
                              raw["deferred"] + raw["more"], lines=raw["lines"], bytes=raw["bytes"],
                              skipped_zstd=raw["skipped_zstd"], read_paths=raw["read_paths"])

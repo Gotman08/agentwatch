@@ -82,7 +82,7 @@ def sanitize_event(ev: dict[str, Any], key: bytes, cfg: dict[str, Any]) -> dict[
     from agentwatch.collector import privacy as P
     from agentwatch.core.normalize import make_error_signature
 
-    home = os.path.expanduser("~") if cfg.get("mask_home_dir", True) else None
+    home = P.user_home() if cfg.get("mask_home_dir", True) else None
     max_cmd = int(cfg.get("max_command_chars", 2000))
     max_err = int(cfg.get("max_error_chars", 400))
     for field in ("cwd", "project_dir"):
@@ -216,7 +216,7 @@ def ingest_payload(payload: Any, client: str, home: str | os.PathLike[str], cfg:
         ev["event_id"] = P.sha256_hex(f"{client}|{canonical_json(payload)}".encode("utf-8"))[:32]
     if started_ns is not None:
         ev["received_time_ns"] = started_ns
-        ev["received_time"] = S.now_iso(started_ns / 1e9)
+        ev["received_time"] = S.iso_ns(started_ns)
     ev["evidence"]["stdin_bytes"] = stdin_bytes
     if stdin_truncated:
         ev["warnings"].append("stdin truncated by max_stdin_bytes")
