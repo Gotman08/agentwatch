@@ -25,7 +25,7 @@ class RichViewTests(unittest.TestCase):
         self.home = Path(self.tmp.name)
         # These rendering fixtures must not import the workstation's native
         # Codex history, including in subprocesses inheriting the environment.
-        (self.home / "config.json").write_text(json.dumps({"rollouts": {"auto_import": False}}), encoding="utf-8")
+        (self.home / "config.json").write_text(json.dumps({"rollouts": {"auto_import": False}, "transcripts": {"auto_import": False}}), encoding="utf-8")
         s = Synth(self.home, session_id="rich")
         s.session_start(); s.user_prompt()
         s.read("a.py", "x"); s.read("a.py", "x")
@@ -45,7 +45,7 @@ class RichViewTests(unittest.TestCase):
 
     @unittest.skipUnless(HAS_RICH, "rich non installe")
     def test_html_svg_and_text_exports(self) -> None:
-        (self.home / "config.json").write_text(json.dumps({"rollouts": {"auto_import": False}, "detectors": {"repeated_calls": {
+        (self.home / "config.json").write_text(json.dumps({"rollouts": {"auto_import": False}, "transcripts": {"auto_import": False}, "detectors": {"repeated_calls": {
             "tolerated_delay_ratio": 0.1, "min_tolerated_delay_s": 17}}}), encoding="utf-8")
         html_path = self.home / "r.html"
         self._run("report", "--session", "rich", "--format", "html", "--out", str(html_path))

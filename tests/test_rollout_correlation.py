@@ -81,7 +81,9 @@ class RolloutCorrelationTests(unittest.TestCase):
         d = allocation_coverage(v, v.calls)
         self.assertEqual(d['reasons'], {'complete_allocation': 2})
         self.assertEqual(d['details'][0]['correlation_provenance']['operation_to_emitter'], 'last_open_exec_in_log')
-        self.assertIsNone(d['saving_estimate'])
+        est = d['saving_estimate']  # * estimation etiquetee (reports.savings), jamais une mesure
+        self.assertEqual(est['kind'], 'estimate')
+        self.assertLessEqual(est['uncached_low'], est['uncached_high'])
 
     def test_item_after_closed_exec_stays_unlinked_despite_nearby_counters(self):
         b = RolloutBuilder(ROOT).meta().turn('turn')

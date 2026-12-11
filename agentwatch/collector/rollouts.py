@@ -21,8 +21,8 @@
 
 from __future__ import annotations
 
-import glob
 import json
+import math
 import os
 import re
 import time
@@ -30,7 +30,9 @@ from typing import Any
 
 from agentwatch import CLIENT_CODEX
 from agentwatch.collector import privacy as P
-from agentwatch.collector.store import EventStore, atomic_write_bytes, atomic_write_json, longpath, session_key
+from agentwatch.collector import rollout_io as RIO
+from agentwatch.collector.rollout_io import ZstdUnavailable, iso_to_ns, open_rollout, state_key, zstd_support  # noqa: F401
+from agentwatch.collector.store import EventStore, atomic_write_json, longpath
 from agentwatch.core import normalize as N
 from agentwatch.core import schema as S
 
@@ -41,23 +43,9 @@ TOOL_ITEMS = ("CommandExecution", "McpToolCall", "FileChange", "ImageView", "Ext
 MESSAGE_ARGS = ("message", "task", "prompt", "instructions")
 _PARAGRAPH_MIN_CHARS = 40
 _MAX_PARAGRAPHS = 200
-_ISO_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?Z$")
 
 
 # --------------------------------------------------------------------------- utilitaires
-def iso_to_ns(ts: Any) -> int | None:
-    """'2026-09-19T09:45:52.752Z' -> nanosecondes depuis l'epoque (UTC). None si le format differe."""
-    if not isinstance(ts, str):
-        return None
-    m = _ISO_RE.match(ts)
-    if not m:
-        return None
-    import calendar
-    secs = calendar.timegm((int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4)), int(m.group(5)), int(m.group(6)), 0, 0, 0))
-    frac = (m.group(7) or "0").ljust(9, "0")[:9]
-    return secs * 1_000_000_000 + int(frac)
-
-
 def _ms_to_ns(v: Any) -> int | None:
     return int(v) * 1_000_000 if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
@@ -76,14 +64,37 @@ def clean_path(p: Any) -> str | None:
     return p
 
 
+# * Ligne au format inattendu (champ d'un autre type, nombre infini) : comptee et sautee, jamais fatale ; sinon le
+#   fichier entier echouait, etait relu et echouait de nouveau a chaque passage.
+_LINE_ERRORS = (TypeError, ValueError, KeyError, AttributeError, IndexError, OverflowError, RecursionError)
+CHUNK_BYTES = 16 * 1024 * 1024    # * import sans borne : lu et ecrit par tranches (memoire bornee)
+
+
+def _as_int(v: Any, default: int = 0) -> int:
+    """Entier d'un champ numerique du journal ; `default` pour tout autre type (texte non numerique, booleen, NaN,
+    infini, objet) : jamais d'exception."""
+    if isinstance(v, bool):
+        return default
+    if isinstance(v, int):
+        return v
+    if isinstance(v, float):
+        return int(v) if math.isfinite(v) else default
+    if isinstance(v, str):
+        try:
+            return int(v.strip())
+        except ValueError:
+            return default
+    return default
+
+
 def _duration_ms(d: Any) -> int | None:
-    if isinstance(d, dict) and isinstance(d.get("secs"), (int, float)):
-        return int(d["secs"]) * 1000 + int(d.get("nanos") or 0) // 1_000_000
+    if isinstance(d, dict) and isinstance(d.get("secs"), (int, float)) and not isinstance(d.get("secs"), bool):
+        return _as_int(d["secs"]) * 1000 + _as_int(d.get("nanos")) // 1_000_000
     return None
 
 
 def _thread_id_from_path(path: str) -> str | None:
-    m = re.search(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$", path)
+    m = re.search(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl(?:\.zst)?$", path)
     return m.group(1) if m else None
 
 
@@ -276,7 +287,7 @@ def split_exact(total: int, weights: list[int]) -> list[int]:
 
 def _usage_numbers(u: Any) -> dict[str, int]:
     keys = ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens", "reasoning_output_tokens", "total_tokens")
-    return {k: int(u.get(k) or 0) for k in keys} if isinstance(u, dict) else {k: 0 for k in keys}
+    return {k: _as_int(u.get(k)) for k in keys} if isinstance(u, dict) else {k: 0 for k in keys}
 
 
 # * Ce que le modele RECOIT n'est pas ce que l'outil a produit. Constate le 2026-09-21 (session 01a0bf95) : Codex
@@ -339,22 +350,39 @@ def find_rollout(cfg: dict[str, Any], file_name: str) -> str | None:
 
     Le nom porte sa date (`rollout-2026-09-20T18-11-09-<id>.jsonl`), qui donne le dossier `AAAA/MM/JJ`.
     Repli sur une recherche si le rangement differe. Rien n'est ecrit : lecture seule.
+    # * `.jsonl` ou `.jsonl.zst`, quel que soit le nom enregistre : une source ecrite avant la compression par Codex
+    #   designe le fichier compresse, et son offset (octets du contenu decompresse) la meme ligne.
     """
     base = sessions_dir(cfg)
     if not file_name or os.path.basename(file_name) != file_name:
         return None
     m = re.match(r"rollout-(\d{4})-(\d{2})-(\d{2})T", file_name)
     if m:
-        p = os.path.join(base, m.group(1), m.group(2), m.group(3), file_name)
-        if os.path.isfile(p):
+        p = RIO.existing(os.path.join(base, m.group(1), m.group(2), m.group(3), file_name))
+        if p:
             return p
+    names = RIO.variants(file_name)
     try:
         for root, _dirs, files in os.walk(base):
-            if file_name in files:
-                return os.path.join(root, file_name)
+            for n in names:
+                if n in files:
+                    return os.path.join(root, n)
     except OSError:
         return None
     return None
+
+
+def read_source_line(path: str, offset: int, max_bytes: int = MAX_SOURCE_LINE_BYTES) -> bytes | None:
+    """Ligne brute d'un rollout qui commence a `offset` (octets du contenu decompresse), `.jsonl` ou `.jsonl.zst`.
+    None si le fichier est absent ou illisible, l'offset hors du contenu, ou la ligne plus longue que `max_bytes`."""
+    real = RIO.existing(path)
+    if real is None or offset < 0:
+        return None
+    try:
+        raw = RIO.read_line_at(real, offset, max_bytes)
+    except OSError:
+        return None
+    return raw if raw and len(raw) < max_bytes else None
 
 
 def read_source_output(path: str, offset: int, key: bytes, cfg: dict[str, Any],
@@ -369,14 +397,14 @@ def read_source_output(path: str, offset: int, key: bytes, cfg: dict[str, Any],
 
     # ! Lecture seule, bornee, tolerante : fichier absent, deplace, tronque ou ligne trop longue -> (None, False).
     """
+    return _source_output(read_source_line(path, offset), key, max_chars)
+
+
+def _source_output(raw: bytes | None, key: bytes, max_chars: int) -> tuple[str | None, bool]:
+    """(debut de la sortie masque, complet) lu dans une ligne brute de rollout ; (None, False) si elle n'en a pas."""
     try:
-        with open(path, "rb") as f:
-            f.seek(offset)
-            raw = f.readline(MAX_SOURCE_LINE_BYTES)
-        if not raw or len(raw) >= MAX_SOURCE_LINE_BYTES:
-            return None, False
-        o = json.loads(raw)
-    except (OSError, ValueError):
+        o = json.loads(raw) if raw else None
+    except ValueError:
         return None, False
     if not isinstance(o, dict):
         return None, False
@@ -410,11 +438,14 @@ def source_key(cfg: dict[str, Any] | None) -> bytes | None:
 
 
 def read_call_source(cfg: dict[str, Any] | None, src: Any, key: bytes | None,
-                     cache: dict[str, str | None] | None = None, max_chars: int = 2000) -> tuple[str | None, bool]:
+                     cache: dict[str, Any] | None = None, max_chars: int = 2000) -> tuple[str | None, bool]:
     """Debut de la sortie d'un appel a partir de la source enregistree sur son evenement (`evidence.source_end`).
 
     Rend `(texte, complet)`, ou `(None, False)` sans jamais lever : source absente ou incomplete, rollout introuvable,
-    offset perime, ligne trop longue. `cache` evite de rechercher plusieurs fois le meme fichier.
+    offset perime, ligne trop longue. `cache` evite de rechercher plusieurs fois le meme fichier et garde ouverts les
+    flux des rollouts compresses (deux au plus) : des sources relues dans l'ordre ne decompressent chaque fichier
+    qu'une fois (constate le 2026-12-07 : 190 ms par relecture isolee en moyenne, plusieurs secondes dans un rollout
+    de 900 Mo). Les flux se ferment avec le cache.
     """
     if key is None or not isinstance(src, dict) or not src.get("file") or not isinstance(src.get("offset"), int):
         return None, False
@@ -429,33 +460,62 @@ def read_call_source(cfg: dict[str, Any] | None, src: Any, key: bytes | None,
     if not path:
         return None, False
     try:
-        return read_source_output(path, int(src["offset"]), key, cfg or {}, max_chars)
+        if cache is None or not RIO.is_compressed(path):
+            return read_source_output(path, int(src["offset"]), key, cfg or {}, max_chars)
+        raw = _cursor(cache, path).line_at(int(src["offset"]), MAX_SOURCE_LINE_BYTES)
+        return _source_output(raw if len(raw) < MAX_SOURCE_LINE_BYTES else None, key, max_chars)
     except Exception:      # noqa: BLE001
         return None, False
 
 
+_CURSORS = "<curseurs de rollouts compresses>"     # * cle reservee du cache : jamais un nom de fichier
+
+
+def _cursor(cache: dict[str, Any], path: str) -> RIO.LineCursor:
+    cursors = cache.setdefault(_CURSORS, {})
+    if path not in cursors:
+        while len(cursors) >= 2:
+            cursors.pop(next(iter(cursors))).close()
+        cursors[path] = RIO.LineCursor(path)
+    return cursors[path]
+
+
 def last_line_ns(path: str) -> int | None:
-    """Horodatage de la derniere ligne complete ecrite dans un rollout (lecture de la fin du fichier seulement)."""
-    try:
-        size = os.path.getsize(path)
-        with open(path, "rb") as fh:
-            for span in (65_536, 1_048_576, 8_388_608):
-                fh.seek(max(0, size - span))
-                lines = fh.read(min(size, span)).split(b"\n")[:-1]    # * sans la ligne en cours d'ecriture
-                if span < size:
-                    lines = lines[1:]                                   # * ni la ligne coupee par le debut du bloc
-                for raw in reversed(lines):
-                    try:
-                        ns = iso_to_ns(json.loads(raw).get("timestamp"))
-                    except (ValueError, AttributeError):
-                        continue
-                    if ns:
-                        return ns
-                if span >= size:
-                    break
-    except OSError:
-        return None
-    return None
+    """Horodatage de la derniere ligne complete ecrite dans un rollout (`.jsonl` : fin du fichier seulement ;
+    `.jsonl.zst` : flux entier, une fois tant que le fichier ne change pas)."""
+    return RIO.last_line_ns(path)
+
+
+def discover_rollouts(cfg: dict[str, Any]) -> list[str]:
+    """Tous les rollouts du dossier des sessions, un fichier par fil (`.jsonl`, sinon `.jsonl.zst`)."""
+    return RIO.rollouts_in(sessions_dir(cfg), os.path.join("*", "*", "*", "rollout-*"))
+
+
+def file_changed(st: dict[str, Any] | None, path: str, sig: list[int] | None = None) -> bool:
+    """Le rollout a-t-il change depuis sa derniere lecture complete ? Signature (taille, date) enregistree a la lecture ;
+    a defaut (etat d'une version precedente), un `.jsonl` dont la taille differe de l'octet lu, et un `.jsonl.zst`
+    toujours (une fois : la lecture enregistre sa signature)."""
+    if st is None:
+        return True
+    sig = sig or RIO.signature(path)
+    if st.get("sig"):
+        return list(st["sig"]) != sig
+    return RIO.is_compressed(path) or sig[0] != int(st.get("offset", -1))
+
+
+def first_seen_active(path: str, sig: list[int], cutoff_ns: int) -> tuple[bool, int | None]:
+    """(actif depuis `cutoff_ns`, heure de la derniere ligne si elle a ete lue) d'un rollout jamais lu.
+
+    # * Date de modification recente : actif. `.jsonl.zst` cree (compresse) avant la fenetre : inactif, sans rien
+    #   decompresser (son contenu etait complet). Sinon la derniere ligne ecrite fait foi (date figee sous Windows).
+    """
+    if sig[1] >= cutoff_ns:
+        return True, None
+    born = RIO.compressed_at_ns(path)
+    if born is not None and born < cutoff_ns:
+        return False, None
+    ts = last_line_ns(path)
+    return ts is not None and ts >= cutoff_ns, ts
 
 
 def list_rollouts(cfg: dict[str, Any], days: float | None = None, whole_sessions: bool = True,
@@ -468,47 +528,49 @@ def list_rollouts(cfg: dict[str, Any], days: float | None = None, whole_sessions
     #   l'en-tete de chaque fichier (0,1 s pour 561 rollouts).
     # ! Sous Windows, la date de modification d'un rollout que Codex garde ouvert reste celle de sa creation
     #   (constate le 2026-09-19 : 16:36:20 alors que Codex ecrivait a 17:18:49, meme lue par un descripteur ouvert).
-    #   Un fichier ancien compte donc comme actif s'il a grandi depuis la derniere lecture (`state`), si sa derniere
-    #   ligne lue est recente, ou, jamais lu, si sa derniere ligne ecrite est recente (fin du fichier seulement).
+    #   Un fichier ancien compte donc comme actif s'il a change depuis la derniere lecture (`state`), si sa derniere
+    #   ligne lue est recente, ou, jamais lu, si sa derniere ligne ecrite est recente (`first_seen_active`).
     """
-    paths = glob.glob(os.path.join(sessions_dir(cfg), "*", "*", "*", "rollout-*.jsonl"))
-    cutoff = time.time() - days * 86400 if days else None
     rows = []
-    for p in paths:
+    for p in discover_rollouts(cfg):
         try:
-            rows.append((os.path.getmtime(p), p))
+            rows.append((RIO.signature(p), p))
         except OSError:
             continue
-    if cutoff is None:
-        return [p for _, p in sorted(rows)]
-    cutoff_ns = int(cutoff * 1e9)
+    rows.sort(key=lambda r: (r[0][1], r[1]))
+    if not days:
+        return [p for _, p in rows]
+    cutoff_ns = int((time.time() - days * 86400) * 1e9)
     tracked = (state or {}).get("files") or {}
-    recent = []
-    for m, p in rows:
-        if m >= cutoff:
-            recent.append((m, p))
-            continue
-        st = tracked.get(os.path.normcase(os.path.abspath(p)))
-        try:
-            size = os.path.getsize(p)
-        except OSError:
-            continue
-        if st is not None:
-            if size > int(st.get("offset", 0) or 0) or int(st.get("last_ns") or 0) >= cutoff_ns:
-                recent.append((m, p))      # * a grandi depuis la derniere lecture, ou derniere ligne lue recente
-        else:
-            ts = last_line_ns(p)
-            if ts is not None and ts >= cutoff_ns:
-                recent.append((m, p))      # * jamais lu, date figee : le contenu dit quand il a ete ecrit
-    if whole_sessions and recent:
-        roots = {_root_of(p) for _, p in recent} - {None}
-        chosen = {p for _, p in recent}      # * un fichier ancien deja retenu (date figee) n'est pas ajoute deux fois
-        recent += [(m, p) for m, p in rows if p not in chosen and _root_of(p) in roots]
-    return [p for _, p in sorted(recent)]
+    seen = (state or {}).get("seen") or {}
+    chosen = set()
+    for sig, p in rows:
+        k = state_key(p)
+        st = tracked.get(k)
+        if sig[1] >= cutoff_ns:
+            chosen.add(p)
+        elif st is not None:
+            if file_changed(st, p, sig) or int(st.get("last_ns") or 0) >= cutoff_ns:
+                chosen.add(p)      # * a change depuis la derniere lecture, ou derniere ligne lue recente
+        elif (seen.get(k) or {}).get("sig") == sig and seen[k].get("last_ns") is not None:
+            if int(seen[k]["last_ns"]) >= cutoff_ns:
+                chosen.add(p)      # * jamais lu, deja examine : sa derniere ligne est connue
+        elif first_seen_active(p, sig, cutoff_ns)[0]:
+            chosen.add(p)          # * jamais lu, date figee : le contenu dit quand il a ete ecrit
+    if whole_sessions and chosen:
+        roots = {_root_of(p, state) for p in chosen} - {None}
+        chosen |= {p for _, p in rows if p not in chosen and _root_of(p, state) in roots}
+    return [p for _, p in rows if p in chosen]
 
 
-def _root_of(path: str) -> str | None:
-    """Session (fil racine) d'un rollout, lue dans son session_meta ; a defaut, le fil du nom de fichier."""
+def _root_of(path: str, state: dict[str, Any] | None = None) -> str | None:
+    """Session (fil racine) d'un rollout : connue de l'etat d'import, sinon lue dans son session_meta ; a defaut, le
+    fil du nom de fichier."""
+    k = state_key(path)
+    known = (((state or {}).get("files") or {}).get(k) or {}).get("meta") or {}
+    root = known.get("root_id") or (((state or {}).get("seen") or {}).get(k) or {}).get("root")
+    if root:
+        return str(root)
     meta = read_thread_meta(path) or {}
     return meta.get("root_id") or _thread_id_from_path(path)
 
@@ -517,7 +579,7 @@ def read_thread_meta(path: str, max_lines: int = 40) -> dict[str, Any] | None:
     """Premier session_meta du fil lui-meme (un sous-agent recopie aussi celui de son parent)."""
     tid = _thread_id_from_path(path)
     try:
-        with open(path, "rb") as fh:
+        with open_rollout(path) as fh:
             for i, line in enumerate(fh):
                 if i >= max_lines:
                     break
@@ -545,10 +607,12 @@ def _meta_from_payload(p: dict[str, Any], tid: str | None) -> dict[str, Any]:
             pass
     if isinstance(src, dict):
         spawn = ((src.get("subagent") or {}).get("thread_spawn") or {}) if isinstance(src.get("subagent"), dict) else {}
+    # * Depuis codex-cli 0.16x, le session_meta porte aussi ces champs a plat (parent_thread_id, agent_nickname...).
+    spawn = {**{k: p[k] for k in ("parent_thread_id", "agent_role", "agent_nickname", "agent_path") if p.get(k)}, **spawn}
     thread_id = p.get("id") if isinstance(p.get("id"), str) else tid
     parent = spawn.get("parent_thread_id") if isinstance(spawn.get("parent_thread_id"), str) else None
     root = p.get("session_id") if isinstance(p.get("session_id"), str) and p.get("session_id") else (parent or thread_id)
-    return {"thread_id": thread_id, "root_id": root, "parent_id": parent,
+    meta = {"thread_id": thread_id, "root_id": root, "parent_id": parent,
             "depth": spawn.get("depth") if isinstance(spawn.get("depth"), int) else (0 if not parent else None),
             "agent_role": spawn.get("agent_role") if isinstance(spawn.get("agent_role"), str) else None,
             "agent_nickname": spawn.get("agent_nickname") if isinstance(spawn.get("agent_nickname"), str) else None,
@@ -557,6 +621,28 @@ def _meta_from_payload(p: dict[str, Any], tid: str | None) -> dict[str, Any]:
             "originator": p.get("originator") if isinstance(p.get("originator"), str) else None,
             "thread_source": p.get("thread_source") if isinstance(p.get("thread_source"), str) else None,
             "started": p.get("timestamp") if isinstance(p.get("timestamp"), str) else None}
+    fork = _fork_of(p)
+    if fork:
+        meta["fork"] = fork
+    return meta
+
+
+def _fork_of(p: dict[str, Any]) -> dict[str, Any] | None:
+    """Fil fourche (contrat C7) : le rollout de l'enfant commence par l'historique REJOUE de son parent.
+
+    # * Constate le 2026-12-07 (26 rollouts fourches sur 251) : un sous-agent fourche porte `forked_from_id` et
+    #   `subagent_history_start_ordinal` ; ses lignes d'ordinal 1 a N-1 (session_meta du parent, messages, appels,
+    #   compactions) sont celles du parent, recopiees d'un bloc ; les siennes commencent a l'ordinal N. Un fil fourche
+    #   par l'utilisateur ne porte que `forked_from_id` : l'historique rejoue est alors le bloc ecrit d'un trait juste
+    #   apres son session_meta (lignes a moins de REPLAY_GAP_NS l'une de l'autre).
+    # ! Sans `forked_from_id`, rien n'est rejoue d'un parent (ex. `guardian_review` porte un ordinal mais aucun parent).
+    """
+    parent = p.get("forked_from_id")
+    if not isinstance(parent, str) or not parent:
+        return None
+    start = p.get("subagent_history_start_ordinal")
+    return {"forked_from_id": parent[:80],
+            "history_start_ordinal": start if isinstance(start, int) and not isinstance(start, bool) else None}
 
 
 # --------------------------------------------------------------------------- analyse d'un rollout
@@ -595,7 +681,10 @@ class RolloutReader:
         st.setdefault("duplicates", {})       # doublons reconnus (meme fait deja importe sous une autre forme) -> nombre
         st.setdefault("recent_msg_fps", [])   # empreintes des derniers textes de messages lus dans des lignes response_item
         st.setdefault("pending_items", [])    # elements AgentMessage/UserMessage en attente de rapprochement (10 lignes)
+        st.setdefault("inherited_calls", [])  # appels rejoues de l'historique du parent (fil fourche)
         self.st = st
+        self._inherited = False                 # * ligne en cours rejouee depuis l'historique du parent (contrat C7)
+        self._inherited_ids = set(st["inherited_calls"])
         self._src: dict[str, Any] | None = None
         self._src_identity: dict[str, Any] | None = None
         self._recent_texts: list[str] = []      # * textes des derniers messages : en memoire seulement, jamais dans l'etat
@@ -605,6 +694,7 @@ class RolloutReader:
         self._ctx_cls = AdapterContext
         self._args_cache: dict[str, Any] = {}
         self._sig: tuple[bytes, list[tuple[int, int]]] | None = None
+        self.new_bad_lines = 0                  # * lignes au format inattendu sautees pendant cette lecture
 
     # ------------------------------------------------------------------ identite du fil
     @property
@@ -651,6 +741,8 @@ class RolloutReader:
             ev["evidence"]["source_identity"] = dict(self._src_identity)
         if self.agent_id and not ev.get("agent_id"):
             ev["agent_id"], ev["agent_type"] = self.agent_id, self.agent_type
+        if self._inherited or (ev.get("call_id") and ev["call_id"] in self._inherited_ids):
+            ev["evidence"]["inherited_from_parent"] = True
         ev = sanitize_event(ev, self.key, self.cfg)
         self.events.append(ev)
 
@@ -707,17 +799,64 @@ class RolloutReader:
     def _dup(self, key: str) -> None:
         self.st["duplicates"][key] = self.st["duplicates"].get(key, 0) + 1
 
+    def _replayed(self, o: dict[str, Any], ns: int | None) -> bool:
+        """La ligne vient-elle de l'historique du parent, rejoue en tete du rollout d'un fil fourche (`_fork_of`) ?"""
+        fork = self.meta.get("fork")
+        if not isinstance(fork, dict):
+            return False
+        ordinal = o.get("ordinal")
+        if not isinstance(ordinal, int) or isinstance(ordinal, bool):
+            ordinal = int(self.st.get("line_no", 1)) - 1
+        if ordinal <= 0:
+            return False                   # * session_meta du fil lui-meme (il ouvre le bloc rejoue : `_on_session_meta`)
+        if isinstance(fork.get("history_start_ordinal"), int):
+            return ordinal < fork["history_start_ordinal"]
+        last = fork.get("burst_ns")
+        if last is None or ns is None or ns - last > REPLAY_GAP_NS:
+            fork["burst_ns"] = None        # * premier ecart : le bloc rejoue est fini, il ne reprend jamais
+            return False
+        fork["burst_ns"] = ns
+        return True
+
+    def _consume(self, call_id: str, size: int, kind: str) -> bool:
+        """Sortie lue par la prochaine reponse du fil (`to_consume`). Une sortie rejouee de l'historique du parent a ete
+        consommee par une reponse du parent, pas par celle de ce fil : elle n'y entre pas (rend False)."""
+        if self._inherited:
+            return False
+        self.st["to_consume"].append([call_id, size, kind])
+        return True
+
+    def _note_inherited_call(self, call_id: str) -> None:
+        """Appel ouvert par une ligne rejouee : ses evenements suivants (fin, allocation de tokens) le restent aussi."""
+        if self._inherited and call_id not in self._inherited_ids:
+            self._inherited_ids.add(call_id)
+            self.st["inherited_calls"].append(call_id)
+            del self.st["inherited_calls"][:-500]
+
     def _activity(self, ns: int | None, eid_parts: tuple[Any, ...], kind: str, meta: dict[str, Any]) -> None:
         self._marker(S.PHASE_ACTIVITY, ns, eid_parts, {"kind": kind, **{k: v for k, v in meta.items() if v is not None}},
                      f"rollout:{kind}")
 
     def feed(self, raw: bytes, offset: int) -> None:
-        """Traite une ligne complete (octets) situee a `offset` dans le fichier."""
-        self.st["line_no"] = int(self.st.get("line_no", 0)) + 1
+        """Traite une ligne complete (octets) situee a `offset` dans le fichier. Une ligne au format inattendu est
+        comptee (`bad_lines`, la premiere notee dans `bad_line`) et sautee : jamais fatale pour le fichier."""
+        try:
+            self._feed(raw, offset)
+        except _LINE_ERRORS as exc:
+            self.st["bad_lines"] = _as_int(self.st.get("bad_lines")) + 1
+            self.new_bad_lines += 1
+            self._skip("<ligne au format inattendu, ignoree>")
+            if not self.st.get("bad_line"):
+                self.st["bad_line"] = {"line": self.st.get("line_no"), "error": type(exc).__name__}
+
+    def _feed(self, raw: bytes, offset: int) -> None:
+        self.st["line_no"] = _as_int(self.st.get("line_no")) + 1
+        self._inherited = False
         if self.st["pending_items"]:
             self.flush_items()
-        # * Source de chaque evenement : fichier, ligne et octet dans le rollout (`inspect` montre les memes lignes).
-        self._src = {"file": os.path.basename(self.path), "line": self.st["line_no"], "offset": offset}
+        # * Source de chaque evenement : fichier, ligne et octet dans le rollout (`inspect` montre les memes lignes). Nom
+        #   logique `.jsonl` et octet du contenu decompresse, que Codex ait compresse le fichier ou non.
+        self._src = {"file": RIO.logical_name(os.path.basename(self.path)), "line": self.st["line_no"], "offset": offset}
         self._src_identity = None
         try:
             o = json.loads(raw)
@@ -744,6 +883,10 @@ class RolloutReader:
         ns = iso_to_ns(o.get("timestamp"))
         if ns is not None:
             self.st["last_ns"] = ns
+        self._inherited = self._replayed(o, ns)
+        if self._inherited:
+            inh = self.st.setdefault("inherited", {"lines": 0, "usage_records": 0})
+            inh["lines"] += 1
         if t == "session_meta":
             self._on_session_meta(p, ns)
         elif t == "turn_context":
@@ -753,7 +896,7 @@ class RolloutReader:
         elif t == "token_usage_record":
             self._on_usage(p, ns)
         elif t == "compacted":
-            self.st["window"] = int(p.get("window_number") or self.st.get("window", 0) + 1)
+            self.st["window"] = _as_int(p.get("window_number")) or _as_int(self.st.get("window")) + 1
             self._marker(S.PHASE_COMPACT_END, ns, ("compacted", offset),
                          {"compact_type": "codex", "window": self.st["window"], "response_index": self.st["responses"],
                           "input_tokens_before": self.st.get("last_input"),
@@ -764,6 +907,7 @@ class RolloutReader:
                                                              if isinstance(h, dict) and h.get("type") == "agent_message")
                                                          if isinstance(p.get("replacement_history"), list) else None),
                           "compaction_response_id": p.get("compaction_response_id") if isinstance(p.get("compaction_response_id"), str) else None})
+            self._on_compacted_tools(p.get("replacement_history"), ns)
         elif t == "world_state":
             self._on_world_state(p, ns, offset)
         elif t == "event_msg":
@@ -791,6 +935,8 @@ class RolloutReader:
         self.st["meta"] = _meta_from_payload(p, tid)
         self.st["meta_seen"] = True
         m = self.meta
+        if isinstance(m.get("fork"), dict):
+            m["fork"]["burst_ns"] = ns     # * le bloc rejoue du parent suit immediatement ce session_meta
         self.st["cwd"] = self.st.get("cwd") or m.get("cwd")
         info = {k: m.get(k) for k in ("cli_version", "originator", "thread_source")}
         if self.agent_id:
@@ -813,6 +959,36 @@ class RolloutReader:
             meta["skills_chars"] = len(skills)
         meta["chars"] = len(json.dumps(state, ensure_ascii=False))
         self._marker(S.PHASE_MESSAGE, ns, ("world_state", offset), meta, "rollout:world_state")
+
+    def _on_tool_inventory(self, kind: str, namespaces: Any, ns: int | None, replace: bool = False) -> None:
+        """Definitions d'outils presentes dans le contexte (contrat C6), par serveur MCP : `additional_tools`
+        (definitions), `tool_search_output` (outils charges a la demande), ou liste complete gardee par une compaction
+        (`replace`). Une ligne ulterieure met a jour des outils par leur nom (`inventory.codex_entries`) ; un marqueur
+        seulement quand l'inventaire du fil change."""
+        from agentwatch.collector import inventory as INV
+        entries = INV.codex_entries(namespaces)
+        if not entries:
+            return
+        cur = self.st.setdefault("inventory", {}).setdefault(kind, {})
+        known = cur.setdefault("entries", {})
+        if replace:
+            known.clear()
+        known.update(entries)
+        inv = INV.summarize(kind, SOURCE, known.values())
+        fp = INV.fingerprint(inv)
+        if fp == cur.get("fp"):
+            return
+        cur["fp"] = fp
+        self._marker(S.PHASE_CONTEXT_INVENTORY, ns, ("inventory", kind, (self._src or {}).get("offset")), {"inventory": inv},
+                     "rollout:context_inventory")
+
+    def _on_compacted_tools(self, history: Any, ns: int | None) -> None:
+        """Compaction : son historique de remplacement garde les definitions `additional_tools` a jour (204 fois sur 204
+        dans un fil qui en avait, constate le 2026-12-07), qui remplacent l'inventaire ; sans elles, rien ne change."""
+        kept = [h for h in history if isinstance(h, dict) and h.get("type") == "additional_tools"] if isinstance(history, list) else []
+        if kept:
+            namespaces = [n for h in kept if isinstance(h.get("tools"), list) for n in h["tools"]]
+            self._on_tool_inventory("tool_definitions", namespaces, ns, replace=True)
 
     def _on_event_msg(self, p: dict[str, Any], pt: Any, ns: int | None, offset: int) -> None:
         if pt == "task_started":
@@ -883,7 +1059,9 @@ class RolloutReader:
             if isinstance(cid, str):
                 self.st["open_execs"][cid] = {"emitter": None, "actions": [], "tool": p.get("name") or "exec",
                                              "source": self._src, "source_identity": self._src_identity}
-                self.st["pending_emit"].append(cid)
+                self._note_inherited_call(cid)
+                if not self._inherited:
+                    self.st["pending_emit"].append(cid)     # * un appel rejoue a ete emis par le parent, pas par ce fil
         elif pt == "custom_tool_call_output":
             cid = p.get("call_id")
             ex = self.st["open_execs"].pop(cid, None) if isinstance(cid, str) else None
@@ -901,8 +1079,8 @@ class RolloutReader:
                                   if isinstance(out, list) else 0,
                                   "exec_truncated_tokens": int(cut.group(1)) if cut else None}
                 self._image_fingerprints(ex, p.get("output"), ns)
-                self.st["done_execs"][cid] = ex
-                self.st["to_consume"].append([cid, size, "exec"])
+                if self._consume(cid, size, "exec"):
+                    self.st["done_execs"][cid] = ex
         elif pt == "function_call":
             self._on_function_call(p, ns)
         elif pt == "function_call_output":
@@ -943,6 +1121,9 @@ class RolloutReader:
             nested = sum(len(t.get("tools") or []) for t in tools if isinstance(t, dict) and isinstance(t.get("tools"), list))
             self._on_function_output({"call_id": p.get("call_id"), "output": json.dumps({"tools": tools}, ensure_ascii=False)}, ns,
                                      extra={"result_count": len(tools), "result_tools": nested})
+            self._on_tool_inventory("deferred_tools", tools, ns)
+        elif pt == "additional_tools":
+            self._on_tool_inventory("tool_definitions", p.get("tools"), ns)
         elif pt in ("web_search_call", "image_generation_call"):
             # * Outils heberges par le fournisseur du modele : pas de ligne de sortie, resultat consomme dans la meme
             #   reponse ; statut dans l'element ("generating" pour une image rendue : pas un echec).
@@ -953,6 +1134,7 @@ class RolloutReader:
                 self._dup(f"response_item {pt} (meme appel que l'element de meme identifiant)")
                 return
             self._note_ids("hosted_ids", pid)
+            self._note_inherited_call(pid)
             code = 1 if p.get("status") in ("failed", "incomplete", "cancelled") else 0
             if pt == "web_search_call":
                 action = p.get("action") if isinstance(p.get("action"), dict) else {}
@@ -1051,7 +1233,8 @@ class RolloutReader:
             body = "\n\n".join(human)
             extra.update({"injected_chars": sum(len(b) for b in injected), "injected_blocks": len(injected)})
         self.st["pending_items"].append({"fp": fp, "type": ty, "line": self.st.get("line_no", 0), "ns": ns, "id": item.get("id"),
-                                         "src": dict(self._src or {}), "meta": self._message_meta(role, body, extra)})
+                                         "src": dict(self._src or {}), "meta": self._message_meta(role, body, extra),
+                                         **({"inherited": True} if self._inherited else {})})
         self._pending_texts[fp] = t
 
     def flush_items(self, force: bool = False) -> None:
@@ -1063,19 +1246,23 @@ class RolloutReader:
                 keep.append(e)
                 continue
             saved, self._src = self._src, (e.get("src") or None)
+            saved_inh, self._inherited = self._inherited, bool(e.get("inherited"))
             self.st["messages"] += 1
             ev = S.empty_event()
             ev.update({"client": CLIENT_CODEX, "phase": S.PHASE_MESSAGE, "session_id": self.session_id,
                        "turn_id": e["meta"].get("turn_id"), "model": self.st.get("model"), "cwd": self.st.get("cwd"),
                        "project_dir": self._project(), "hook_event_name": "rollout:message_item", "session_meta": e["meta"]})
             self._finish(ev, e.get("ns"), self._event_id(S.PHASE_MESSAGE, "item_message", e.get("id") or e["fp"]))
-            self._src = saved
+            self._src, self._inherited = saved, saved_inh
             self._pending_texts.pop(e["fp"], None)
         self.st["pending_items"] = keep
 
     def _acc_reasoning(self, kind: str, summary: int, other: int) -> None:
         """Raisonnement (tailles seulement) rattache au releve de tokens de la reponse qui suit : lignes response_item
-        (resume, contenu chiffre) et elements Reasoning (resume, texte brut), comptes separement."""
+        (resume, contenu chiffre) et elements Reasoning (resume, texte brut), comptes separement. Le raisonnement rejoue
+        d'un parent (fil fourche) n'est pas celui de la reponse qui suit : il n'est pas rattache."""
+        if self._inherited:
+            return
         acc = self.st.get("reasoning_acc") or {}
         if kind == "line":
             acc["blocks"] = acc.get("blocks", 0) + 1
@@ -1112,6 +1299,7 @@ class RolloutReader:
         iid = item.get("id")
         if not isinstance(iid, str):
             return
+        self._note_inherited_call(iid)
         start_ns = _ms_to_ns(p.get("started_at_ms")) or ns
         end_ns = _ms_to_ns(p.get("completed_at_ms")) or ns
         ty = item.get("type")
@@ -1184,6 +1372,8 @@ class RolloutReader:
             if dur is not None:
                 resp["duration_ms"] = dur
             evidence["read_only_hint"] = item.get("readOnlyHint")
+            # * Origine du serveur quand Codex la donne (greffon, connecteur, application) : des identifiants, pas du contenu.
+            evidence.update({dst: item[src][:120] for src, dst in _MCP_ORIGIN_KEYS if isinstance(item.get(src), str) and item[src]})
             text_chars, images = mcp_delivery(resp.get("content"))
             if images:
                 # * Une image n'entre pas dans le contexte au poids de son encodage : poids nominal, texte a part.
@@ -1262,7 +1452,7 @@ class RolloutReader:
             self.st["open_execs"][parent]["actions"].append([iid, size])
         elif parent is None:
             # * Action sans exec ouvert (fin differee d'un processus, appel direct) : consommee avec la reponse suivante.
-            self.st["to_consume"].append([iid, size, "item"])
+            self._consume(iid, size, "item")
 
     def _on_collab_item(self, item: dict[str, Any], p: dict[str, Any], ns: int | None) -> None:
         """Element CollabAgentToolCall : 818 fois sur 831, meme identifiant qu'un appel de fonction de collaboration deja
@@ -1271,6 +1461,7 @@ class RolloutReader:
         if not isinstance(iid, str):
             self._skip("element CollabAgentToolCall sans identifiant")
             return
+        self._note_inherited_call(iid)
         receivers = [str(x) for x in (item.get("receiver_thread_ids") or [])][:20]
         known = iid in self.st["open_calls"] or iid in self.st.setdefault("fn_closed", [])
         if known:
@@ -1297,7 +1488,7 @@ class RolloutReader:
         if parent is not None and parent in self.st["open_execs"]:
             self.st["open_execs"][parent]["actions"].append([iid, len(resp["output"])])
         elif parent is None:
-            self.st["to_consume"].append([iid, len(resp["output"]), "item"])
+            self._consume(iid, len(resp["output"]), "item")
 
     def _on_function_call(self, p: dict[str, Any], ns: int | None) -> None:
         cid = p.get("call_id")
@@ -1312,7 +1503,9 @@ class RolloutReader:
             args = {"_raw_chars": len(str(p.get("arguments") or ""))}
         self._args_cache[cid] = args
         self.st["open_calls"][cid] = {"tool": tool, "emitter": None}
-        self.st["pending_emit"].append(cid)
+        self._note_inherited_call(cid)
+        if not self._inherited:
+            self.st["pending_emit"].append(cid)
         self._tool_events(cid, tool, args, _NO_END, ns, None, None, {})
         if isinstance(args, dict):
             for k in MESSAGE_ARGS:
@@ -1332,7 +1525,7 @@ class RolloutReader:
         del closed[:-50]
         output = p.get("output")
         text = output if isinstance(output, str) else json.dumps(output, ensure_ascii=False)
-        self.st["to_consume"].append([cid, len(text), "fn"])
+        self._consume(cid, len(text), "fn")
         self.st["output_provenance"][cid] = {"source": self._src, "source_identity": self._src_identity}
         if info.get("item_end"):
             return     # * fin deja donnee par l'item MCP de meme identifiant (statut, duree)
@@ -1358,6 +1551,9 @@ class RolloutReader:
         self._on_quota(p.get("rate_limits"), ns)
         if not isinstance(info.get("last_token_usage"), dict):
             self._dup("token_count sans usage (quota seulement)")
+            return
+        if self._inherited:
+            self.st["inherited"]["usage_records"] += 1
             return
         if self.st.get("record_seen"):
             self._dup("token_count (meme mesure que token_usage_record)")
@@ -1387,6 +1583,10 @@ class RolloutReader:
                         "resets_at": primary.get("resets_at"), "limit_id": str(limits.get("limit_id") or "")[:40] or None})
 
     def _on_usage(self, p: dict[str, Any], ns: int | None, fmt: str = "token_usage_record") -> None:
+        if self._inherited:
+            # * Releve rejoue de l'historique du parent : mesure d'une reponse du parent, deja comptee dans son fil.
+            self.st["inherited"]["usage_records"] += 1
+            return
         if fmt == "token_usage_record":
             self.st["record_seen"] = True
             if self.st.get("usage_format") == "token_count":
@@ -1408,7 +1608,9 @@ class RolloutReader:
                     "usage": {"scope": "response", "source": SOURCE, "thread_id": self.meta.get("thread_id"), "agent_id": self.agent_id,
                               "format": fmt, "index": idx, "response_id": rid, "window": self.st.get("window", 0),
                               "consumed_outputs": len(self.st["to_consume"]), "emitted_calls": len(self.st["pending_emit"]),
-                              **{k: u[k] for k in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens")}}})
+                              **{k: u[k] for k in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens")},
+                              # * contrat C1 : ecriture en cache quand Codex la donne (codex-cli 0.16x), sinon None
+                              "cache_write_input_tokens": _raw_int(p.get("usage"), "cache_write_input_tokens")}})
         reasoning = self.st.pop("reasoning_acc", None)
         if reasoning:
             rev["usage"]["reasoning"] = reasoning
@@ -1497,6 +1699,8 @@ class RolloutReader:
                              "requests": self.st["responses"], "windows": self.st.get("window", 0) + 1,
                              "messages": self.st.get("messages", 0), "execs_without_actions": self.st.get("execs_without_actions", 0),
                              **t}})
+        if self.st.get("inherited"):
+            ev["usage"]["inherited"] = dict(self.st["inherited"])     # * lignes rejouees du parent, hors totaux
         eid = self._event_id("thread-usage", self.st["responses"], t.get("total_tokens"), self.st.get("messages", 0))
         if eid == self.st.get("usage_eid"):
             return      # * rien de nouveau depuis le dernier releve : pas de doublon
@@ -1508,6 +1712,14 @@ _NO_END = object()
 _FN_ERROR_RE = re.compile(r"(?i)\b(?:error|erreur|failed|echec|unknown agent|no such agent|not found|invalid|refused|denied)\b")
 ITEM_MATCH_LINES = 10          # * element et ligne de meme texte : 3 lignes d'ecart au plus (27 991 paires, 2026-09-19)
 ITEM_IDLE_NS = 600_000_000_000  # * fil sans ligne nouvelle depuis 10 min : un element encore en attente n'aura pas de double
+REPLAY_GAP_NS = 50_000_000      # * fil fourche sans ordinal : bloc rejoue = lignes a moins de 50 ms (constate : 102 en 4 ms)
+_MCP_ORIGIN_KEYS = (("pluginId", "plugin_id"), ("connectorId", "connector_id"), ("appName", "app_name"))
+
+
+def _raw_int(usage: Any, key: str) -> int | None:
+    """Nombre ecrit tel quel par Codex dans un releve d'usage ; None s'il n'y figure pas (jamais un zero suppose)."""
+    v = usage.get(key) if isinstance(usage, dict) else None
+    return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
 
 def _function_error(text: str, tool: str) -> tuple[str | None, Any]:
@@ -1546,53 +1758,124 @@ def save_state(home: str, state: dict[str, Any]) -> None:
 
 def import_rollout(store: EventStore, cfg: dict[str, Any], key: bytes, path: str, prev: dict[str, Any] | None,
                    max_bytes: int = 0) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
-    """Lit les lignes completes nouvelles d'un rollout. Retourne (nouvel etat, evenements, resume)."""
+    """Lit les lignes completes nouvelles d'un rollout (`.jsonl` ou `.jsonl.zst`). Retourne (nouvel etat, evenements,
+    resume). Un fichier dont la signature (taille, date) n'a pas change depuis sa derniere lecture complete n'est pas
+    ouvert. Leve ZstdUnavailable pour un `.jsonl.zst` illisible ici."""
     summary: dict[str, Any] = {"path": path, "bytes": 0, "lines": 0, "events": 0, "reset": False}
     try:
-        size = os.path.getsize(path)
+        sig = RIO.signature(path)
     except OSError as exc:
         summary["error"] = f"{type(exc).__name__}: {exc}"
         return prev or {}, [], summary
     state = dict(prev or {})
-    if state.get("offset", 0) > size:
-        state = {}      # ? fichier tronque ou remplace : relecture complete (identifiants stables : pas de doublon utile)
-        summary["reset"] = True
-    reader = RolloutReader(path, store, cfg, key, state)
-    if reader.st.get("offset", 0) == 0 and not reader.st.get("meta_seen"):
-        meta = read_thread_meta(path)
-        if meta:
-            reader.st["meta"] = meta
-    start = int(reader.st.get("offset", 0))
-    if start and "line_no" not in reader.st:
-        reader.st["line_no"] = _count_lines(path, start)    # * etat anterieur a la source par ligne : compte une fois
-    limit = size if not max_bytes else min(size, start + max_bytes)
-    pos = start
-    with open(path, "rb") as fh:
-        fh.seek(start)
-        while pos < limit:
-            line = fh.readline()
-            if not line or not line.endswith(b"\n"):
-                break     # * ligne en cours d'ecriture : relue la prochaine fois
-            reader.feed(line, pos)
-            pos += len(line)
-            summary["lines"] += 1
-    reader.st["offset"] = pos
-    summary["bytes"] = pos - start
+    complete = True
+    if state.get("sig") and list(state["sig"]) == sig:
+        reader = RolloutReader(path, store, cfg, key, state)
+    else:
+        try:
+            reader = _read_new_lines(store, cfg, key, path, state, max_bytes, summary, sig)
+        except RIO.ZstdCorrupt as exc:
+            # * Endommage avant l'octet deja lu (reouverture) : rien de nouveau, signature gardee (pas d'echec a chaque
+            #   passage) ; relu seulement si le fichier change.
+            state.update(sig=sig, damaged={"error": str(exc)[:300], "offset": state.get("offset")})
+            summary.update(warning=str(exc), more=False, session_id=None, agent_id=None)
+            return state, [], summary
+        complete = summary.pop("complete")
+        reader.st["sig"] = sig if complete else None
+    summary["more"] = not complete       # * borne `max_bytes` atteinte : la suite au prochain passage
     if reader.st.get("pending_items"):
-        # * Fichier lu jusqu'au bout et sans ligne nouvelle depuis 10 min : l'element n'aura pas de double.
-        idle = pos >= size and time.time_ns() - int(reader.st.get("last_ns") or 0) > ITEM_IDLE_NS
+        # * Fichier lu jusqu'au bout et sans ligne nouvelle depuis 10 min : l'element n'aura pas de double. Une tranche
+        #   d'un rattrapage n'est pas la fin du fichier : son double peut suivre.
+        idle = (complete and not reader.st.get("tail_partial")
+                and time.time_ns() - int(reader.st.get("last_ns") or 0) > ITEM_IDLE_NS)
         reader.flush_items(force=idle)
     if summary["lines"]:
         reader.session_usage_event()
+    if reader.new_bad_lines and _as_int(reader.st.get("bad_lines")) == reader.new_bad_lines:
+        bad = reader.st.get("bad_line") or {}          # * premieres lignes au format inattendu du fichier : un incident
+        store.write_diagnostic("rollout_bad_line", {"client": CLIENT_CODEX, "source": SOURCE,
+                                                    "file": RIO.logical_name(os.path.basename(path)), "line": bad.get("line"),
+                                                    "error": bad.get("error"), "count": reader.new_bad_lines})
+    summary["bad_lines"] = reader.new_bad_lines
     summary["events"] = len(reader.events)
     summary["session_id"] = reader.session_id
     summary["agent_id"] = reader.agent_id
     return reader.st, reader.events, summary
 
 
+def _open_from(path: str, start: int, sig: list[int] | None, summary: dict[str, Any]) -> tuple[Any, int]:
+    """(flux positionne, octet de depart). Reprend le flux d'une tranche precedente s'il attend a cet octet ; un
+    contenu plus court que l'octet deja lu (fichier tronque ou remplace) est relu depuis le debut (`reset`)."""
+    fh = RIO.resume_at(path, start, sig) if start and sig is not None else None
+    if fh is not None:
+        return fh, start
+    fh, reached = RIO.open_at(path, start)
+    if reached < start:
+        fh.close()
+        summary["reset"] = True
+        fh, _ = RIO.open_at(path, 0)
+        return fh, 0
+    return fh, start
+
+
+def _read_new_lines(store: EventStore, cfg: dict[str, Any], key: bytes, path: str, state: dict[str, Any], max_bytes: int,
+                    summary: dict[str, Any], sig: list[int] | None = None) -> RolloutReader:
+    """Lignes completes apres l'octet deja lu (octets du contenu decompresse). Un contenu plus court que cet octet
+    (fichier tronque ou remplace) est relu en entier : identifiants stables, pas de doublon utile. Un `.jsonl.zst` lu
+    par tranches (`max_bytes`) garde son flux ouvert pour la tranche suivante (`RIO.park`)."""
+    start = int(state.get("offset", 0) or 0)
+    fh, begin = _open_from(path, start, sig, summary)
+    if begin != start:
+        state, start = {}, begin
+    pos, complete, partial, damaged = start, True, False, None
+    try:
+        reader = RolloutReader(path, store, cfg, key, state)
+        if start == 0 and not reader.st.get("meta_seen"):
+            meta = read_thread_meta(path)
+            if meta:
+                reader.st["meta"] = meta
+        if start and "line_no" not in reader.st:
+            reader.st["line_no"] = _count_lines(path, start)    # * etat anterieur a la source par ligne : compte une fois
+        while True:
+            if max_bytes and pos >= start + max_bytes:
+                complete = False      # * borne d'un passage atteinte : la suite au prochain
+                break
+            try:
+                line = fh.readline()
+            except RIO.ZstdCorrupt as exc:
+                # * `.jsonl.zst` corrompu ou tronque : les lignes deja lues restent acquises ; le fichier n'est relu que
+                #   s'il change (signature gardee), l'incident est signale une fois.
+                damaged = str(exc)
+                break
+            if not line:
+                break
+            if not line.endswith(b"\n"):
+                partial = True        # * ligne en cours d'ecriture : relue la prochaine fois
+                break
+            reader.feed(line, pos)
+            pos += len(line)
+            summary["lines"] += 1
+    except BaseException:
+        fh.close()
+        raise
+    if not complete and damaged is None and sig is not None and RIO.is_compressed(path):
+        RIO.park(path, sig, pos, fh)
+    else:
+        fh.close()
+    if damaged is not None:
+        complete = True
+        reader.st["damaged"] = {"error": damaged[:300], "offset": pos}
+        summary["warning"] = damaged
+    reader.st["offset"] = pos
+    reader.st["tail_partial"] = partial
+    summary["bytes"] = pos - start
+    summary["complete"] = complete
+    return reader
+
+
 def _count_lines(path: str, limit: int) -> int:
     n = 0
-    with open(path, "rb") as fh:
+    with open_rollout(path) as fh:
         remaining = limit
         while remaining > 0:
             chunk = fh.read(min(remaining, 8_388_608))
@@ -1604,75 +1887,42 @@ def _count_lines(path: str, limit: int) -> int:
 
 
 def write_events(store: EventStore, session_id: str | None, events: list[dict[str, Any]]) -> str | None:
-    """Ecrit un lot d'evenements importes dans un segment JSONL de la session (ecriture atomique)."""
-    if not events:
-        return None
-    seg_dir = os.path.join(store.segments_s, CLIENT_CODEX, session_key(session_id))
-    os.makedirs(longpath(seg_dir), exist_ok=True)
-    path = os.path.join(seg_dir, f"segment-{time.time_ns():020d}-{os.getpid()}-rollout.jsonl")
-    data = b"".join(json.dumps(e, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n" for e in events)
-    atomic_write_bytes(path, data)
-    return path
+    """Ecrit un lot d'evenements importes dans un segment JSONL de la session (bornes du store, voir
+    EventStore.write_import_events)."""
+    return store.write_import_events(CLIENT_CODEX, session_id, events, "-rollout")["path"]
+
+
+def _flush_due(st: dict[str, Any]) -> bool:
+    """Elements de message en attente d'un fil inactif depuis 10 min : a importer sans rien relire."""
+    if not st.get("pending_items") or st.get("tail_partial"):
+        return False
+    return time.time_ns() - int(st.get("last_ns") or 0) > ITEM_IDLE_NS
 
 
 def pending_with_sizes(state: dict[str, Any], paths: list[str]) -> list[tuple[str, int]]:
-    """(rollout, taille) des fichiers dont la taille differe de ce qui a deja ete lu (ou jamais lus)."""
+    """(rollout, taille sur disque) des fichiers modifies depuis leur derniere lecture complete (ou jamais lus), plus
+    ceux dont un element de message attend d'etre importe (`_flush_due`)."""
     files = state.get("files", {}) or {}
     out = []
     for p in paths:
         try:
-            size = os.path.getsize(p)
+            sig = RIO.signature(p)
         except OSError:
             continue
-        prev = files.get(os.path.normcase(os.path.abspath(p))) or {}
-        if size != int(prev.get("offset", -1)):
-            out.append((p, size))
+        st = files.get(state_key(p))
+        if st is None or file_changed(st, p, sig) or _flush_due(st):
+            out.append((p, sig[0]))
     return out
 
 
 def pending_rollouts(home: str, paths: list[str]) -> list[str]:
-    """Rollouts dont la taille depasse ce qui a deja ete lu (ou jamais lus)."""
+    """Rollouts modifies depuis leur derniere lecture (ou jamais lus)."""
     return [p for p, _ in pending_with_sizes(load_state(home), paths)]
 
 
 def merge_segments(store: EventStore, session_id: str | None, max_segments: int = 30) -> int:
-    """Fusionne les segments d'import d'une session au-dela de `max_segments` (le suivi en cree un par cycle).
-
-    # * Ecriture atomique du segment fusionne, dedoublonne par event_id, puis suppression des anciens.
-    """
-    seg_dir = os.path.join(store.segments_s, CLIENT_CODEX, session_key(session_id))
-    try:
-        names = sorted(n for n in os.listdir(longpath(seg_dir)) if n.endswith("-rollout.jsonl"))
-    except OSError:
-        return 0
-    if len(names) <= max_segments:
-        return 0
-    seen: set[str] = set()
-    lines: list[bytes] = []
-    for n in names:
-        try:
-            with open(longpath(os.path.join(seg_dir, n)), "rb") as fh:
-                for line in fh:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        eid = json.loads(line).get("event_id")
-                    except ValueError:
-                        continue
-                    if eid in seen:
-                        continue
-                    seen.add(eid)
-                    lines.append(line)
-        except OSError:
-            return 0    # ? segment illisible : on ne fusionne pas plutot que de perdre des evenements
-    atomic_write_bytes(os.path.join(seg_dir, f"segment-{time.time_ns():020d}-{os.getpid()}-rollout.jsonl"), b"\n".join(lines) + b"\n")
-    for n in names:
-        try:
-            os.unlink(longpath(os.path.join(seg_dir, n)))
-        except OSError:
-            pass
-    return len(names)
+    """Fusionne les segments d'import d'une session au-dela de `max_segments` (le suivi en cree un par cycle)."""
+    return store.merge_import_segments(CLIENT_CODEX, session_id, "-rollout", max_segments)
 
 
 class background_priority:
@@ -1788,48 +2038,213 @@ class LiveDigest:
         return "Codex : " + " ; ".join(parts)
 
 
-def import_rollouts(store: EventStore, cfg: dict[str, Any], paths: list[str], sink: Any = None) -> dict[str, Any]:
-    """Import incremental d'une liste de rollouts ; l'etat est sauvegarde apres chaque fichier.
+def adopt_moved(files: dict[str, Any], found: list[str]) -> int:
+    """Etat d'un fil suivi dont le fichier a change de chemin (meme fil, autre dossier) : repris sous sa nouvelle cle,
+    au meme octet. La compression par Codex ne change pas la cle (`state_key`) ; un deplacement, si."""
+    keys = {state_key(p): p for p in found}
+    lost: dict[str, str] = {}
+    for k, st in files.items():
+        if k not in keys:
+            tid = ((st or {}).get("meta") or {}).get("thread_id") or _thread_id_from_path(k)
+            if tid:
+                lost[tid] = k
+    moved = 0
+    for k, p in keys.items():
+        tid = _thread_id_from_path(p) if lost and k not in files else None
+        if tid and tid in lost:
+            files[k] = files.pop(lost.pop(tid))
+            moved += 1
+    return moved
 
-    `sink(resume, evenements)` recoit chaque lot ecrit (suivi en direct)."""
+
+def plan_rollouts(cfg: dict[str, Any], state: dict[str, Any], days: float | None = None) -> tuple[list[str], dict[str, Any]]:
+    """Rollouts a lire lors d'un passage incremental, sans ouvrir un fichier inchange. Met a jour `state["seen"]`.
+
+    # * Fil suivi (deja lu) : relu si sa signature (taille, date) a change, quelle que soit la fenetre.
+    # * Fil jamais lu : la fenetre `days` ne borne que sa PREMIERE decouverte. Hors fenetre, sa signature est notee
+    #   (`seen`, avec sa session) et il n'est lu que s'il change, ou si sa session est lue (session entiere).
+    #   Sans fenetre (days=None) : tout fil jamais lu est lu.
+    # * `.jsonl.zst` sans decompresseur : ignore et compte (`skipped_zstd`), jamais note comme vu.
+    """
+    files = state.setdefault("files", {})
+    seen = state.setdefault("seen", {})
+    found = discover_rollouts(cfg)
+    stats: dict[str, Any] = {"files_checked": 0, "skipped_unchanged": 0, "outside_window": 0, "skipped_zstd": 0,
+                             "moved": adopt_moved(files, found), "seen_changed": False}
+    cutoff_ns = int((time.time() - days * 86400) * 1e9) if days else None
+    zst_ok = zstd_support()[0]
+    by_key = {state_key(p): p for p in found}
+    todo: list[str] = []
+    waiting: list[str] = []          # * fils jamais lus, hors fenetre et inchanges : notes dans `seen`
+    for k, p in by_key.items():
+        if not zst_ok and RIO.is_compressed(p):
+            stats["skipped_zstd"] += 1
+            continue
+        try:
+            sig = RIO.signature(p)
+        except OSError:
+            continue
+        stats["files_checked"] += 1
+        st = files.get(k)
+        if st is not None:
+            if file_changed(st, p, sig) or _flush_due(st):
+                todo.append(p)
+            else:
+                stats["skipped_unchanged"] += 1
+            continue
+        old = seen.get(k)
+        if old is not None and old.get("sig") == sig:
+            waiting.append(k)
+        elif old is not None or cutoff_ns is None:
+            todo.append(p)           # * change depuis qu'il a ete vu, ou import complet
+        else:
+            active, last = first_seen_active(p, sig, cutoff_ns)
+            if active:
+                todo.append(p)
+            else:
+                seen[k] = {"sig": sig, "last_ns": last, "root": _root_of(p)}
+                waiting.append(k)
+                stats["seen_changed"] = True
+    for k in [k for k in seen if k not in by_key or k in files]:
+        del seen[k]                  # * fichier disparu, ou fil lu depuis
+        stats["seen_changed"] = True
+    if waiting and todo:
+        roots = {_root_of(p, state) for p in todo} - {None}
+        siblings = {k for k in waiting if seen[k].get("root") in roots}
+        todo += [by_key[k] for k in waiting if k in siblings]     # * session lue en entier : ses fils anciens la rejoignent
+        waiting = [k for k in waiting if k not in siblings]
+    stats["outside_window"] = len(waiting)
+    return todo, stats
+
+
+LIVE_NS = 600 * 1_000_000_000         # * fichier jamais lu modifie depuis moins de 10 min : un fil en cours
+
+
+def live_first(paths: list[str], state: dict[str, Any], now_ns: int | None = None) -> list[str]:
+    """Ordre d'un passage du collecteur continu : d'abord le direct (fils suivis lus jusqu'au bout qui ont grandi, fils
+    nouveaux modifies depuis moins de 10 min), puis les fils suivis lus par tranches, puis les fils jamais lus, le plus
+    recent d'abord (rattrapage : l'historique recent apparait en premier). Les fichiers sont independants : l'ordre ne
+    change pas les evenements."""
+    files = state.get("files") or {}
+    recent = (time.time_ns() if now_ns is None else now_ns) - LIVE_NS
+    live: list[str] = []
+    sliced: list[str] = []
+    new: list[str] = []
+    for p in paths:
+        st = files.get(state_key(p))
+        if st is not None:
+            (live if st.get("sig") else sliced).append(p)
+            continue
+        try:
+            fresh = RIO.signature(p)[1] >= recent
+        except OSError:
+            fresh = False
+        (live if fresh else new).append(p)
+    new.sort(key=os.path.basename, reverse=True)       # * `rollout-<date>-<fil>` : le plus recent d'abord
+    return live + sliced + new
+
+
+def import_changed_rollouts(store: EventStore, cfg: dict[str, Any], days: float | None = None, sink: Any = None,
+                            deadline: float | None = None, max_bytes: int | None = None) -> dict[str, Any]:
+    """Passage incremental : rollouts nouveaux ou modifies seulement (`plan_rollouts`), dans l'ordre `live_first`, puis
+    import. Un passage sans changement n'ouvre aucun rollout et ne reecrit pas l'etat. `deadline` et `max_bytes` :
+    voir `import_rollouts`. Resultat : celui d'`import_rollouts`, plus files_checked, skipped_unchanged,
+    outside_window, skipped_zstd, duration_ms."""
+    t0 = time.perf_counter()
+    home = store.home_s
+    state = load_state(home)
+    todo, stats = plan_rollouts(cfg, state, days)
+    if todo:
+        out = import_rollouts(store, cfg, live_first(todo, state), sink=sink, state=state, deadline=deadline,
+                              max_bytes=max_bytes)
+    else:
+        out = {"files": 0, "lines": 0, "events": 0, "bytes": 0, "sessions": {}, "errors": [], "skipped_zstd": 0,
+               "deferred": 0, "more": 0, "read_paths": []}
+        if stats["seen_changed"] or stats["moved"]:
+            save_state(home, state)
+    stats.pop("seen_changed")
+    out.update(stats, skipped_zstd=stats["skipped_zstd"] + out.get("skipped_zstd", 0), files_read=out["files"],
+               duration_ms=round((time.perf_counter() - t0) * 1000, 1))
+    return out
+
+
+def import_rollouts(store: EventStore, cfg: dict[str, Any], paths: list[str], sink: Any = None,
+                    state: dict[str, Any] | None = None, deadline: float | None = None,
+                    max_bytes: int | None = None) -> dict[str, Any]:
+    """Import incremental d'une liste de rollouts ; l'etat (`state`, lu sur disque a defaut) est sauvegarde apres chaque
+    fichier lu.
+
+    `sink(resume, evenements)` recoit chaque lot ecrit (suivi en direct). Un `.jsonl.zst` illisible ici (aucun
+    decompresseur) est ignore et compte (`skipped_zstd`) ; la raison est donnee par `zstd_support()`.
+    # * Passage borne (collecteur continu) : passe `deadline` (horloge `time.monotonic()`), aucun nouveau fichier n'est
+    #   commence (`deferred` : laisses au passage suivant) ; `max_bytes` (defaut : `rollouts.max_bytes_per_run`, 0 :
+    #   sans borne) borne les octets lus par fichier (`more` : fichiers a finir). `read_paths` : fichiers dont des
+    #   lignes ont ete lues. Un `.jsonl.zst` endommage garde ses lignes lisibles et n'est signale qu'une fois."""
     home = store.home_s
     key = P.ensure_key(home)
-    state = load_state(home)
+    state = load_state(home) if state is None else state
     files = state.setdefault("files", {})
-    out: dict[str, Any] = {"files": 0, "lines": 0, "events": 0, "bytes": 0, "sessions": {}, "errors": []}
+    seen = state.get("seen") or {}
+    out: dict[str, Any] = {"files": 0, "lines": 0, "events": 0, "bytes": 0, "sessions": {}, "errors": [], "skipped_zstd": 0,
+                           "deferred": 0, "more": 0, "read_paths": []}
     rcfg = cfg.get("rollouts") if isinstance(cfg.get("rollouts"), dict) else {}
-    max_bytes = int(rcfg.get("max_bytes_per_run", 0) or 0)
-    for path in paths:
-        norm = os.path.normcase(os.path.abspath(path))
-        prev = files.get(norm)
-        try:
-            new_state, events, summ = import_rollout(store, cfg, key, path, prev, max_bytes)
-        except Exception as exc:  # noqa: BLE001 - un rollout illisible ne bloque pas les autres
-            out["errors"].append(f"{os.path.basename(path)} : {type(exc).__name__}: {exc}")
+    budget = int(rcfg.get("max_bytes_per_run", 0) or 0) if max_bytes is None else int(max_bytes or 0)
+    # * Un fichier est lu par tranches de `CHUNK_BYTES` au plus, chacune ecrite (segment, etat) avant la suivante :
+    #   sans borne (`budget` 0, import complet), un rollout de 600 Mo gardait tous ses evenements en memoire.
+    step = min(budget, CHUNK_BYTES) if budget else CHUNK_BYTES
+    zst_ok = zstd_support()[0]
+    for i, path in enumerate(paths):
+        if deadline is not None and i and time.monotonic() >= deadline:
+            out["deferred"] = len(paths) - i
+            break
+        if not zst_ok and RIO.is_compressed(path):
+            out["skipped_zstd"] += 1
             continue
-        if summ.get("error"):
-            out["errors"].append(f"{os.path.basename(path)} : {summ['error']}")
+        norm = state_key(path)
+        done = {"lines": 0, "events": 0, "bytes": 0}
+        summ: dict[str, Any] = {}
+        while True:
+            try:
+                new_state, events, summ = import_rollout(store, cfg, key, path, files.get(norm), step)
+            except Exception as exc:  # noqa: BLE001 - un rollout illisible ne bloque pas les autres
+                out["errors"].append(f"{os.path.basename(path)} : {type(exc).__name__}: {exc}")
+                break                 # * tranches deja ecrites : comptees ci-dessous
+            if summ.get("error"):
+                out["errors"].append(f"{os.path.basename(path)} : {summ['error']}")
+                break
+            if events:
+                write_events(store, summ.get("session_id"), events)
+                merge_segments(store, summ.get("session_id"), int(rcfg.get("max_segments", 30) or 30))
+            files[norm] = new_state
+            seen.pop(norm, None)
+            save_state(home, state)
+            if sink is not None and events:
+                sink(summ, events)
+            if summ.get("warning"):
+                out["errors"].append(f"{os.path.basename(path)} : {summ['warning']}")
+            for k in done:
+                done[k] += summ[k]
+            if (not summ.get("more") or (budget and done["bytes"] >= budget)
+                    or (deadline is not None and time.monotonic() >= deadline)):
+                break
+        if not summ:
             continue
-        if events:
-            write_events(store, summ.get("session_id"), events)
-            merge_segments(store, summ.get("session_id"), int(rcfg.get("max_segments", 30) or 30))
-        files[norm] = new_state
-        save_state(home, state)
-        if sink is not None and events:
-            sink(summ, events)
-        if summ["lines"]:
+        out["more"] += bool(summ.get("more"))
+        if done["lines"]:
+            out["read_paths"].append(path)
             out["files"] += 1
-            out["lines"] += summ["lines"]
-            out["events"] += summ["events"]
-            out["bytes"] += summ["bytes"]
-            s = out["sessions"].setdefault(summ.get("session_id") or "?", {"threads": 0, "events": 0})
-            s["threads"] += 1
-            s["events"] += summ["events"]
+            for k in done:
+                out[k] += done[k]
+            sess = out["sessions"].setdefault(summ.get("session_id") or "?", {"threads": 0, "events": 0})
+            sess["threads"] += 1
+            sess["events"] += done["events"]
     # * Trace du passage, pour verifier apres coup la derniere collecte et ses erreurs (`doctor`). Les erreurs des
     #   passages precedents sont gardees (20 au plus) avec leur date : une erreur passee ne disparait pas en silence.
     now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     state["last_run"] = {"time": now, "files_checked": len(paths), "files_read": out["files"], "lines": out["lines"],
                          "events": out["events"], "errors": len(out["errors"])}
+    if out["skipped_zstd"]:
+        state["last_run"]["skipped_zstd"] = out["skipped_zstd"]
     if out["events"]:
         state["last_import"] = {"time": now, "files": out["files"], "events": out["events"]}
     if out["errors"]:

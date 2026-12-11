@@ -21,14 +21,17 @@ from agentwatch import __version__
 from agentwatch.collector.store import EventStore
 from agentwatch.config import config_warnings
 from agentwatch.core import schema as S
-from agentwatch.core.session import load_session
+from agentwatch.core.session import load_session, project_matches
 from agentwatch.detectors import run_detectors
 from agentwatch.detectors.base import Finding, cost_tokens, finding_cost_union, observed_cost
-from agentwatch.reports.stats import session_tokens
+from agentwatch.reports.proposals import mine_patterns, pattern_lines, session_shapes
+from agentwatch.reports.proposals import settings as proposal_settings
+from agentwatch.reports.savings import attach_savings, estimate_union, range_text, sum_estimates, token_range
+from agentwatch.reports.tokens import session_totals
 from agentwatch.detectors.tool_gap import mcp_servers_of, related_servers
 
 TRENDS_VERSION = "1.1"
-RULE_LETTERS = ("A", "B", "C", "D", "E", "F", "G")
+RULE_LETTERS = ("A", "B", "C", "D", "E", "F", "G", "H")
 UNKNOWN_PROJECT = "(inconnu)"
 _ERRORS = (S.STATUS_ERROR, S.STATUS_TIMEOUT, S.STATUS_DENIED)
 _CONF_RANK = {"high": 3, "medium": 2, "low": 1}
@@ -88,6 +91,13 @@ def pattern_key(f: Finding) -> tuple[str, str]:
         #   avec le meme outil est la meme habitude.
         tool = ev.get("tool") or "?"
         return f"G|{f.kind}|{tool}", f"{tool} : {f.title.split(' (')[0].lower()}"
+    if letter == "H":
+        # * H : l'outil MCP (ou la suite d'outils enchaines) et la nature du probleme, pas la cible ni les tailles.
+        tools = ev.get("tools") or [f"{ev.get('server') or '?'}/{ev.get('tool') or '?'}"]
+        label = ", ".join(str(t) for t in tools)
+        text = {"pagination_loop": "lu page par page", "serial_in_response": "appels d'une reponse enchaines",
+                "oversized_output": "sorties trop grosses pour le contexte"}.get(f.kind, f.kind)
+        return f"H|{f.kind}|" + "\x1f".join(str(t) for t in tools), f"{label} : {text}"
     return f"{f.rule_id}|{f.kind}|{f.title}", f.title
 
 
@@ -107,14 +117,25 @@ def _empty_by_rule() -> dict[str, int]:
 
 
 # ---------------------------------------------------------------------------- collecte
+def _false_positive(f: Finding, feedback: dict[str, dict[str, Any]]) -> bool:
+    return (feedback.get(f.finding_id) or {}).get("mark") == "false-positive"
+
+
 def _collect_sessions(store: EventStore, cfg: dict[str, Any], client: str | None, project: str | None,
-                      since_ns: int | None, importer: Importer | None) -> tuple[list[dict[str, Any]], dict[str, int]]:
+                      since_ns: int | None, importer: Importer | None,
+                      feedback: dict[str, dict[str, Any]] | None = None) -> tuple[list[dict[str, Any]], dict[str, int]]:
     case_insensitive = bool(cfg.get("case_insensitive_paths", False))
     rows: list[dict[str, Any]] = []
     skipped = {"client_filter": 0, "empty": 0, "out_of_window": 0, "project_filter": 0}
+    from agentwatch.collector import session_index as SI
+    # * Fenetre : les sessions dont le dernier evenement est surement trop ancien ne sont pas ouvertes.
+    summaries = SI.store_summaries(store.home_s) if since_ns is not None else {}
     for c, skey, _ in store.iter_sessions():
         if client and c != client:
             skipped["client_filter"] += 1
+            continue
+        if SI.outside_window(summaries, c, skey, since_ns):
+            skipped["out_of_window"] += 1
             continue
         view = load_session(store, c, skey, cfg)
         if not view.calls and not view.markers:
@@ -124,7 +145,7 @@ def _collect_sessions(store: EventStore, cfg: dict[str, Any], client: str | None
         if since_ns is not None and (view.last_ns or 0) < since_ns:
             skipped["out_of_window"] += 1
             continue
-        if project and project.lower() not in (view.project_dir or "").replace("\\", "/").lower():
+        if not project_matches(project, view.project_dir):
             skipped["project_filter"] += 1
             continue
         if importer is not None:
@@ -134,16 +155,23 @@ def _collect_sessions(store: EventStore, cfg: dict[str, Any], client: str | None
         findings = run_detectors(view, cfg)
         from agentwatch.reports.replacements import attach_replacements
         attach_replacements(view, findings, cfg)
-        session_usage = session_tokens(view)
+        # * Gains estimes tant que la vue est la : par signalement, et union des signalements actifs de la session.
+        attach_savings(view, findings, cfg)
+        savings_union = estimate_union(view, [f for f in findings if not _false_positive(f, feedback or {})], cfg)
+        # * Tokens de la session, sous-agents compris, selon la ventilation des tokens (source la plus complete de chaque
+        #   agent) : meme perimetre pour Claude et Codex, et une tranche n'en a jamais plus que la session entiere.
+        session_usage = session_totals(view)
+        # * Cle de motif calculee UNE fois par signalement : l'agregation, les groupes et le tableau par session la relisent.
+        keys = [pattern_key(f) for f in findings]
         rows.append({
             "client": c, "session_key": skey, "session_id": view.session_id or skey,
             "project_dir": view.project_dir, "project_key": _project_key(view.project_dir, case_insensitive),
             "first_time": view.first_time, "last_time": view.last_time, "last_ns": view.last_ns or 0,
             "calls": len(view.calls), "errors": sum(1 for x in view.calls if x.status in _ERRORS),
-            "findings": findings, "mcp_servers": mcp_servers_of(view.calls),
-            "call_index": {c.key: c for c in view.calls},
-            "tokens": (session_usage["total_tokens"] if session_usage and
-                       isinstance(session_usage.get("total_tokens"), int) and not isinstance(session_usage["total_tokens"], bool) else None),
+            "findings": findings, "pattern_keys": keys, "shapes": session_shapes(view, cfg),
+            "mcp_servers": mcp_servers_of(view.calls),
+            "call_index": {c.key: c for c in view.calls}, "savings_union": savings_union,
+            "tokens": session_usage["all_tokens"] if session_usage else None,
         })
     rows.sort(key=lambda r: r["last_ns"], reverse=True)
     return rows, skipped
@@ -153,18 +181,19 @@ def _collect_sessions(store: EventStore, cfg: dict[str, Any], client: str | None
 def _aggregate_patterns(rows: list[dict[str, Any]], feedback: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
     patterns: dict[str, dict[str, Any]] = {}
     for row in rows:
-        for f in row["findings"]:
+        for f, (key, label) in zip(row["findings"], row["pattern_keys"]):
             f.feedback = feedback.get(f.finding_id)
-            key, label = pattern_key(f)
             p = patterns.setdefault(key, {
                 "pattern_key": key, "label": label, "rule_id": f.rule_id, "kinds": set(),
                 "sessions": {}, "examples": [],
-                "active_findings": [], "rows": {},
+                "active_findings": [], "rows": {}, "marks": [],
             })
             p["kinds"].add(f.kind)
             false_positive = bool(f.feedback and f.feedback.get("mark") == "false-positive")
             identity = (row["client"], row["session_key"])
             p["rows"][identity] = row
+            if f.feedback:
+                p["marks"].append((identity, f.feedback.get("mark")))
             sess = p["sessions"].setdefault(identity, {
                 "session_id": row["session_id"], "client": row["client"], "project_dir": row["project_dir"],
                 "project_key": row["project_key"], "last_time": row["last_time"], "findings": 0, "active": False})
@@ -218,8 +247,9 @@ def _pattern_row(p: dict[str, Any], sessions: list[dict[str, Any]], max_examples
     proposal = best.proposal.get("text") if best and isinstance(best.proposal, dict) else None
     examples = sorted((e for e in p["examples"] if (e["client"], e["session_key"]) in local_rows),
                       key=lambda e: e["last_time"] or "", reverse=True)
-    feedback = Counter(f.feedback.get("mark") for r in local_rows.values() for f in r["findings"]
-                       if pattern_key(f)[0] == p["pattern_key"] and f.feedback)
+    # ! Retours lus dans le motif (notes a l'agregation), plus en recalculant la cle de chaque signalement de chaque
+    #   session pour chaque motif : c'etait quadratique (motifs x signalements), et repete pour chaque projet et client.
+    feedback = Counter(mark for identity, mark in p["marks"] if identity in local_rows)
     row = {
         "pattern_key": p["pattern_key"], "label": p["label"], "rule_id": p["rule_id"], "kinds": sorted(p["kinds"]),
         "sessions": len(sessions), "projects": len({s["project_key"] for s in sessions}),
@@ -235,6 +265,8 @@ def _pattern_row(p: dict[str, Any], sessions: list[dict[str, Any]], max_examples
         "confidence_max": _confidence_max({"confidence_counts": counts}), "confidence_counts": dict(counts),
         "feedback": dict(feedback), "proposal": proposal,
         "replacement_analysis_example": best.replacement_analysis if best else None,
+        # * Somme des gains estimes des signalements actifs du motif (appels disjoints d'une session a l'autre).
+        "savings": sum_estimates((f.savings for f in local_findings), "signalements actifs du motif"),
         "replacement_note": "Exemple lie a sa session ; preconditions non transferees aux autres sessions ; gains non additionnes.",
         "examples": examples[:max_examples], "examples_total": len(examples),
     }
@@ -302,7 +334,7 @@ def build_trends(store: EventStore, cfg: dict[str, Any], feedback: dict[str, dic
     min_sessions = max(1, int(min_sessions))
     now_ns = now_ns if now_ns is not None else time.time_ns()
     since_ns = now_ns - int(days) * 86_400 * 1_000_000_000 if days > 0 else None
-    rows, skipped = _collect_sessions(store, cfg, client, project, since_ns, importer)
+    rows, skipped = _collect_sessions(store, cfg, client, project, since_ns, importer, feedback)
     patterns = _aggregate_patterns(rows, feedback)
     servers: dict[str, set[str]] = {}
     for r in rows:
@@ -329,11 +361,10 @@ def build_trends(store: EventStore, cfg: dict[str, Any], feedback: dict[str, dic
     for r in rows:
         by_rule = _empty_by_rule()
         shared: dict[str, str] = {}
-        for f in r["findings"]:
+        for f, (key, label) in zip(r["findings"], r["pattern_keys"]):
             letter = _rule_letter(f)
             by_rule[letter] = by_rule.get(letter, 0) + 1
             by_rule_total[letter] = by_rule_total.get(letter, 0) + 1
-            key, label = pattern_key(f)
             if key in recurring_keys and not (f.feedback and f.feedback.get("mark") == "false-positive"):
                 shared[key] = label
         by_session.append({
@@ -346,17 +377,24 @@ def build_trends(store: EventStore, cfg: dict[str, Any], feedback: dict[str, dic
     tokens_rows = [r["tokens"] for r in rows if isinstance(r["tokens"], int)]
     unions = [{"client": r["client"], "session_key": r["session_key"],
                **finding_cost_union(r["call_index"].values(), [f for f in r["findings"]
-                                    if not (f.feedback and f.feedback.get("mark") == "false-positive")])} for r in rows]
+                                    if not (f.feedback and f.feedback.get("mark") == "false-positive")],
+                                    savings_estimate=r["savings_union"])} for r in rows]
     active_calls = []
     for r in rows:
         keys = {key for f in r["findings"] if not (f.feedback and f.feedback.get("mark") == "false-positive") for key in f.calls}
         active_calls.extend(c for key, c in r["call_index"].items() if key in keys)
+    # * Taches repetitives a outiller : motifs extraits des formes de session (reports/proposals.py), avec leur propre
+    #   seuil de sessions (`proposals.min_sessions`, 3 par defaut).
+    pcfg = proposal_settings(cfg)
+    mined_min = max(1, int(pcfg["min_sessions"]))
+    mined = mine_patterns((r["shapes"] for r in rows), mined_min, cfg)
 
     return {
         "trends_version": TRENDS_VERSION, "agentwatch_version": __version__,
         "config_warnings": config_warnings(cfg),
         "finding_cost_union": {"observed_cost": observed_cost(active_calls), "by_session": unions,
-                               "savings_estimate": None,
+                               "savings_estimate": sum_estimates((r["savings_union"] for r in rows),
+                                                                 "union par session, sessions disjointes"),
                                "basis": "union_of_active_calls_scoped_by_client_and_session",
                                "note": "Chaque appel est compte une fois ; couts des motifs et scenarios alternatifs non additionnables."},
         "window": {"days": days, "since": S.now_iso(since_ns / 1e9) if since_ns is not None else None,
@@ -376,6 +414,9 @@ def build_trends(store: EventStore, cfg: dict[str, Any], feedback: dict[str, dic
         "by_project": _group_rows(rows, patterns, min_sessions, max_examples, "project_key", servers),
         "by_client": _group_rows(rows, patterns, min_sessions, max_examples, "client", servers),
         "by_session": by_session,
+        "mined_patterns": mined,
+        "mined": {"min_sessions": mined_min, "patterns": len(mined), "top": int(pcfg["top"]),
+                  "sessions_with_errors": sum(1 for r in rows if r["shapes"].get("error"))},
     }
 
 
@@ -409,16 +450,35 @@ def _feedback_cell(fb: dict[str, int]) -> str:
     return ", ".join(parts) or "-"
 
 
+def _savings_cell(est: dict[str, Any] | None) -> str:
+    """Fourchette du gain estime en entree non mise en cache + sortie, ou "-" si rien n'est chiffre."""
+    return token_range(est) or "-"
+
+
 def _pattern_table(rows: list[dict[str, Any]], with_projects: bool = True) -> list[str]:
     head = ("| # | Motif | Regle | Sessions |" + (" Projets |" if with_projects else "")
-            + " Clients | Occurrences | Appels | Tokens repartis par calcul | Sortie (octets) | Confiance max | Retours |")
-    sep = "|---|---|---|---|" + ("---|" if with_projects else "") + "---|---|---|---|---|---|---|"
+            + " Clients | Occurrences | Appels | Tokens repartis par calcul | Gain estime (tokens, estimation) | Sortie (octets) | "
+              "Confiance max | Retours |")
+    sep = "|---|---|---|---|" + ("---|" if with_projects else "") + "---|---|---|---|---|---|---|---|"
     out = [head, sep]
     for i, r in enumerate(rows, 1):
         out.append(f"| {i} | {_cell(r['label'])} | `{r['rule_id']}` | {r['sessions']} |" + (f" {r['projects']} |" if with_projects else "")
-                   + f" {', '.join(r['clients'])} | {r['occurrences']} | {r['calls']} | {_n(r['tokens_sum'])} | {_n(r['output_bytes_sum'])} | "
+                   + f" {', '.join(r['clients'])} | {r['occurrences']} | {r['calls']} | {_n(r['tokens_sum'])} | "
+                   f"{_savings_cell(r.get('savings'))} | {_n(r['output_bytes_sum'])} | "
                    f"{_conf_cell(r)} | {_feedback_cell(r['feedback'])} |")
     return out
+
+
+def _mined_section(report: dict[str, Any]) -> list[str]:
+    """Taches repetitives a outiller : motifs extraits entre sessions (suites d'appels, chaines MCP, commandes,
+    consignes, delegations), classes par gain estime."""
+    mined = report.get("mined") or {}
+    patterns = report.get("mined_patterns") or []
+    lines = ["## Taches repetitives a outiller (motifs extraits)", "",
+             f"Motifs presents dans au moins {mined.get('min_sessions', '?')} sessions distinctes, classes par gain estime "
+             "(milieu de la fourchette, entree non mise en cache + sortie), puis temps, sessions et occurrences. Estimations ; "
+             "motifs non additionnables.", ""]
+    return lines + pattern_lines(patterns[: int(mined.get("top") or 10)], int(report.get("max_top") or 5))
 
 
 def render_trends_markdown(report: dict[str, Any]) -> str:
@@ -428,7 +488,8 @@ def render_trends_markdown(report: dict[str, Any]) -> str:
     window_txt = f"{w['days']} dernier(s) jour(s), depuis {w['since']}" if w["since"] else "toutes les sessions enregistrees"
     filters = f"client = {w['client'] or 'tous'} ; projet = {w['project'] or 'tous'}"
     rules_txt = ", ".join(f"{k} {fb_rule.get(k, 0)}" for k in RULE_LETTERS)
-    tokens_txt = (f"{report['tokens']} tokens mesures sur {report['tokens_sessions']} session(s) (transcripts ou rollouts)"
+    tokens_txt = (f"{report['tokens']} tokens mesures sur {report['tokens_sessions']} session(s) (transcripts ou rollouts ; "
+                  "sous-agents et entree lue en cache compris)"
                   if report.get("tokens") is not None else "tokens non mesures (agentwatch import-transcripts ou import-rollouts)")
     lines = ["# AgentWatch - gaspillages recurrents", "",
              f"- Fenetre : {window_txt} (jusqu'a {w['until']}) ; filtres : {filters}",
@@ -447,7 +508,11 @@ def render_trends_markdown(report: dict[str, Any]) -> str:
         cost = union["observed_cost"]
         lines.extend([f"- Perimetre unique des signalements actifs : {cost['calls']} appels ; "
                       f"{_n(cost['output_bytes_sum'])} octets ({cost['output_bytes_known_for']} appels renseignes) ; "
-                      f"{_n(cost_tokens(cost))} tokens repartis par calcul. {union['note']}", ""])
+                      f"{_n(cost_tokens(cost))} tokens repartis par calcul. {union['note']}"])
+        if isinstance(union.get("savings_estimate"), dict) and union["savings_estimate"].get("estimates"):
+            lines.append(f"- {range_text(union['savings_estimate'])} ; union des signalements actifs par session, "
+                         "sessions additionnees")
+        lines.append("")
     if report.get("collection_health"):
         lines.append("Sante de la collecte : " + " ; ".join(f"{h['client']} : {h['message']}" for h in report["collection_health"]))
         lines.append("")
@@ -472,6 +537,9 @@ def render_trends_markdown(report: dict[str, Any]) -> str:
             if r["tokens_sum"] is not None:
                 lines.append(f"- Cout attribue : {r['tokens_sum']} tokens sur {r['tokens_known_for']} appel(s) (transcripts ou rollouts) ; "
                              "parts calculees du cout observe, pas une economie demontrable")
+            if (r.get("savings") or {}).get("estimates"):
+                lines.append(f"- {range_text(r['savings'])} ; somme sur {r['savings']['estimates']} signalement(s), "
+                             f"{r['savings']['known_for']} chiffre(s)")
             ex = [e for e in r["examples"] if not e["false_positive"]]
             if ex:
                 lines.append("- Sessions les plus recentes : " + ", ".join(
@@ -490,6 +558,7 @@ def render_trends_markdown(report: dict[str, Any]) -> str:
                          + ", ".join(f"`{e['finding_id']}`" for e in r["examples"][:6]))
             lines.append("")
 
+    lines += _mined_section(report)
     lines += ["## Par projet", "",
               "| Projet | Sessions | Clients | Appels | Erreurs | Tokens mesures | Signalements (" + "/".join(RULE_LETTERS) + ") | Motifs recurrents dans le projet | Derniere activite |",
               "|---|---|---|---|---|---|---|---|---|"]

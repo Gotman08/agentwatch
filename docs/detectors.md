@@ -1,4 +1,4 @@
-# Les sept detecteurs
+# Les huit detecteurs
 
 Tous sont deterministes, independants, executes sur la vue de session correlee. Les
 seuils sont dans `config.json` sous `detectors`. Chaque signalement porte : identifiant de
@@ -7,26 +7,82 @@ preuve locale, explication, contre-indications, donnees manquantes, cout observe
 proposition et protocole de validation.
 
 Le niveau de confiance est une heuristique documentee, pas une probabilite calibree.
-Classement des rapports : confiance, puis nombre d'appels, puis tokens mesures (si les
-transcripts ont ete importes), puis octets de sortie observes. Aucun score global.
+Chaque signalement porte aussi `savings` : son gain ESTIME, en fourchette (voir
+[Estimations et classement](#estimations-et-classement)).
+
+| Regle | Version | Sujet |
+|---|---|---|
+| A | 2.0 | travail de lecture redondant, executions relancees |
+| B | 1.1 | boucles d'erreurs |
+| C | 1.2 | operations regroupables |
+| D | 1.2 | sequences candidates a une automatisation |
+| E | 1.1 | service externe manipule a la main |
+| F | 1.0 | consignes redonnees a la main |
+| G | 1.2 | appels repetes, sondages et attentes |
+| H | 1.0 | usage des serveurs MCP |
 
 ## Cout observe et tokens
 
 Le cout observe d'un signalement somme, par provenance, les octets de sortie et les durees
-des appels concernes. Les tokens ne sont jamais deduits des octets : ils viennent de
-`agentwatch import-transcripts` (Claude Code) ou `import-rollouts` (Codex), qui lisent l'usage
-ecrit par le client. `trends` les cumule par motif : c'est l'ordre de grandeur qu'un outil ou une
+des appels concernes. Les tokens mesures viennent des transcripts Claude Code et des rollouts
+Codex, qui portent l'usage ecrit par le client ; ils ne sont jamais deduits des octets hors des
+estimations marquees comme telles (ci-dessous). `trends` les cumule par motif : c'est l'ordre de grandeur qu'un outil ou une
 regle eviterait a chaque fois que le motif revient.
 
-Trois natures de nombres, jamais melangees dans les rapports (precision du 2026-09-20) :
+Trois natures de nombres, jamais melangees dans les rapports :
 
 | Nature | Ce que c'est | Ou |
 |---|---|---|
 | mesure | releve ecrit par le client, un par reponse du modele (`token_usage_record`) ou par requete API (transcript) | totaux de session, tableau par fil |
 | repartition calculee | part d'un releve attribuee a un appel d'outil par AgentWatch : entree non mise en cache de la reponse qui a consomme le resultat (au prorata des tailles) + part de la sortie de la reponse emettrice | cout observe d'un signalement, `trends` |
-| estimation | aucune : rien n'est deduit d'octets, d'un tarif ou d'un modele de cout | nulle part |
+| estimation | gain possible d'un signalement (`savings`), taille des definitions d'outils (octets / 4), cout en dollars (tarifs publics dates) ; toujours marquee `kind: "estimate"`, avec sa methode | `findings[].savings`, sections tokens et mcp, console |
 
 Aucune donnee de facturation n'est lue : les rapports ne disent jamais ce qui a ete « paye ».
+
+## Estimations et classement
+
+**Unite.** Le gain et les totaux principaux sont en **tokens non caches + sortie** (`unit` =
+`uncached_input+output`) : entree non lue en cache plus sortie. L'entree lue en cache est donnee a part
+(`cached_low`, `cached_high`) : elle coute environ 10 % du prix d'entree.
+
+**Deux mecanismes** (`reports/savings.py`), jamais confondus :
+
+| Mode | Regles | Bas | Haut |
+|---|---|---|---|
+| `remove` (appels retires) | A, B, G ; scenarios de reutilisation, de cadence, d'attente | ce que les appels ajoutaient au contexte (croissance mesuree de l'entree) x (1 + requetes suivantes de la fenetre), part non mise en cache | l'appel entier : part de sortie de la requete emettrice + part d'entree de la requete consommatrice + relectures |
+| `merge` (reponses intermediaires evitees) | C, D (etapes mecaniques), H pages une par une ; scenario de regroupement | 0 en entree non mise en cache | sortie des reponses intermediaires |
+
+Deux cas a part (H) : sortie reduite (`oversized_output` : appel garde, la part au-dela du seuil d'alerte compte
+comme un retrait) et appels lances ensemble (`serial_in_response` : aucun token ; temps de 0 a l'etendue moins le
+plus long appel).
+
+- **Temps** : duree murale des appels retires, plus les allers-retours evites x latence mediane du modele dans la
+  session (quand elle se mesure).
+- **Cout** : tarifs publics de `PRICING` (`reports/tokens.py`), dates (`prices_as_of` = 2026-12-07), tarif de base.
+  Un modele absent du tableau reste sans prix. Un cote sans aucun token coute 0.0 $ (pas `null`).
+- **Recouvrements** : deux signalements sur les memes appels ne s'additionnent pas ; `finding_cost_union.savings_estimate`
+  (`estimate_union`) compte chaque appel et chaque reponse une fois.
+- **Non chiffres** : D quand une etape exige un jugement ; E (gain non chiffrable sans le contrat de l'outil) ; F.
+  Les champs restent `null` et `method` dit pourquoi.
+- **Plafond par sortie** : la part de croissance du contexte attribuee a une sortie est plafonnee a 200 + 0,75 token
+  par octet visible (sauf ToolSearch, Skill, images et documents). L'excedent va a "non attribue" et ne compte que
+  dans les bornes hautes (`context_costs.capped`, `coverage.capped`).
+
+Champs de `findings[].savings` : `kind` ("estimate"), `unit`, `mode`, `method`, `basis`, `coverage`,
+`round_trips`, `model_latency`, `parts`, `prices_as_of`, et les nombres `uncached_low/high`, `cached_low/high`,
+`total_low/high`, `time_ms_low/high`, `cost_usd_low/high`. `trends` ajoute une colonne "savings" par motif.
+
+**Classement** (`report.ranking`, ou `report --rank`) :
+
+| Valeur | Ordre |
+|---|---|
+| `recoverable` (defaut) | gain estime, borne basse puis haute ; puis confiance, nombre d'appels, tokens repartis, octets de sortie |
+| `confidence` | confiance (high > medium > low), nombre d'appels, tokens repartis, octets de sortie |
+
+Le JSON du rapport (version 1.2) donne `ranking` et `ranking_criteria`. Aucun score global.
+
+**Tokens d'un sous-agent** connu seulement par la reponse de l'outil Agent : hors des totaux
+(`totals.last_request_only`), pour ne pas compter deux fois.
 
 ## Unites de travail (prealable a A et D)
 
@@ -44,6 +100,7 @@ independante de l'outil et de la forme de commande :
 | `build` | `make`, `cmake`, `msbuild`, `cargo build`, `npm run build`, `dotnet build`, `tsc`, ... |
 | `run_script` | `python script.py ...`, `node script.js ...`, `python -m paquet ...` (cible `module:paquet`) |
 | `edit`, `write`, `mcp`, `agent`, `web` | outils natifs |
+| `read_multi` | une commande shell composee de plusieurs lectures seules : une seule operation, ses parties en parametre ; une execution suivie de lectures reste l'execution, lectures en parametre |
 | `unknown` | toute commande hors liste blanche, ou tube contenant un filtre inconnu |
 
 Une commande `unknown` n'est comparee qu'a elle-meme (texte normalise) : aucune
@@ -128,6 +185,14 @@ textuelle.
 
 Les interruptions (`interrupted`) ne sont jamais comptees. Les causes proposees sont des
 hypotheses tirees de la signature (`No such file`, `permission`, `timeout`, ...).
+
+Nature de la cause (`evidence.cause_kind`) : `validation` (entree refusee par le schema de l'outil :
+parametre manquant, mal type, hors des valeurs permises ; relancer a l'identique ne change rien), `connection`
+(service deconnecte, refuse, delai), ou `null`. Une validation sans ambiguite (code -32602, `field required`...)
+l'emporte sur un mot de connexion du meme message. Pour un outil MCP, la proposition s'adresse au serveur selon
+cette nature (schema et message explicites, code d'erreur stable, outil d'attente ou de reconnexion).
+`evidence.soft_errors` compte les echecs "doux" : reponse que le client dit reussie mais dont le texte decrit une
+erreur (Codex sans statut, ou reponse MCP). C'est une heuristique.
 
 Exemple positif : trois `python run.py` avec `ModuleNotFoundError`. Contre-exemple :
 echec, `Write cfg.json`, echec, succes -> la correction observee casse la chaine.
@@ -253,9 +318,9 @@ Exemple positif : `mcp__romeo__romeo_status`, puis `ssh romeo 'squeue'`, `scp jo
 
 ## F. `F.repeated_guidance` (v1.0) — consignes redonnees a la main
 
-Repond a « ou lui rappelle-t-on les memes conseils ? ». Source : messages lus dans les rollouts Codex
-(marqueurs `message` : role, longueur, empreintes HMAC courtes des paragraphes d'au moins 40 caracteres ;
-jamais le texte).
+Repond a « ou lui rappelle-t-on les memes conseils ? ». Source : marqueurs `message` lus dans les rollouts
+Codex et les transcripts Claude Code (role, longueur, empreintes HMAC courtes des paragraphes d'au moins 40
+caracteres ; jamais le texte).
 
 | Type | Regle | Confiance |
 |---|---|---|
@@ -272,10 +337,11 @@ consigne redonnee par l'utilisateur. Sur les deux sessions Codex du 10 au 19 sep
 aucun signalement (25 messages de l'utilisateur, 2 116 consignes aux sous-agents).
 
 Limite : une consigne reformulee n'est pas reconnue (empreinte exacte au paragraphe, apres normalisation
-des espaces et de la casse). Proposition : inscrire la consigne dans `AGENTS.md`, une skill ou la
-definition du sous-agent. Cle de motif pour `trends` : role + empreinte du premier paragraphe.
+des espaces et de la casse). Proposition : inscrire la consigne dans le fichier d'instructions du client
+(`CLAUDE.md` pour Claude Code, `AGENTS.md` pour Codex), une skill ou la definition du sous-agent. Les consignes
+reformulees entre sessions sont regroupees par `agentwatch proposals` (signatures MinHash). Cle de motif pour `trends` : role + empreinte du premier paragraphe.
 
-## G. `G.repeated_calls` (v1.0) — appels repetes : pourquoi, a quel rythme, ameliorable ou non
+## G. `G.repeated_calls` (v1.2) — appels repetes : pourquoi, a quel rythme, ameliorable ou non
 
 Repond a « pourquoi l'agent refait-il cet appel, et puis-je l'aider ? ». Tous les outils : shell, MCP,
 fonctions du client (`wait`, `wait_agent`, `clock.sleep`), lectures. Un groupe = un meme appel (meme agent,
@@ -305,6 +371,7 @@ Verdict par groupe, sur les reprises qui ont coute un aller-retour :
 |---|---|---|
 | ameliorable : agent | reprises sans raison ni apport (`unexplained_repeats`) ; sondage avec un outil d'etat alors qu'un outil d'attente du meme serveur sert dans la session (`polling_instead_of_wait`) ; attente d'un outil du client relancee a chaque echeance (`wait_timeout`) ; suivi periodique par le shell (`polling_cadence`) | consigne : reutiliser le resultat, attendre avec l'outil d'attente, demander un delai plus long, boucler dans un seul appel |
 | ameliorable : outil | sondage ou attente d'un serveur MCP (`polling_cadence`, `wait_timeout`) | attente bloquante jusqu'au changement d'etat, delai maximal releve, cadence minimale |
+| ameliorable : sondage lent | sondage deja espace (`slow_polling`, voir plus bas) | attente bloquante qui rend la main au changement d'etat |
 | environnement | reessais apres « indisponible » (`retry_cadence`) : legitimes | cote outil : rendre un delai de reprise ou attendre la disponibilite ; cadence simulee |
 | apres echec | reprises apres echec | detecteur B |
 | candidat a examiner | attente relancee a echeance, mais une partie des reprises suit une consigne, une modification ou une compaction : leur utilite n'est pas jugeable ici | aucune attribution ; les faits, ce qui reste a etablir, et l'alternative d'attente si elle est connue |
@@ -362,6 +429,23 @@ lirait comme une absence de retard ; le rapport ajoute alors que rien n'etablit 
 retirables sans consequence sur le travail attendu. Les colonnes disent « appels restants » et « appels en moins »,
 et non « evites » : la simulation compte des appels, elle ne demontre pas qu'ils etaient superflus.
 
+Delais simules plafonnes par `max_cooldown_s` (600 s par defaut, plancher 1 s) : les delais de `cooldowns_s`
+au-dela sont ignores.
+
+Attente bloquante simulee (`cadence.blocking_wait`) : un appel qui rend la main au premier changement de phase,
+ou au plus tard apres `max_cooldown_s`. Champs : `max_wait_s`, `calls` (appels gardes), `avoided`,
+`avoided_round_trips`, `changes` (changements de phase vus), `added_delay_s` (0 si des changements sont vus, sinon
+`null`), `model`, `assumption`. Hypothese, jamais etablie par la trace : un tel outil existe ou peut etre fourni.
+
+**Sondage lent** (`slow_polling`, titre « Sondage lent : chaque consultation coute un aller-retour du modele ») :
+l'intervalle median est deja au-dela du budget de retard (`min_tolerated_delay_s`), donc aucune cadence dans ce
+budget n'evite au moins `min_avoidable_calls` appels, mais l'attente bloquante eviterait au moins
+`min_avoidable_calls` allers-retours du modele. Les natures de sondage (`POLLING_KINDS`) sont : `polling_cadence`,
+`slow_polling`, `retry_cadence`, `polling_instead_of_wait`, `wait_timeout`.
+
+Fusion avec A : un signalement de relecture (A) dont tous les appels appartiennent a un signalement de sondage (G)
+est fusionne dans celui-ci (`evidence.merged_findings`, avec une note dans l'explication) : un seul constat.
+
 Signalements : un par habitude (nature x outil), qui rassemble ses groupes ; seulement pour les verdicts
 ameliorables, avec au moins `min_avoidable_calls` (3) appels evitables pour une cadence. Les lectures et
 executions locales refaites sans raison restent au detecteur A (qui ecarte desormais une reprise apres un
@@ -383,9 +467,61 @@ justifiees.
 
 Limites : le raisonnement du modele n'est pas observe (seuls les faits et les categories annoncees) ; un
 etat identique a l'empreinte peut cacher un detail utile ; la simulation suppose qu'un etat observe persiste
-jusqu'a l'appel suivant. Reglages : `detectors.repeated_calls` (`min_calls`, `episode_gap_s`,
-`min_avoidable_calls`, `cooldowns_s`, `min_tolerated_delay_s`, `rhythm_top`,
-`report_top`).
+jusqu'a l'appel suivant. Reglages : `detectors.repeated_calls` (`enabled`, `min_calls` 3, `episode_gap_s` 1200,
+`min_avoidable_calls` 3, `cooldowns_s` [10, 30, 60, 120, 300, 600], `min_tolerated_delay_s` 30,
+`max_cooldown_s` 600, `rhythm_top` 15, `report_top` 15).
+
+## H. `H.mcp_usage` (v1.0) — usage des serveurs MCP
+
+Repond a « mes serveurs MCP font-ils faire des allers-retours ou remplissent-ils le contexte pour rien ? ». Trois
+regles, chacune sur des faits observes.
+
+| Type | Regle | Confiance |
+|---|---|---|
+| `pagination_loop` | meme outil MCP, meme cible, rappele page apres page (seuls les parametres de position changent : `page`, `cursor`, `offset`...), une page par reponse, dans des reponses successives, au moins `min_pages` (3) fois | high si les requetes emettrices sont connues (transcript ou rollout), medium sinon (ecarts entre appels) |
+| `serial_in_response` | appels MCP emis par UNE reponse du modele (au moins `min_serial_calls`, 3) qui ont tourne l'un apres l'autre : aucun recouvrement (tolerance `overlap_tolerance_ms`, 50), somme des durees d'au moins `min_serial_ms` (3000) et d'au moins `serial_ratio` (0,8) de leur etendue. Un signalement par ensemble d'outils ; `evidence.groups` en detaille 20 au plus | medium pour un seul outil repete, low pour plusieurs outils (chaine possible) ; cause inconnue (`evidence.cause` = `unknown`) |
+| `oversized_output` | sorties visibles par le modele au-dela de `warn_tokens` (10 000) ; niveau `high` au-dela de `high_tokens` (25 000), sinon `warn` | high (niveau high) ou medium ; low si la taille ne vient que de la reponse serialisee |
+
+Base des tokens d'une sortie (`oversized_output`) : `measured` (croissance du contexte de la requete qui consomme
+la sortie), sinon `estimate_visible` (texte rendu / 4), sinon `estimate_serialized` (reponse serialisee / 4 :
+majorant, confiance basse). Un appel lance depuis un script en mode code (Codex) ne rend pas sa sortie au modele :
+il compte dans les series et les appels enchaines, jamais dans les sorties trop grosses. Une serie ne se lit que
+dans des reponses successives (une reponse qui fait autre chose entre deux appels a pu choisir la suite d'apres ce
+qu'elle a lu). `min_series` (3) et `same_response_gap_ms` de C (2000) servent aussi a ces regles.
+
+Propositions : cote serveur, page par defaut plus grande ou parametre pour tout rendre (avec plafond), appels
+concurrents ou parametre de lot, pagination, selection de champs ou resume ; cote agent, une boucle de pages ou
+un filtre dans un seul script. Gains : pages = fusion ; serie = temps seulement (0 a l'etendue moins le plus long
+appel) ; sorties = part au-dela de `warn_tokens` retiree.
+
+Reglages : `detectors.mcp_usage` (`enabled`, `warn_tokens`, `high_tokens`, `min_pages`, `min_series`,
+`min_serial_calls`, `min_serial_ms`, `serial_ratio`, `overlap_tolerance_ms`). Cle de motif pour `trends` : nature +
+outil(s) MCP.
+
+### Rapport `agentwatch mcp` et section `mcp` du rapport de session
+
+`agentwatch mcp [--days 30]` fusionne les serveurs MCP de plusieurs sessions ; le rapport de session a la meme
+section (`mcp` dans le JSON, « Serveurs MCP : cout, echecs, durees et conseils » dans le Markdown). Forme :
+`{measured, rows, sessions, servers, tools, advice, thresholds, method}`.
+
+- Par outil : appels, echecs durs (statut d'erreur du client) et doux (reponse "reussie" dont le texte decrit une
+  erreur : heuristique, peut surestimer sur des outils qui lisent des journaux), echecs de validation, durees, tokens
+  ajoutes au contexte et relus, octets vers le modele, appels lances depuis un script.
+- Durees : quantiles exacts dans une session (p95 = rang `ceil(0,95 n)`) ; apres fusion de sessions, lus dans un
+  histogramme logarithmique (10 classes par decade) : erreur relative de 12 % au plus. Somme, nombre, min et max
+  restent exacts.
+- Definitions : par serveur, tokens estimes (octets / 4) a partir des marqueurs d'inventaire, outils utilises sur
+  outils charges. Les instructions d'un serveur Claude Code, nommees par son nom affiche (`claude.ai Figma`), sont
+  rangees sous le prefixe de ses outils (`claude_ai_Figma`). Serveur `deferred` : son contexte ne porte que les noms
+  de ses outils differes (et ses instructions), sans definition complete, dans toutes ses sessions ; il ne recoit pas
+  le conseil de definitions lourdes, et le conseil de serveur inutilise lui dit d'etre retire, pas differe.
+- Conseils (`advice`), chacun avec ses faits et un gain estime quand il se chiffre : serveur inutilise, definitions
+  lourdes (au moins `report.mcp.heavy_definition_tokens` 2000 et au plus `max_used_share` 0,25 des outils utilises),
+  appels lents (p95 >= `slow_p95_ms` 30000 sur au moins `slow_min_calls` 5 appels), contrat d'erreur (au moins
+  `min_errors` 3 echecs et `min_error_share` 10 % des appels), pagination, sorties trop grosses. Deux conseils sur un
+  meme outil ne s'additionnent pas.
+- Cle du serveur : le prefixe du nom d'outil (`mcp__<serveur>__<outil>`), le nom donne par Claude Code etant garde
+  en preuve (voir [events.md](events.md)).
 
 ## Contexte : sorties relues, reprises apres compaction, quota (section du rapport, sans verdict)
 
@@ -492,7 +628,7 @@ Un signalement isole dans une session ne justifie rien : un `Read` en double ne 
 qu'on y touche. Ce qui justifie un script, une skill ou une regle dans `CLAUDE.md` /
 `AGENTS.md`, c'est un motif qui revient dans plusieurs sessions, eventuellement sur
 plusieurs projets. `trends` reanalyse chaque session de la fenetre (`--days`, appliquee au
-dernier evenement de la session ; `0` = toutes) avec les quatre detecteurs, puis regroupe
+dernier evenement de la session ; `0` = toutes) avec les huit detecteurs, puis regroupe
 les signalements par une **cle de motif** stable, independante de la session, du client et
 des identifiants d'appel :
 
@@ -503,6 +639,9 @@ des identifiants d'appel :
 | C | outil | le motif est l'habitude de lire en serie, pas les fichiers lus |
 | D | sequence des formes d'appels | c'est la recette candidate elle-meme |
 | E | famille de service + cible (hote, URL, service) | l'outil qui manque ou qui n'a pas servi |
+| F | role + empreinte du premier paragraphe | la consigne elle-meme |
+| G | nature (sondage, attente relancee...) + outil | sonder un autre job avec le meme outil est la meme habitude |
+| H | nature + outil(s) MCP | ni la cible ni les tailles |
 
 Un motif est **recurrent** s'il apparait dans au moins `trends.min_sessions` (2) sessions
 distinctes, les signalements marques faux positifs ne comptant pas. Classement : sessions
@@ -513,11 +652,42 @@ appels concernes, octets de sortie ; aucun score global. Le rapport donne :
   proposition du signalement le plus sur et les identifiants a marquer via `feedback` ;
 - la meme table restreinte a chaque **projet** puis a chaque **client** (le seuil s'applique
   a l'interieur du groupe : un projet avec une seule session n'a pas de recurrence mesurable) ;
-- une ligne par **session** : appels, erreurs, signalements A/B/C/D et nombre de motifs de
-  cette session qui reviennent ailleurs dans la fenetre.
+- une ligne par **session** : appels, erreurs, signalements par regle (colonnes A a H) et nombre de
+  motifs de cette session qui reviennent ailleurs dans la fenetre ;
+- le gain estime de chaque motif (colonne "savings", union des signalements actifs) ;
+- « Taches repetitives a outiller (motifs extraits) », avant « Par projet » : les motifs de
+  `agentwatch proposals` (`mined_patterns` et `mined` dans le JSON).
+
+Les tokens de `trends` comptent tout, sous-agents et entree lue en cache compris, pour Claude Code comme
+pour Codex (avant 1.0.0, Claude ne comptait que le fil principal).
 
 Rien de nouveau n'est detecte : ce sont les signalements par session, agreges. Leurs
 contre-indications restent valables et `report --session <id>` donne la preuve.
+
+## Taches repetitives a outiller : `agentwatch proposals`
+
+Ce qui revient d'une session a l'autre et merite un outil. Deux etages : une forme compacte par session
+(`session_shapes`), puis les motifs presents dans au moins `proposals.min_sessions` (3) sessions distinctes.
+
+| Type | Ce qui est compare |
+|---|---|
+| `call_sequence` | suites d'appels (formes d'appels), par agent et par tour ; une edition ou une ecriture coupe la suite |
+| `mcp_chain` | chaines d'appels a UN serveur MCP, par agent et par tour |
+| `command` | commandes normalisees ; libelle `<programmes> #<empreinte>`, jamais le texte |
+| `guidance` | paragraphes de consignes, regroupes par similarite MinHash (`similarity` 0,6) |
+| `delegation` | consignes identiques transmises a des sous-agents (empreinte exacte) |
+
+- Etape **mecanique** : meme contenu partout (seules les cibles et les reglages changent) et meme statut. Etape de
+  **jugement** : contenu compose par le modele, ou statut variable.
+- Artefact suggere : `skill`, `mcp_tool`, `script` ou `rule`, avec sa justification. Un texte long redonne
+  (au-dela de `long_text_chars`, 4000) est plutot un document de reference : une skill.
+- Tout gain est une ESTIMATION (fourchette en tokens non caches + sortie, plus temps). Suites et chaines : bas 0,
+  donc classement par le milieu de la fourchette. Motifs differents non additionnables.
+- Aucun texte n'est garde : empreintes courtes et signatures MinHash seulement. Pour lire le texte d'une consigne,
+  il faut ouvrir une des sessions citees.
+- `--draft <rang|cle>` ecrit des brouillons (SKILL.md, mcp_tool.json, CLAUDE.snippet.md et/ou AGENTS.snippet.md)
+  dans un dossier neuf sous `<home>/exports/proposals` (suffixe -2, -3... : jamais d'ecrasement). A relire : rien
+  n'est installe ni active. La page Repetitions de la console fait de meme.
 
 ## Retours locaux
 

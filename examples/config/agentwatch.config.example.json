@@ -3,15 +3,16 @@
   "max_event_bytes": 262144,
   "max_command_chars": 2000,
   "max_error_chars": 400,
+  "error_trailer_patterns": null,
   "max_result_paths": 200,
   "max_session_events": 20000,
   "max_diagnostics_files": 1000,
   "retention_days": 30,
+  "auto_compact_threshold": 200,
   "mask_home_dir": true,
   "store_tool_descriptions": false,
   "detailed_excerpts": false,
   "detailed_excerpt_chars": 240,
-  "case_insensitive_paths": true,
   "mcp_param_allowlist": [
     "path",
     "file_path",
@@ -38,7 +39,8 @@
     "redundant_reads": {
       "enabled": true,
       "window_calls": 60,
-      "window_seconds": 900
+      "window_seconds": 900,
+      "batch_min": 3
     },
     "error_loops": {
       "enabled": true,
@@ -49,7 +51,8 @@
     "batchable": {
       "enabled": true,
       "min_group": 3,
-      "max_gap_calls": 0
+      "max_gap_calls": 0,
+      "same_response_gap_ms": 2000
     },
     "automation_candidates": {
       "enabled": true,
@@ -62,10 +65,91 @@
       "enabled": true,
       "min_calls": 3,
       "strong_calls": 6
+    },
+    "repeated_guidance": {
+      "enabled": true,
+      "min_user_messages": 2,
+      "min_instructions": 3,
+      "min_chars": 80,
+      "max_findings": 10
+    },
+    "repeated_calls": {
+      "enabled": true,
+      "min_calls": 3,
+      "episode_gap_s": 1200,
+      "min_avoidable_calls": 3,
+      "cooldowns_s": [
+        10,
+        30,
+        60,
+        120,
+        300,
+        600
+      ],
+      "min_tolerated_delay_s": 30,
+      "max_cooldown_s": 600,
+      "rhythm_top": 15,
+      "report_top": 15
+    },
+    "mcp_usage": {
+      "enabled": true,
+      "warn_tokens": 10000,
+      "high_tokens": 25000,
+      "min_pages": 3,
+      "min_series": 3,
+      "min_serial_calls": 3,
+      "min_serial_ms": 3000,
+      "serial_ratio": 0.8,
+      "overlap_tolerance_ms": 50
     }
   },
+  "replacements": {
+    "enabled": true,
+    "capabilities": [],
+    "reaction_deadline_s": null,
+    "reaction_deadline_kind": "result_received",
+    "response_latency_bound_s": null,
+    "scheduling_jitter_bound_s": null,
+    "response_bound_includes_retries": null
+  },
   "report": {
-    "max_top_findings": 3
+    "max_top_findings": 3,
+    "max_listed_per_rule": 15,
+    "ranking": "recoverable",
+    "context": {
+      "recovery_responses": 8,
+      "top_outputs": 10,
+      "top_families": 12,
+      "top_resources": 15
+    },
+    "exchanges": {
+      "top_routes": 12,
+      "top_resources": 10,
+      "top_chains": 3,
+      "slow_delivery_seconds": 60,
+      "retained_min_correlation": 0.95,
+      "retained_min_windows": 5
+    },
+    "tokens": {
+      "top_outputs": 15,
+      "max_rebuilds": 50
+    },
+    "mcp": {
+      "slow_p95_ms": 30000,
+      "slow_min_calls": 5,
+      "min_errors": 3,
+      "min_error_share": 0.1,
+      "heavy_definition_tokens": 2000,
+      "max_used_share": 0.25,
+      "max_advice": 50,
+      "top_tools": 25
+    },
+    "timing": {
+      "idle_gap_s": 60,
+      "max_idle_gaps": 20,
+      "longest_calls": 10,
+      "top_tools": 10
+    }
   },
   "trends": {
     "days": 7,
@@ -73,14 +157,75 @@
     "max_top": 5,
     "max_examples": 8
   },
+  "proposals": {
+    "min_sessions": 3,
+    "max_len": 4,
+    "max_sequences": 80,
+    "max_chains": 40,
+    "max_commands": 30,
+    "max_paragraphs": 30,
+    "max_delegations": 20,
+    "min_command_chars": 80,
+    "guidance_min_chars": 80,
+    "long_text_chars": 4000,
+    "similarity": 0.6,
+    "dominance": 0.8,
+    "max_patterns": 50,
+    "top": 10
+  },
   "health": {
     "enabled": true,
     "silence_minutes": 30,
-    "codex_sessions_dir": null
+    "codex_sessions_dir": null,
+    "codex_days": 30
   },
   "transcripts": {
-    "auto_import": false,
+    "auto_import": true,
+    "days": 7,
     "claude_projects_dir": null,
-    "max_bytes": 67108864
+    "max_line_bytes": 67108864,
+    "request_idle_s": 600,
+    "max_segments": 30,
+    "index_save_s": 10,
+    "hook_grace_s": 30,
+    "session_usage_s": 60
+  },
+  "rollouts": {
+    "auto_import": true,
+    "days": 7,
+    "background_priority": true,
+    "max_segments": 30,
+    "max_bytes_per_run": 0
+  },
+  "collector": {
+    "sources": [
+      "codex",
+      "claude",
+      "spool"
+    ],
+    "idle_interval_s": 10,
+    "pass_budget_s": 0.75,
+    "chunk_bytes": 16777216,
+    "spool_idle_s": 300,
+    "spool_max_files": 2000,
+    "spool_check_s": 60,
+    "background_priority": true
+  },
+  "console": {
+    "live_window_s": 600,
+    "settle_s": 2.0,
+    "intervals_s": [
+      2,
+      10,
+      30
+    ],
+    "size_thresholds": [
+      2000,
+      10000
+    ],
+    "retry_base_s": 5,
+    "retry_max_s": 600,
+    "focus_s": 60,
+    "analysis_event_limit": 50000
   }
 }

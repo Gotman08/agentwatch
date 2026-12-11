@@ -1,21 +1,260 @@
-"""Stockage par racine de travail ; la registry ne contient aucune trace de projet."""
+"""Stockage global de la console : une base SQLite sous <home>/console/, jamais dans un dossier observe.
+
+# * Une seule base (WAL), schema versionne avec migrations. Toutes les sessions du store du collecteur y sont
+#   copiees (dedoublonnees par event_id) puis analysees. Aucun registre de racines : le projet d'une session est
+#   son dossier de travail normalise (project_dir, sinon cwd), "Sans projet" sinon.
+# * Les observations copiees restent celles du store (deja masquees) ; elles sont compressees (zlib). Une session
+#   disparue du store (prune, purge manuelle) disparait aussi de la base.
+# ! Aucune ecriture dans <racine>/.agentwatch ni dans .git/info/exclude : tout l'etat vit sous <home>/console/.
+# ? L'ancien historique par racine (<racine>/.agentwatch/history.sqlite3 et la registry ~/.agentwatch-console) n'est
+#   pas relu : ses observations sont des copies du store, relu en entier ici. Les changements de fichiers vus par
+#   l'ancienne carte, les avis et conversations enregistres par racine ne sont pas repris ; ces dossiers peuvent etre
+#   supprimes a la main.
+"""
 from __future__ import annotations
 
 import hashlib
 import json
 import os
 import sqlite3
-import subprocess
-import threading
+import sys
 import time
 import uuid
+import zlib
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+SCHEMA_VERSION = 3
+NO_PROJECT = "sans-projet"
+NO_PROJECT_NAME = "Sans projet"
+FAILED_STATUSES = ("error", "timeout", "denied", "failure")
+# * Phases des evenements d'appel (correlate) ; toute autre phase est un marqueur de session.
+CALL_PHASES = ("start", "end", "failure", "observation")
+
+# * Migrations ordonnees : (version, script). Une base plus recente que ce code est refusee, jamais reecrite.
+MIGRATIONS: tuple[tuple[int, str], ...] = ((1, """
+    CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
+    CREATE TABLE IF NOT EXISTS dirs(path TEXT PRIMARY KEY, mtime_ns INTEGER);
+    CREATE TABLE IF NOT EXISTS sources(
+        path TEXT PRIMARY KEY, dir TEXT NOT NULL, size INTEGER, mtime_ns INTEGER, offset INTEGER,
+        complete INTEGER DEFAULT 0);
+    CREATE INDEX IF NOT EXISTS sources_dir ON sources(dir);
+    CREATE TABLE IF NOT EXISTS events(
+        id INTEGER PRIMARY KEY, session TEXT NOT NULL, client TEXT NOT NULL, event_id TEXT NOT NULL,
+        at_ns INTEGER NOT NULL, phase TEXT, agent_id TEXT, call_id TEXT, data BLOB NOT NULL,
+        UNIQUE(client, event_id));
+    CREATE INDEX IF NOT EXISTS events_session ON events(session, at_ns, id);
+    CREATE TABLE IF NOT EXISTS sessions(
+        id TEXT PRIMARY KEY, client TEXT NOT NULL, skey TEXT NOT NULL, native_id TEXT,
+        project TEXT NOT NULL DEFAULT 'sans-projet', project_path TEXT, project_name TEXT,
+        project_basis INTEGER DEFAULT -1, project_ns INTEGER,
+        label TEXT, first_ns INTEGER, last_ns INTEGER, event_count INTEGER DEFAULT 0,
+        revision INTEGER DEFAULT 0, changed_ns INTEGER DEFAULT 0,
+        analysed_revision INTEGER DEFAULT -1, analysed_ns INTEGER DEFAULT 0, analysis_ms INTEGER,
+        error TEXT, attempts INTEGER DEFAULT 0, retry_ns INTEGER DEFAULT 0,
+        start_ms INTEGER, end_ms INTEGER, models TEXT, calls INTEGER, agents INTEGER, errors INTEGER,
+        requests INTEGER, uncached_input INTEGER, cached_input INTEGER, cache_write INTEGER,
+        output_tokens INTEGER, total_tokens INTEGER, cost_usd REAL, tokens_source TEXT,
+        savings_low INTEGER, savings_high INTEGER, sections TEXT, report BLOB);
+    CREATE INDEX IF NOT EXISTS sessions_time ON sessions(last_ns DESC);
+    CREATE INDEX IF NOT EXISTS sessions_project ON sessions(project, last_ns DESC);
+    CREATE TABLE IF NOT EXISTS agents(
+        session TEXT NOT NULL, agent_id TEXT NOT NULL, parent_id TEXT, label TEXT, agent_type TEXT, model TEXT,
+        calls INTEGER, first_ms INTEGER, last_ms INTEGER, data TEXT, PRIMARY KEY(session, agent_id));
+    CREATE TABLE IF NOT EXISTS calls(
+        id TEXT PRIMARY KEY, session TEXT NOT NULL, project TEXT NOT NULL, client TEXT, seq INTEGER,
+        at_ms INTEGER NOT NULL, end_ms INTEGER, duration_ms INTEGER, agent_id TEXT, model TEXT,
+        tool TEXT, category TEXT, mcp TEXT, mcp_tool TEXT, status TEXT, output_bytes INTEGER,
+        tokens INTEGER, duration_reliable INTEGER DEFAULT 1, timeline_reliable INTEGER DEFAULT 1, data TEXT);
+    CREATE INDEX IF NOT EXISTS calls_time ON calls(at_ms DESC, id);
+    CREATE INDEX IF NOT EXISTS calls_session ON calls(session, at_ms);
+    CREATE INDEX IF NOT EXISTS calls_project ON calls(project, at_ms);
+    CREATE INDEX IF NOT EXISTS calls_mcp ON calls(mcp, at_ms);
+    CREATE TABLE IF NOT EXISTS requests(
+        session TEXT NOT NULL, seq INTEGER NOT NULL, agent_id TEXT, model TEXT, at_ms INTEGER, latency_ms INTEGER,
+        input_tokens INTEGER, cached_input INTEGER, cache_write INTEGER, output_tokens INTEGER, response_id TEXT,
+        PRIMARY KEY(session, seq));
+    CREATE INDEX IF NOT EXISTS requests_time ON requests(at_ms);
+    CREATE TABLE IF NOT EXISTS mcp_stats(
+        session TEXT NOT NULL, server TEXT NOT NULL, tool TEXT NOT NULL, data TEXT, PRIMARY KEY(session, server, tool));
+    CREATE TABLE IF NOT EXISTS findings(
+        session TEXT NOT NULL, id TEXT NOT NULL, rule_id TEXT, kind TEXT, confidence TEXT, title TEXT,
+        savings_low INTEGER, savings_high INTEGER, data TEXT, PRIMARY KEY(session, id));
+    CREATE INDEX IF NOT EXISTS findings_savings ON findings(savings_high DESC);
+    CREATE TABLE IF NOT EXISTS shapes(session TEXT PRIMARY KEY, data TEXT);
+    CREATE TABLE IF NOT EXISTS aggregates(
+        name TEXT NOT NULL, scope TEXT NOT NULL, generation INTEGER, computed_ns INTEGER, duration_ms INTEGER,
+        data BLOB, error TEXT, PRIMARY KEY(name, scope));
+    CREATE TABLE IF NOT EXISTS changes(project TEXT NOT NULL, path TEXT, at_ns INTEGER, UNIQUE(project, path, at_ns));
+    CREATE INDEX IF NOT EXISTS changes_time ON changes(project, at_ns DESC);
+    CREATE TABLE IF NOT EXISTS change_cursor(project TEXT PRIMARY KEY, offset INTEGER, signature TEXT);
+    CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY, project TEXT NOT NULL, title TEXT, created_ns INTEGER);
+    CREATE TABLE IF NOT EXISTS messages(
+        id TEXT PRIMARY KEY, conversation TEXT, role TEXT, provider TEXT, model TEXT, content TEXT DEFAULT '',
+        status TEXT, created_ns INTEGER, context TEXT, digest TEXT, error TEXT, usage TEXT);
+    CREATE INDEX IF NOT EXISTS messages_conversation ON messages(conversation, created_ns);
+    CREATE TABLE IF NOT EXISTS contexts(
+        id TEXT PRIMARY KEY, project TEXT NOT NULL, created_ns INTEGER, digest TEXT, data TEXT, options TEXT);
+    CREATE TABLE IF NOT EXISTS outputs(
+        call TEXT PRIMARY KEY, text TEXT, complete INTEGER, source TEXT, captured_ns INTEGER, limit_chars INTEGER);
+"""), (2, """
+    -- * Sections d'une session (tokens, timing, arbre d'agents, portee), compressees : la page d'une session ne
+    --   decompresse jamais le rapport complet (plusieurs Mo pour 3 000 appels).
+    CREATE TABLE IF NOT EXISTS session_sections(session TEXT NOT NULL, name TEXT NOT NULL, data BLOB,
+        PRIMARY KEY(session, name));
+    -- * Intervalles du Gantt (appels et requetes), en nanosecondes : une fenetre de temps est une requete indexee.
+    CREATE TABLE IF NOT EXISTS lanes(session TEXT NOT NULL, id TEXT NOT NULL, start_ns INTEGER, end_ns INTEGER,
+        agent_id TEXT, kind TEXT, data TEXT, PRIMARY KEY(session, id));
+    CREATE INDEX IF NOT EXISTS lanes_time ON lanes(session, start_ns);
+    -- * Ventilation des tokens par dimension (famille, serveur MCP, outil, modele, agent, sortie) pour les vues
+    --   multi-sessions : sommes SQL, sans relire les sections.
+    CREATE TABLE IF NOT EXISTS token_rows(session TEXT NOT NULL, dim TEXT NOT NULL, key TEXT NOT NULL,
+        calls INTEGER, requests INTEGER, tokens_added INTEGER, tokens_reread INTEGER, uncached_input INTEGER,
+        cached_input INTEGER, cache_write INTEGER, output INTEGER, cost_usd REAL, data TEXT,
+        PRIMARY KEY(session, dim, key));
+    CREATE INDEX IF NOT EXISTS token_rows_dim ON token_rows(dim, key);
+    -- * Signalement complet (scenarios de remplacement : jusqu'a quelques Mo) ; findings.data en garde un resume.
+    CREATE TABLE IF NOT EXISTS finding_details(session TEXT NOT NULL, id TEXT NOT NULL, data BLOB,
+        PRIMARY KEY(session, id));
+    CREATE INDEX IF NOT EXISTS sessions_client ON sessions(client, last_ns DESC);
+"""), (3, """
+    -- * Demandes de reanalyse (Recalculer, avis sur un signalement) : compteur par session. Une analyse publiee
+    --   pendant qu'une demande arrive laisse la session en attente au lieu d'effacer la demande.
+    CREATE TABLE IF NOT EXISTS reanalysis(session TEXT PRIMARY KEY, seq INTEGER NOT NULL DEFAULT 0);
+"""),)
+
 
 def encode(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+# * Au-dela de ce nombre d'elements, une liste ou un objet est ecrit element par element (json_parts).
+SPLIT_ITEMS = 100
+PACK_CHUNK = 1 << 16
+
+
+def json_parts(value: Any, level: int = 0) -> Iterator[str]:
+    """Le texte de encode(value), par morceaux : objets des deux premiers niveaux et grands conteneurs decoupes, le
+    reste encode d'un bloc. Le JSON complet d'un rapport (66 Mo pour 12 000 appels) n'est jamais tenu en memoire."""
+    if isinstance(value, dict) and (level < 2 or len(value) > SPLIT_ITEMS) and all(isinstance(k, str) for k in value):
+        yield "{"
+        for index, (key, item) in enumerate(value.items()):
+            yield ("," if index else "") + encode(key) + ":"
+            yield from json_parts(item, level + 1)
+        yield "}"
+    elif isinstance(value, (list, tuple)) and len(value) > SPLIT_ITEMS:
+        yield "["
+        for index, item in enumerate(value):
+            if index:
+                yield ","
+            yield from json_parts(item, level + 1)
+        yield "]"
+    else:
+        yield encode(value)
+
+
+def pack(value: Any) -> bytes:
+    """JSON compresse (rapports, agregats) : un rapport de 3 000 appels tient en quelques centaines de Ko.
+    # ! Compression au fil de l'ecriture : encoder d'un bloc le rapport d'une session de 12 000 appels faisait monter
+    #   l'analyse de 557 a 870 Mo (texte de 66 Mo, ses octets UTF-8, puis la compression)."""
+    packer = zlib.compressobj(6)
+    out: list[bytes] = []
+    pending: list[str] = []
+    size = 0
+    for part in json_parts(value):
+        pending.append(part)
+        size += len(part)
+        if size >= PACK_CHUNK:
+            out.append(packer.compress("".join(pending).encode("utf-8")))
+            pending, size = [], 0
+    out.append(packer.compress("".join(pending).encode("utf-8")))
+    out.append(packer.flush())
+    return b"".join(out)
+
+
+def unpack(blob: bytes | None) -> Any:
+    return json.loads(zlib.decompress(blob)) if blob else None
+
+
+def unpacked_chunks(blob: bytes, size: int = PACK_CHUNK) -> Iterator[bytes]:
+    """Texte JSON d'un blob pack(), par morceaux : memoire constante, sans jamais le decoder."""
+    inflater = zlib.decompressobj()
+    view = memoryview(blob)
+    for start in range(0, len(blob), size):
+        data: Any = view[start:start + size]
+        while data:
+            chunk = inflater.decompress(data, size)    # * sortie bornee : un rapport se compresse environ 10 fois
+            if chunk:
+                yield chunk
+            data = inflater.unconsumed_tail
+    tail = inflater.flush()
+    if tail:
+        yield tail
+
+
+def compress_event(raw: bytes) -> bytes:
+    """Observation lue (deja masquee par la collecte) -> zlib. Fenetre de 4 Ko et memoire reduite : meme taux sur
+    des lignes de quelques Ko, initialisation deux fois plus rapide ; zlib.decompress lit ce format tel quel."""
+    packer = zlib.compressobj(6, zlib.DEFLATED, 12, 5)
+    return packer.compress(raw) + packer.flush()
+
+
+# * Chaines plus courtes que cela partagees entre les observations d'une meme lecture (decode_event, `shared`).
+SHARED_STR = 200
+
+
+def decode_event(blob: bytes, shared: dict[str, str] | None = None) -> dict[str, Any]:
+    """Observation copiee du store : JSON compresse tel qu'il a ete lu (deja masque par la collecte).
+
+    # * Memoire d'une analyse : les champs (jeu fixe) sont partages (sys.intern) et, avec `shared` (un dictionnaire
+    #   par lecture), les valeurs courtes identiques aussi (client, session, dossier, outil, modele...). Les 46 000
+    #   observations d'une session de 12 000 appels passent de 371 a 237 Mo en memoire.
+    """
+    data = json.loads(zlib.decompress(blob))
+    if not isinstance(data, dict):
+        return data
+    if shared is None:
+        return {sys.intern(k): v for k, v in data.items()}
+    return {sys.intern(k): shared.setdefault(v, v) if isinstance(v, str) and len(v) < SHARED_STR else v
+            for k, v in data.items()}
+
+
+def bump_generation(conn: sqlite3.Connection) -> None:
+    """Les resultats publies ont change : les agregats multi-sessions sont a recalculer."""
+    conn.execute("INSERT INTO meta VALUES('analysis_generation','1') "
+                 "ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1")
+
+
+SESSION_TABLES = ("events", "calls", "agents", "requests", "mcp_stats", "findings", "shapes", "session_sections",
+                  "lanes", "token_rows", "finding_details", "reanalysis")
+
+
+def drop_sessions(conn: sqlite3.Connection, sids: list[str]) -> None:
+    """Retire de la base des sessions disparues du store (prune, purge manuelle) et tout ce qui en derive.
+
+    # ? Les conversations du chat (messages.context) gardent le contexte joint a chaque message, y compris des
+    #   extraits de sessions retirees ensuite : ce sont des echanges de l'utilisateur, jamais effaces ici. Les
+    #   contextes prepares sans message expirent seuls (chat.prune_contexts).
+    """
+    if not sids:
+        return
+    keys = [(sid,) for sid in sids]
+    conn.executemany("DELETE FROM outputs WHERE call IN (SELECT id FROM calls WHERE session=?)", keys)
+    for table in SESSION_TABLES:
+        conn.executemany(f"DELETE FROM {table} WHERE session=?", keys)
+    conn.executemany("DELETE FROM sessions WHERE id=?", keys)
+    bump_generation(conn)
+
+
+def request_reanalysis(conn: sqlite3.Connection, sids: list[str], *, now: bool = False) -> None:
+    """Sessions a reanalyser a la demande de l'utilisateur : en attente, et leur compteur de demandes avance (une
+    analyse deja en cours ne l'effacera pas a sa publication). `now` : hors debounce (Recalculer)."""
+    keys = [(sid,) for sid in sids]
+    conn.executemany("INSERT INTO reanalysis(session,seq) VALUES(?,1) ON CONFLICT(session) DO UPDATE SET seq=seq+1",
+                     keys)
+    extra = ",analysed_ns=0,error=NULL,retry_ns=0" if now else ""
+    conn.executemany(f"UPDATE sessions SET analysed_revision=-1{extra} WHERE id=?", keys)
 
 
 def identity(value: str) -> str:
@@ -33,13 +272,49 @@ def within(value: str | Path, root: str | Path) -> bool:
         return False
 
 
-def session_key(client: str, session: str) -> str:
-    return identity(client + "\0" + session)
+def session_key(client: str, skey: str) -> str:
+    """Identifiant console d'une session : (client, dossier de session du store)."""
+    return identity(client + "\0" + skey)
+
+
+def normalize_project(raw: Any, case_insensitive: bool = os.name == "nt") -> tuple[str, str, str] | None:
+    """Dossier de travail -> (cle, chemin affiche, nom). None si la valeur n'est pas un chemin de dossier.
+
+    # * La collecte masque le dossier utilisateur par "~" ; un chemin absolu sous ce dossier est ramene a la meme
+    #   ecriture pour que hooks et imports d'une meme racine tombent dans le meme projet.
+    """
+    if not isinstance(raw, str) or not raw.strip() or raw.startswith(("mcp:", "http:", "https:")):
+        return None
+    text = raw.strip().replace("\\", "/")
+    home = str(Path.home()).replace("\\", "/").rstrip("/")
+    lowered, home_cmp = (text.casefold(), home.casefold()) if case_insensitive else (text, home)
+    if lowered == home_cmp or lowered.startswith(home_cmp + "/"):
+        text = "~" + text[len(home):]
+    while "//" in text[1:]:
+        text = text[0] + text[1:].replace("//", "/")
+    if len(text) > 1 and text.endswith("/") and not text.endswith(":/"):
+        text = text.rstrip("/")
+    if not (text.startswith(("~", "/")) or (len(text) > 1 and text[1] == ":")):
+        return None
+    name = text.rsplit("/", 1)[-1] or text
+    return identity("project\0" + (text.casefold() if case_insensitive else text)), text, name
+
+
+def local_path(display: str | None) -> Path | None:
+    """Chemin affiche ("~/...") -> dossier local existant, sinon None (lecture seule, aucune creation)."""
+    if not display:
+        return None
+    try:
+        path = Path.home() / display[2:] if display.startswith("~/") else Path.home() if display == "~" else Path(display)
+        path = path.resolve()
+        return path if path.is_dir() else None
+    except (OSError, ValueError, RuntimeError):
+        return None
 
 
 @contextmanager
 def console_lock(state: Path):
-    """One owner of the shared reader cursors; automatically released even after a crash."""
+    """Un seul proprietaire des curseurs de lecture ; liberation automatique meme apres un crash."""
     state.mkdir(parents=True, exist_ok=True)
     with (state / "console.lock").open("a+b") as lock:
         if lock.seek(0, os.SEEK_END) == 0:
@@ -65,160 +340,202 @@ def console_lock(state: Path):
                 fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
 
-class Project:
-    def __init__(self, root: str | Path):
-        self.root = Path(root).expanduser().resolve(strict=True)
-        if not self.root.is_dir() or self.root.name == ".agentwatch":
-            raise ValueError("Choisissez un dossier de travail, pas le dossier de donnees .agentwatch.")
-        self.id = identity(canonical(self.root))
-        self.home = self.root / ".agentwatch"
-        self.home.mkdir(exist_ok=True)
-        # Never follow a substituted data directory into another project's storage.
-        if self.home.is_symlink() or self.home.resolve().parent != self.root:
-            raise ValueError(".agentwatch doit etre un dossier local a cette racine.")
-        self.path = self.home / "history.sqlite3"
+def console_lock_held(state: Path) -> bool:
+    """Une console tient-elle ce dossier d'etat (jusqu'a la fin de son arret) ? Essai de prise aussitot rendu ; ne cree
+    rien quand aucune console n'y a jamais tourne."""
+    if not (Path(state) / "console.lock").is_file():
+        return False
+    try:
+        with console_lock(Path(state)):
+            return False
+    except ValueError:
+        return True
+    except OSError:
+        return False
+
+
+class ConsoleDB:
+    """Base globale de la console. Une connexion par operation : sure entre threads, WAL pour les lectures."""
+
+    def __init__(self, state_dir: str | os.PathLike[str]):
+        # * Convention : state_dir = <home>/console ; `home` (le dossier AgentWatch) porte config, cles et retours.
+        self.state_dir = Path(state_dir)
+        self.home = self.state_dir.parent
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.path = self.state_dir / "console.sqlite3"
         if self.path.is_symlink():
-            raise ValueError("Le fichier de donnees ne doit pas etre un lien symbolique.")
-        with self.db() as db:
-            db.executescript("""
-                CREATE TABLE IF NOT EXISTS events (
-                    id INTEGER PRIMARY KEY, client TEXT NOT NULL, event_id TEXT NOT NULL,
-                    session TEXT NOT NULL, at_ns INTEGER NOT NULL, phase TEXT, route TEXT,
-                    data TEXT NOT NULL, UNIQUE(client,event_id));
-                CREATE INDEX IF NOT EXISTS events_session ON events(session,at_ns,id);
-                CREATE INDEX IF NOT EXISTS events_time ON events(at_ns,id);
-                CREATE TABLE IF NOT EXISTS sessions (
-                    id TEXT PRIMARY KEY, client TEXT, native_id TEXT, revision INTEGER DEFAULT 0,
-                    analysed_revision INTEGER DEFAULT -1, first_ns INTEGER, last_ns INTEGER,
-                    event_count INTEGER DEFAULT 0, report TEXT, error TEXT);
-                CREATE INDEX IF NOT EXISTS sessions_time ON sessions(last_ns DESC);
-                CREATE TABLE IF NOT EXISTS calls (
-                    id TEXT PRIMARY KEY, session TEXT NOT NULL, at_ns INTEGER NOT NULL,
-                    end_ns INTEGER, tool TEXT, client TEXT, status TEXT, mcp TEXT, data TEXT);
-                CREATE INDEX IF NOT EXISTS calls_time ON calls(at_ns DESC,id);
-                CREATE INDEX IF NOT EXISTS calls_session ON calls(session,at_ns);
-                CREATE INDEX IF NOT EXISTS calls_mcp ON calls(mcp,at_ns);
-                CREATE TABLE IF NOT EXISTS feedback (
-                    id TEXT PRIMARY KEY, mark TEXT, note TEXT, updated_ns INTEGER);
-                CREATE TABLE IF NOT EXISTS changes (
-                    id INTEGER PRIMARY KEY, path TEXT, at_ns INTEGER, UNIQUE(path,at_ns));
-                CREATE INDEX IF NOT EXISTS changes_time ON changes(at_ns DESC);
-                CREATE TABLE IF NOT EXISTS conversations (
-                    id TEXT PRIMARY KEY, title TEXT, created_ns INTEGER);
-                CREATE TABLE IF NOT EXISTS messages (
-                    id TEXT PRIMARY KEY, conversation TEXT, role TEXT, provider TEXT,
-                    model TEXT, content TEXT DEFAULT '', status TEXT, created_ns INTEGER,
-                    context TEXT, digest TEXT, error TEXT, usage TEXT);
-                CREATE INDEX IF NOT EXISTS messages_conversation ON messages(conversation,created_ns);
-            """)
-        self.ignore_note = self._exclude()
+            raise ValueError("La base de la console ne doit pas etre un lien symbolique.")
+        self.migrate()
 
     @contextmanager
-    def db(self) -> Iterator[sqlite3.Connection]:
-        db = sqlite3.connect(self.path, timeout=15)
-        db.row_factory = sqlite3.Row
+    def connect(self) -> Iterator[sqlite3.Connection]:
+        # ! Transaction d'ecriture ouverte en IMMEDIATE : le verrou est pris d'emblee, en attendant son tour. En mode
+        #   differe, une lecture faite dans la transaction avant la premiere ecriture (executemany vide, SELECT)
+        #   echoue aussitot en "database is locked" quand le lecteur et l'analyse ecrivent en meme temps.
+        conn = sqlite3.connect(self.path, timeout=15, isolation_level="IMMEDIATE")
+        conn.row_factory = sqlite3.Row
         try:
-            db.execute("PRAGMA journal_mode=WAL")
-            db.execute("PRAGMA busy_timeout=15000")
-            with db:
-                yield db
+            conn.execute("PRAGMA busy_timeout=15000")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            with conn:
+                yield conn
         finally:
-            db.close()
+            conn.close()
 
-    def _exclude(self) -> str:
-        try:
-            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            result = subprocess.run(["git", "-C", str(self.root), "rev-parse", "--git-path", "info/exclude"],
-                                    capture_output=True, text=True, timeout=3, creationflags=flags)
-            if result.returncode:
-                return "Dossier sans depot Git."
-            path = Path(result.stdout.strip())
-            if not path.is_absolute():
-                path = self.root / path
-            text = path.read_text(encoding="utf-8") if path.exists() else ""
-            if ".agentwatch/" not in text.splitlines():
-                path.parent.mkdir(parents=True, exist_ok=True)
-                with path.open("a", encoding="utf-8", newline="\n") as fh:
-                    fh.write(("\n" if text and not text.endswith("\n") else "") + ".agentwatch/\n")
-            return "Exclu de Git via info/exclude."
-        except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
-            return f"Exclusion Git a verifier : {type(exc).__name__}"
+    def migrate(self) -> int:
+        with self.connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT)")
+            row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+            current = int(row[0]) if row else 0
+            if current > SCHEMA_VERSION:
+                raise ValueError(f"Base de console en version {current}, plus recente que ce code ({SCHEMA_VERSION}). "
+                                 "Mettez AgentWatch a jour ; la base n'est pas modifiee.")
+            for version, script in MIGRATIONS:
+                if version > current:
+                    # * Schema et numero de version dans la meme transaction : une migration interrompue est rejouee.
+                    conn.executescript(f"BEGIN;{script}INSERT OR REPLACE INTO meta VALUES('schema_version','{version}');"
+                                       "COMMIT;")
+                    current = version
+        return current
+
+    # ------------------------------------------------------------------ meta
+    def meta(self, key: str, default: str | None = None) -> str | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return row[0] if row else default
+
+    def generation(self) -> int:
+        """Compteur incremente a chaque analyse publiee : les agregats en dependent."""
+        return int(self.meta("analysis_generation", "0") or 0)
+
+    def reanalysis_seq(self, sid: str) -> int:
+        """Nombre de reanalyses demandees pour une session (request_reanalysis)."""
+        with self.connect() as conn:
+            row = conn.execute("SELECT seq FROM reanalysis WHERE session=?", (sid,)).fetchone()
+        return row[0] if row else 0
+
+    # ------------------------------------------------------------------ sessions
+    def session_events(self, sid: str, limit: int | None = None) -> tuple[list[dict[str, Any]], int, str]:
+        """(evenements, revision, client), dans l'ordre. Au-dela de `limit` evenements, l'analyse d'une session geante
+        reste bornee : tous les marqueurs (debut de session, releves de tokens, inventaires, tours, compactions) et
+        les evenements d'appel les plus recents (au moins la moitie de `limit`).
+
+        # ! Garder seulement les evenements les plus recents perdait le debut de session et les premiers releves de
+        #   tokens : debut, duree et totaux de la session etaient faux.
+        """
+        with self.connect() as conn:
+            meta = conn.execute("SELECT revision,client,event_count FROM sessions WHERE id=?", (sid,)).fetchone()
+            if not meta:
+                raise KeyError("Session inconnue.")
+            if not limit or (meta["event_count"] or 0) <= limit:
+                rows = conn.execute("SELECT data FROM events WHERE session=? ORDER BY at_ns,id", (sid,)).fetchall()
+            else:
+                phases = ",".join("?" * len(CALL_PHASES))
+                markers = conn.execute(f"SELECT at_ns,id,data FROM events WHERE session=? AND "
+                                       f"COALESCE(phase,'') NOT IN ({phases})", (sid, *CALL_PHASES)).fetchall()
+                room = max(limit - len(markers), limit // 2)
+                calls = conn.execute(f"SELECT at_ns,id,data FROM events WHERE session=? AND phase IN ({phases}) "
+                                     "ORDER BY at_ns DESC,id DESC LIMIT ?", (sid, *CALL_PHASES, room)).fetchall()
+                rows = [(r[2],) for r in sorted([*markers, *calls], key=lambda r: (r[0], r[1]))]
+        shared: dict[str, str] = {}
+        return [decode_event(r[0], shared) for r in rows], meta[0], meta[1]
+
+    def report(self, sid: str, project: str | None = None) -> dict[str, Any]:
+        with self.connect() as conn:
+            row = conn.execute("SELECT report,error,revision,analysed_revision,project FROM sessions WHERE id=?",
+                               (sid,)).fetchone()
+        if not row or (project is not None and row["project"] != project):
+            raise KeyError("Session inconnue.")
+        return {"report": unpack(row["report"]) or {}, "error": row["error"], "revision": row["revision"],
+                "analysed_revision": row["analysed_revision"], "pending": row["revision"] != row["analysed_revision"]}
+
+    def report_blob(self, sid: str, project: str | None = None) -> bytes | None:
+        """Rapport stocke tel quel (JSON compresse), sans le decompresser : telechargement en flux."""
+        with self.connect() as conn:
+            row = conn.execute("SELECT report,project FROM sessions WHERE id=?", (sid,)).fetchone()
+        if not row or (project is not None and row["project"] != project):
+            raise KeyError("Session inconnue.")
+        return row["report"]
+
+    def projects(self) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT project id,MAX(project_path) path,MAX(project_name) name,COUNT(*) sessions,"
+                "COALESCE(SUM(event_count),0) events,COALESCE(SUM(calls),0) calls,COALESCE(SUM(errors),0) failures,"
+                "MAX(last_ns) last_ns,SUM(revision!=analysed_revision) pending_analysis,"
+                "COALESCE(SUM(analysed_revision),0) analysis_revision FROM sessions GROUP BY project "
+                "ORDER BY MAX(last_ns) DESC").fetchall()
+        return [project_row(dict(r)) for r in rows]
+
+    def project(self, key: str) -> Project:
+        with self.connect() as conn:
+            row = conn.execute("SELECT MAX(project_path),MAX(project_name) FROM sessions WHERE project=?",
+                               (key,)).fetchone()
+        if key != NO_PROJECT and (not row or row[0] is None):
+            raise KeyError("Projet inconnu.")
+        return Project(self, key, row[0] if row else None, (row[1] if row else None) or NO_PROJECT_NAME)
+
+
+def project_row(row: dict[str, Any]) -> dict[str, Any]:
+    """Ligne de projet derive, aux noms de champs attendus par l'interface."""
+    if row["id"] == NO_PROJECT:
+        row.update(path=None, name=NO_PROJECT_NAME)
+    row["root"] = row["path"]
+    row["pending_analysis"] = row.get("pending_analysis") or 0
+    return row
+
+
+class Project:
+    """Perimetre d'un projet derive (dossier de travail de ses sessions), adosse a la base globale.
+
+    # * `home` est un dossier propre a la console (<home>/console/projects/<cle>) : etat de la carte, instantanes.
+    #   `root` est le dossier local du projet s'il existe, en lecture seule ; None pour "Sans projet".
+    """
+
+    def __init__(self, store: ConsoleDB, key: str, path: str | None, name: str):
+        self.store, self.id, self.path, self.name = store, key, path, name
+        self.root = local_path(path) if key != NO_PROJECT else None
+        self.home = store.state_dir / "projects" / key
+
+    def db(self):
+        return self.store.connect()
 
     def info(self) -> dict[str, Any]:
         with self.db() as db:
             s = db.execute("SELECT COUNT(*) n,COALESCE(SUM(event_count),0) events,MAX(last_ns) last_ns,"
-                           "COALESCE(SUM(analysed_revision),0) analysis_revision "
-                           "FROM sessions").fetchone()
-            c = db.execute("SELECT COUNT(*) n, SUM(status IN ('error','timeout','denied','failure')) failures,COUNT(DISTINCT mcp) mcp "
-                           "FROM calls").fetchone()
-            pending = db.execute("SELECT COUNT(*) FROM sessions WHERE revision!=analysed_revision").fetchone()[0]
-        return {"id": self.id, "name": self.root.name, "root": str(self.root), "storage": str(self.home),
-                "sessions": s["n"], "events": s["events"], "last_ns": s["last_ns"], "calls": c["n"],
-                "failures": c["failures"] or 0, "mcp_servers": c["mcp"], "pending_analysis": pending,
-                "analysis_revision": s["analysis_revision"], "git": self.ignore_note}
-
-    def append(self, event: dict[str, Any], route: str) -> bool:
-        client = str(event.get("client") or "unknown")
-        native = str(event.get("session_id") or "unknown")
-        sid = session_key(client, native)
-        eid = str(event.get("event_id") or identity(encode(event)))
-        ns = int(event.get("received_time_ns") or 0)
-        with self.db() as db:
-            cur = db.execute("INSERT OR IGNORE INTO events(client,event_id,session,at_ns,phase,route,data) "
-                             "VALUES(?,?,?,?,?,?,?)", (client, eid, sid, ns, event.get("phase"), route, encode(event)))
-            if not cur.rowcount:
-                return False
-            db.execute("INSERT INTO sessions(id,client,native_id,revision,first_ns,last_ns,event_count) "
-                       "VALUES(?,?,?,1,?,?,1) ON CONFLICT(id) DO UPDATE SET revision=revision+1, "
-                       "first_ns=MIN(first_ns,excluded.first_ns),last_ns=MAX(last_ns,excluded.last_ns), "
-                       "event_count=event_count+1", (sid, client, native, ns, ns))
-        return True
-
-    def event_rows(self, sid: str, limit: int | None = None) -> tuple[list[dict[str, Any]], int]:
-        with self.db() as db:
-            meta = db.execute("SELECT revision FROM sessions WHERE id=?", (sid,)).fetchone()
-            if not meta:
-                raise KeyError("Session inconnue.")
-            if limit:
-                rows = list(reversed(db.execute("SELECT data FROM events WHERE session=? ORDER BY at_ns DESC,id DESC LIMIT ?",
-                                               (sid, limit)).fetchall()))
-            else:
-                rows = db.execute("SELECT data FROM events WHERE session=? ORDER BY at_ns,id", (sid,)).fetchall()
-        return [json.loads(row[0]) for row in rows], meta[0]
-
-    def save_analysis(self, sid: str, revision: int, report: dict[str, Any], calls: list[dict[str, Any]]) -> bool:
-        with self.db() as db:
-            current = db.execute("SELECT revision FROM sessions WHERE id=?", (sid,)).fetchone()
-            if not current or current[0] < revision:
-                return False
-            # Publish this revision even when newer observations arrived. The UI explicitly marks it pending,
-            # and the next pass analyses the new revision; a busy session must not starve indefinitely.
-            db.execute("DELETE FROM calls WHERE session=?", (sid,))
-            db.executemany("INSERT INTO calls(id,session,at_ns,end_ns,tool,client,status,mcp,data) "
-                           "VALUES(?,?,?,?,?,?,?,?,?)",
-                           [(c["id"], sid, c.get("start_ns") or c.get("end_ns") or 0, c.get("end_ns"),
-                             c.get("tool_name"), c.get("client"), c.get("status"), c.get("mcp_server"), encode(c))
-                            for c in calls])
-            db.execute("UPDATE sessions SET report=?,analysed_revision=?,error=NULL WHERE id=?",
-                       (encode(report), revision, sid))
-        return True
+                           "COALESCE(SUM(analysed_revision),0) analysis_revision,"
+                           "SUM(revision!=analysed_revision) pending FROM sessions WHERE project=?", (self.id,)).fetchone()
+            c = db.execute("SELECT COUNT(*) n,SUM(status IN ('error','timeout','denied','failure')) failures,"
+                           "COUNT(DISTINCT mcp) mcp FROM calls WHERE project=?", (self.id,)).fetchone()
+        return {"id": self.id, "name": self.name, "root": self.path, "local_root": str(self.root) if self.root else None,
+                "storage": str(self.store.path), "sessions": s["n"], "events": s["events"], "last_ns": s["last_ns"],
+                "calls": c["n"], "failures": c["failures"] or 0, "mcp_servers": c["mcp"],
+                "pending_analysis": s["pending"] or 0, "analysis_revision": s["analysis_revision"]}
 
     def report(self, sid: str) -> dict[str, Any]:
+        return self.store.report(sid, self.id)
+
+    def call(self, cid: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """(appel, observations sources) d'un appel de ce projet ; KeyError s'il appartient a un autre projet."""
         with self.db() as db:
-            row = db.execute("SELECT report,error,revision,analysed_revision FROM sessions WHERE id=?", (sid,)).fetchone()
-        if not row:
-            raise KeyError("Session inconnue.")
-        report = json.loads(row[0]) if row[0] else {}
-        return {"report": report, "error": row[1], "revision": row[2], "analysed_revision": row[3],
-                "pending": row[2] != row[3]}
+            row = db.execute("SELECT data FROM calls WHERE id=? AND project=?", (cid, self.id)).fetchone()
+            if not row:
+                raise KeyError("Appel inconnu dans ce projet.")
+            call = json.loads(row[0])
+            ids = call.get("event_ids") or []
+            rows = db.execute("SELECT data FROM events WHERE session=? AND event_id IN (" + ",".join("?" for _ in ids)
+                              + ")", [call["session"], *ids]).fetchall() if ids else []
+        return call, [decode_event(r[0]) for r in rows]
 
     def conversations(self) -> list[dict[str, Any]]:
         with self.db() as db:
-            return [dict(r) for r in db.execute("SELECT * FROM conversations ORDER BY created_ns DESC LIMIT 100")]
+            return [dict(r) for r in db.execute("SELECT id,title,created_ns FROM conversations WHERE project=? "
+                                                "ORDER BY created_ns DESC LIMIT 100", (self.id,))]
 
     def conversation(self, cid: str) -> list[dict[str, Any]]:
         with self.db() as db:
-            if not db.execute("SELECT 1 FROM conversations WHERE id=?", (cid,)).fetchone():
+            if not db.execute("SELECT 1 FROM conversations WHERE id=? AND project=?", (cid, self.id)).fetchone():
                 raise KeyError("Conversation inconnue dans ce projet.")
             return [dict(r) for r in db.execute("SELECT id,role,provider,model,content,status,created_ns,digest,error,usage "
                                                "FROM messages WHERE conversation=? ORDER BY created_ns,id", (cid,))]
@@ -226,62 +543,5 @@ class Project:
     def new_conversation(self, title: str) -> str:
         cid = uuid.uuid4().hex
         with self.db() as db:
-            db.execute("INSERT INTO conversations VALUES(?,?,?)", (cid, title[:120], time.time_ns()))
+            db.execute("INSERT INTO conversations VALUES(?,?,?,?)", (cid, self.id, title[:120], time.time_ns()))
         return cid
-
-
-class Registry:
-    def __init__(self, state_dir: Path):
-        self.path = state_dir / "projects.json"
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.lock = threading.RLock()
-        self.projects: dict[str, Project] = {}
-        self.unavailable: list[dict[str, str]] = []
-        self.errors: list[str] = []
-        if self.path.exists():
-            try:
-                for entry in json.loads(self.path.read_text("utf-8")):
-                    try:
-                        project = Project(entry["root"])
-                        self.projects[project.id] = project
-                    except (OSError, ValueError) as exc:
-                        self.unavailable.append({"root": entry["root"]})
-                        self.errors.append(f"{entry.get('root')} : {exc}")
-            except (OSError, ValueError, TypeError, KeyError) as exc:
-                self.errors.append(f"Registry illisible : {exc}")
-                raise ValueError("Registry de projets illisible ; conserver le fichier pour diagnostic.") from exc
-
-    def add(self, root: str) -> tuple[Project, bool]:
-        with self.lock:
-            pid = identity(canonical(root))
-            if pid in self.projects:
-                return self.projects[pid], False
-            project = Project(root)
-            remaining = {**self.projects, project.id: project}
-            unavailable = [entry for entry in self.unavailable if canonical(entry["root"]) != canonical(project.root)]
-            temp = self.path.with_suffix(".tmp")
-            temp.write_text(encode([{"root": str(p.root)} for p in remaining.values()] + unavailable), "utf-8")
-            os.replace(temp, self.path)
-            self.projects = remaining
-            self.unavailable = unavailable
-            self.errors = [error for error in self.errors if not error.startswith(str(project.root) + " : ")]
-            return project, True
-
-    def all(self) -> list[Project]:
-        with self.lock:
-            return list(self.projects.values())
-
-    def remove(self, pid: str) -> None:
-        with self.lock:
-            self.get(pid)
-            remaining = {key: p for key, p in self.projects.items() if key != pid}
-            temp = self.path.with_suffix(".tmp")
-            temp.write_text(encode([{"root": str(p.root)} for p in remaining.values()] + self.unavailable), "utf-8")
-            os.replace(temp, self.path)
-            self.projects = remaining
-
-    def get(self, pid: str) -> Project:
-        with self.lock:
-            if pid not in self.projects:
-                raise KeyError("Projet inconnu.")
-            return self.projects[pid]

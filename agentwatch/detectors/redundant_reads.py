@@ -118,10 +118,11 @@ def detect(view: SessionView, cfg: dict[str, Any]) -> list[B.Finding]:
     window_seconds = int(d.get("window_seconds", 900))
     case_insensitive = bool(cfg.get("case_insensitive_paths", False))
     calls = view.calls
+    index = B.CallIndex(calls)
     findings: list[B.Finding] = []
-    findings += _merge_batches(_detect_reads(calls, window_calls, window_seconds, case_insensitive),
+    findings += _merge_batches(_detect_reads(index, window_calls, window_seconds, case_insensitive),
                                {c.key: c for c in calls}, int(d.get("batch_min", 3)))
-    findings += _detect_runs(calls, window_calls, window_seconds)
+    findings += _detect_runs(index, window_calls, window_seconds)
     return findings
 
 
@@ -191,7 +192,8 @@ def _merge_batches(findings: list[B.Finding], by_key: dict[str, Call], batch_min
 
 
 # ---------------------------------------------------------------------------- lectures
-def _detect_reads(calls: list[Call], window_calls: int, window_seconds: int, case_insensitive: bool) -> list[B.Finding]:
+def _detect_reads(index: B.CallIndex, window_calls: int, window_seconds: int, case_insensitive: bool) -> list[B.Finding]:
+    calls = index.calls
     last_by_key: dict[str, Call] = {}
     clusters: dict[str, dict[str, Any]] = {}
     cluster_of: dict[str, str] = {}
@@ -203,7 +205,7 @@ def _detect_reads(calls: list[Call], window_calls: int, window_seconds: int, cas
         last_by_key[key] = cur
         if prev is None or not B.within_window(prev, cur, window_calls, window_seconds):
             continue
-        between = [c for c in calls[prev.seq + 1: cur.seq] if c.agent_key == cur.agent_key]
+        between = [c for c in index.between(prev, cur) if c.agent_key == cur.agent_key]
         verdict = _assess_pair(prev, cur, between, case_insensitive)
         if verdict["verdict"] == "excluded":
             continue
@@ -269,7 +271,7 @@ def _detect_reads(calls: list[Call], window_calls: int, window_seconds: int, cas
         #   ecriture, rien de notable). Un echec juste avant est un motif valable de re-verification.
         triggers: list[dict[str, Any]] = []
         for m in members[1:]:
-            prev_call = next((c for c in reversed(calls[: m.seq]) if c.agent_key == m.agent_key), None)
+            prev_call = next((c for c in reversed(index.before(m)) if c.agent_key == m.agent_key), None)
             if prev_call is None:
                 triggers.append({"seq": m.seq, "preceded_by": None, "kind": "unknown"})
                 continue
@@ -326,7 +328,8 @@ def _detect_reads(calls: list[Call], window_calls: int, window_seconds: int, cas
 
 
 # ---------------------------------------------------------------------------- executions
-def _detect_runs(calls: list[Call], window_calls: int, window_seconds: int) -> list[B.Finding]:
+def _detect_runs(index: B.CallIndex, window_calls: int, window_seconds: int) -> list[B.Finding]:
+    calls = index.calls
     chains: dict[str, list[Call]] = {}
     closed: list[list[Call]] = []
     for c in calls:
@@ -337,7 +340,7 @@ def _detect_runs(calls: list[Call], window_calls: int, window_seconds: int) -> l
         chain = chains.get(key)
         if chain:
             prev = chain[-1]
-            between = [b for b in calls[prev.seq + 1: c.seq] if b.agent_key == c.agent_key]
+            between = [b for b in index.between(prev, c) if b.agent_key == c.agent_key]
             changed = any(b.is_write_like for b in between)
             if changed or prev.status != c.status or not B.within_window(prev, c, window_calls, window_seconds):
                 closed.append(chain)
@@ -354,7 +357,8 @@ def _detect_runs(calls: list[Call], window_calls: int, window_seconds: int) -> l
         first = chain[0]
         fps = [c.content_fingerprint for c in chain]
         same_output = all(fps) and len(set(fps)) == 1
-        unknown_between = any(b.unknown_effect for a, c in zip(chain, chain[1:]) for b in calls[a.seq + 1: c.seq] if b.agent_key == c.agent_key)
+        unknown_between = any(b.unknown_effect for a, c in zip(chain, chain[1:]) for b in index.between(a, c)
+                              if b.agent_key == c.agent_key)
         if same_output and not unknown_between:
             conf, why = B.CONFIDENCE_MEDIUM, f"{len(chain)} lancements avec la meme sortie et le meme statut, sans ecriture ni edition observee entre eux"
         else:

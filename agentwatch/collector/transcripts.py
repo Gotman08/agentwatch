@@ -1,57 +1,82 @@
-"""Lecture facultative des transcripts de Claude Code : usage en tokens par requete et par appel.
+"""Transcripts de Claude Code : sessions completes importees sans hooks (contrats C1 a C6), et lecture de l'usage.
 
-# * Le hook ne recoit aucun compte de tokens ; le transcript JSONL du client en contient un
-#   par requete API (`message.usage`). Lecture a l'analyse seulement, jamais dans le hook, et
-#   seulement sur demande (`agentwatch import-transcripts`) ou si `transcripts.auto_import`
-#   est vrai. Le fichier n'est jamais modifie.
-# ! Seuls des nombres et des identifiants sont extraits (usage, requestId, tool_use_id,
-#   horodatage, modele) : jamais le texte des prompts, des reponses ni des resultats d'outils.
-# * Format observe en direct (Claude Code 2.1.275, voir docs/events.md) : une reponse API est
-#   ecrite en plusieurs lignes `assistant` (un bloc de contenu par ligne) portant le meme
-#   `requestId`. Un bloc de streaming peut avoir un usage provisoire : le bloc terminal
-#   est prioritaire, avec provenance et conflits conserves, jamais par maximum numerique.
-#   Les copies historiques peuvent aussi contenir des compteurs incoherents. Les resultats d'outils
-#   sont des lignes `user` avec des blocs `tool_result` (un par ligne quand les appels sont
-#   paralleles) ; ils sont consommes par la requete `assistant` suivante.
-# * Attribution par appel : part de l'entree NON mise en cache (input + cache_creation) de la
-#   requete qui a consomme le resultat, partagee entre les resultats consommes ensemble, plus
-#   la part de la sortie de la requete qui a emis l'appel. Cette entree non mise en cache
-#   contient aussi ce qui s'est ajoute au contexte au meme moment (rappels systeme, sortie
-#   precedente) : c'est l'entree non mise en cache relevee pour cette requete, pas le poids exact
-#   du seul resultat. Aucune conversion depuis des octets, et aucune donnee de facturation : rien
-#   ici ne dit ce qui a ete « paye ».
+# * Le hook ne recoit aucun compte de tokens et ne voit rien d'une session anterieure a son installation ; le
+#   transcript JSONL que le client ecrit de toute facon contient tout (voir claude_reader). Lecture seule, jamais
+#   dans le hook ; le fichier n'est jamais modifie.
+# * Decouverte : `<projets>/<slug>/<session>.jsonl` (fil principal) et `<slug>/<session>/subagents/**/agent-*.jsonl`
+#   (sous-agents, avec leur `agent-*.meta.json`). Tout chemin passe par `longpath` : 265 transcripts de sous-agents
+#   sur 847 (et 1 fil principal sur 114) atteignent 260 caracteres (releve du 2026-12-07) et etaient ignores en silence.
+# * Import incremental (`import_changed`) : `<home>/import/claude-transcripts.json` (index : signature
+#   taille + date de chaque fichier, octet lu, requete encore ouverte) ; l'etat de lecture de chaque fichier est a
+#   part (`<home>/import/claude-transcripts/`), un passage sans changement ne lit que l'index et la liste des dossiers.
+#   Evenements ecrits en un segment JSONL par session et par passage (`EventStore.write_import_events`).
+# * Session deja suivie par les hooks : rien n'est double (contrat C4) ; s'ajoutent l'usage, l'inventaire du contexte,
+#   les messages, et les appels (ou la moitie d'appel), debuts de session, tours, compactions et sous-agents que les
+#   hooks n'ont pas ecrits (`CR.HookSeen`). Hooks lances en arriere-plan : un debut ou une fin d'appel qu'ils n'ont pas
+#   encore ecrit est retenu `transcripts.hook_grace_s` (30 s) puis ecrit seulement s'ils ne l'ont toujours pas.
+# * Reprise ou bifurcation : l'historique recopie au debut du transcript est marque `inherited_from_parent` et hors des
+#   totaux (contrat C7, `_lineage`).
+# * `parse_transcript`, `attribute_calls`, `totals` : lecture historique de l'usage par requete (inspection,
+#   claude_context, exemples), inchangee.
+# ! Seuls des nombres, des identifiants et des empreintes sont extraits : jamais le texte des invites, des reponses ni
+#   des resultats d'outils.
 """
 
 from __future__ import annotations
 
 import json
-import math
 import os
 import re
+import time
 from pathlib import Path
 from typing import Any
 
 from agentwatch import CLIENT_CLAUDE_CODE
-from agentwatch.collector.privacy import sha256_hex
-from agentwatch.collector.store import EventStore
+from agentwatch.collector import claude_reader as CR
+from agentwatch.collector import privacy as P
+from agentwatch.collector.claude_reader import as_count as _int
+from agentwatch.collector.store import (ORIGIN_HOOKS, SEGMENTS_DIRNAME, SPOOL_DIRNAME, EventStore, atomic_write_json,
+                                        longpath, session_key, shortpath, spool_name_info)
 from agentwatch.core import normalize as N
 from agentwatch.core import schema as S
 from agentwatch.core.correlate import SessionView
 
-SOURCE = "claude-code:transcript"
 METHOD = ("part de l'entree non mise en cache de la requete qui a consomme le resultat (partagee entre les resultats "
           "consommes ensemble) + part de la sortie de la requete qui a emis l'appel ; inclut ce qui s'est ajoute au "
           "contexte au meme moment")
+STATE_DIRNAME, STATE_FILENAME, STATES_DIRNAME = "import", "claude-transcripts.json", "claude-transcripts"
+INDEX_VERSION = 1
+SEGMENT_SUFFIX = "-transcript"
+FLUSH_EVENTS = 20_000                      # * evenements gardes en memoire avant d'ecrire un segment
 _SLUG_RE = re.compile(r"[^A-Za-z0-9]")
 # (cle AgentWatch, cle du transcript)
 _USAGE_KEYS: tuple[tuple[str, str], ...] = (("input_tokens", "input_tokens"), ("cache_creation_tokens", "cache_creation_input_tokens"),
                                             ("cache_read_tokens", "cache_read_input_tokens"), ("output_tokens", "output_tokens"))
 _MAX_WARNINGS = 5
+AGENTS_PER_MARKER = 32                     # * totaux de sous-agents par marqueur de session (~1 Ko chacun, C3)
+SESSION_USAGE_S = 60.0                     # * session active : son total (C3) reecrit au plus toutes les 60 s
+HEAD_SCAN_BYTES = 4 * 1024 * 1024          # * premiere requete d'un transcript cherchee dans ses 4 premiers Mo
+_UUID_RE = re.compile(rb'"uuid"\s*:\s*"([^"\\]{1,80})"')
+_IMPORT_SUFFIXES = (SEGMENT_SUFFIX + ".jsonl", "-rollout.jsonl")
+_HOOK_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
+_HEAD_CACHE: dict[str, tuple[int, str | None]] = {}
+_UUID_CACHE: dict[tuple[tuple[str, int, int], ...], set[str]] = {}
+_INDEX_CACHE: dict[str, tuple[tuple[int, int] | None, dict[str, Any]]] = {}
+_SAVED_AT: dict[str, float] = {}
+_DIRTY: set[str] = set()           # * index modifie en memoire, ecriture differee (`_commit_index`) : `flush_index`
 
 
 def _section(cfg: dict[str, Any], name: str) -> dict[str, Any]:
     v = cfg.get(name)
     return v if isinstance(v, dict) else {}
+
+
+def _setting(cfg: dict[str, Any], name: str, default: float) -> float:
+    try:
+        v = float(_section(cfg, "transcripts").get(name, default))
+    except (TypeError, ValueError):
+        return default
+    return v if v > 0 else default
 
 
 def claude_projects_dir(cfg: dict[str, Any]) -> Path:
@@ -65,35 +90,102 @@ def project_slug(project_dir: str) -> str:
     return _SLUG_RE.sub("-", N._expand_tilde(project_dir))
 
 
+# --------------------------------------------------------------------------- decouverte
+def _entries(path: str) -> list[os.DirEntry[str]]:
+    try:
+        with os.scandir(longpath(path)) as it:
+            return list(it)
+    except OSError:
+        return []
+
+
+def _rel(path: str, root: str) -> str:
+    """Cle relative (separateur '/') d'un chemin construit sous `root` par `scandir`."""
+    # * simple decoupe du prefixe : `relpath` (normcase de chaque composant) coutait ~40 % d'un passage sans
+    #   nouveaute du collecteur continu (un millier de fichiers, toutes les 10 s)
+    prefix = root.rstrip("\\/") + os.sep
+    rel = path[len(prefix):] if path.startswith(prefix) else os.path.relpath(path, root)
+    return rel.replace("\\", "/")
+
+
+def _file_row(e: os.DirEntry[str], root: str, kind: str, session_id: str, agent_id: str | None) -> dict[str, Any] | None:
+    try:
+        st = e.stat()
+    except OSError:
+        return None
+    path = shortpath(e.path)
+    return {"key": _rel(path, root), "path": path, "kind": kind, "session_id": session_id, "agent_id": agent_id,
+            "size": int(st.st_size), "mtime_ns": int(st.st_mtime_ns), "meta_path": None}
+
+
+def _subagent_rows(sdir: str, root: str, session_id: str, out: dict[str, dict[str, Any]]) -> None:
+    """Transcripts `agent-<id>.jsonl` sous `<session>/subagents`, a toute profondeur (workflows/<wf>/...)."""
+    stack = [sdir]
+    while stack:
+        metas: dict[str, str] = {}
+        rows: list[dict[str, Any]] = []
+        for e in _entries(stack.pop()):
+            name = e.name
+            if e.is_dir(follow_symlinks=False):
+                stack.append(shortpath(e.path))
+            elif name.startswith("agent-") and name.endswith(".meta.json"):
+                metas[name[len("agent-"):-len(".meta.json")]] = shortpath(e.path)
+            elif name.startswith("agent-") and name.endswith(".jsonl"):
+                row = _file_row(e, root, "sub", session_id, name[len("agent-"):-len(".jsonl")])
+                if row is not None:
+                    rows.append(row)
+        for row in rows:
+            row["meta_path"] = metas.get(row["agent_id"])
+            out[row["key"]] = row
+
+
+def discover_transcripts(cfg: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Tous les transcripts du dossier des projets : {cle relative: {key, path, kind main|sub, session_id, agent_id,
+    size, mtime_ns, meta_path}}. Liste des dossiers seulement (dates et tailles sans ouvrir de fichier)."""
+    root = os.path.abspath(str(claude_projects_dir(cfg)))
+    out: dict[str, dict[str, Any]] = {}
+    for project in _entries(root):
+        if not project.is_dir():
+            continue
+        for e in _entries(shortpath(project.path)):
+            if e.name.endswith(".jsonl") and e.is_file():
+                row = _file_row(e, root, "main", e.name[:-len(".jsonl")], None)
+                if row is not None:
+                    out[row["key"]] = row
+            elif e.is_dir(follow_symlinks=False):
+                sdir = os.path.join(shortpath(e.path), "subagents")
+                if os.path.isdir(longpath(sdir)):
+                    _subagent_rows(sdir, root, e.name, out)
+    return out
+
+
+def _fs_path(path: str) -> Path:
+    """Chemin utilisable tel quel par `open` : prefixe `\\\\?\\` au-dela de la limite de Windows (MAX_PATH)."""
+    return Path(longpath(path) if len(path) >= 248 else path)
+
+
 def find_transcripts(project_dir: str | None, session_id: str | None, cfg: dict[str, Any],
                      stored_path: str | None = None) -> tuple[Path | None, list[Path]]:
     """(transcript principal, transcripts des sous-agents). Le chemin transmis par le hook
     (`session_meta.transcript_path`, masque par ~) prime ; sinon derivation projet + session."""
-    main: Path | None = None
+    main: str | None = None
     if stored_path:
-        p = Path(N._expand_tilde(N.to_posix(stored_path)))
-        if p.is_file():
+        p = os.path.abspath(N._expand_tilde(N.to_posix(stored_path)))
+        if os.path.isfile(longpath(p)):
             main = p
     if main is None and project_dir and session_id:
-        cand = claude_projects_dir(cfg) / project_slug(project_dir) / f"{session_id}.jsonl"
-        if cand.is_file():
+        cand = os.path.join(os.path.abspath(str(claude_projects_dir(cfg))), project_slug(project_dir), f"{session_id}.jsonl")
+        if os.path.isfile(longpath(cand)):
             main = cand
-    subs: list[Path] = []
-    if main is not None:
-        sdir = main.with_suffix("")
-        if sdir.is_dir():
-            subs = sorted(p for p in sdir.rglob("agent-*.jsonl") if p.is_file())
-    return main, subs
+    if main is None:
+        return None, []
+    rows: dict[str, dict[str, Any]] = {}
+    sdir = os.path.join(main[:-len(".jsonl")] if main.endswith(".jsonl") else main, "subagents")
+    _subagent_rows(sdir, os.path.dirname(main), os.path.basename(main)[:-len(".jsonl")], rows)
+    return _fs_path(main), [_fs_path(r["path"]) for r in sorted(rows.values(), key=lambda r: r["path"])]
 
 
-def _int(v: Any) -> int | None:
-    if isinstance(v, int) and not isinstance(v, bool):
-        return v if v >= 0 else None
-    if isinstance(v, float) and math.isfinite(v) and v >= 0 and v.is_integer():
-        return int(v)
-    return None
-
-
+# --------------------------------------------------------------------------- lecture historique de l'usage
 def _usage_observation(msg: dict[str, Any], lineno: int) -> dict[str, Any]:
     """Conserver uniquement les compteurs et les preuves structurelles de leur statut."""
     usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else {}
@@ -141,14 +233,16 @@ def _arbitrate_usage(req: dict[str, Any]) -> None:
 
 
 def parse_transcript(path: Path, max_bytes: int = 0) -> dict[str, Any]:
-    """Requetes API du transcript : usage, appels emis, resultats consommes. Aucun texte conserve."""
+    """Requetes API du transcript : usage, appels emis, resultats consommes. Aucun texte conserve. `max_bytes` (0 :
+    aucune borne) n'est plus applique par l'import, qui lit en flux un fichier de toute taille."""
     coverage: dict[str, Any] = {"line_types": {}, "ignored_types": {}, "invalid_json_lines": 0,
                                 "non_object_lines": 0, "incomplete_lines": 0, "compaction_lines": [],
                                 "synthetic_assistant_lines": 0}
-    out: dict[str, Any] = {"path": str(path), "requests": [], "agent_id": None, "warnings": [], "lines": 0, "bytes": 0,
+    out: dict[str, Any] = {"path": shortpath(str(path)), "requests": [], "agent_id": None, "warnings": [], "lines": 0, "bytes": 0,
                            "coverage": coverage}
+    fs = longpath(os.path.abspath(str(path)))
     try:
-        out["bytes"] = path.stat().st_size
+        out["bytes"] = os.stat(fs).st_size
     except OSError as exc:
         out["warnings"].append(f"{path.name} : {exc}")
         return out
@@ -160,7 +254,7 @@ def parse_transcript(path: Path, max_bytes: int = 0) -> dict[str, Any]:
     pending: list[str] = []
     lineno = 0
     try:
-        with path.open("r", encoding="utf-8", errors="replace") as fh:
+        with open(fs, "r", encoding="utf-8", errors="replace") as fh:
             for lineno, raw in enumerate(fh, 1):
                 if not raw.endswith("\n"):
                     coverage["incomplete_lines"] += 1
@@ -208,10 +302,10 @@ def parse_transcript(path: Path, max_bytes: int = 0) -> dict[str, Any]:
                     req = requests.get(rid)
                     if req is None:
                         req = {"request_id": rid, "timestamp": o.get("timestamp") if isinstance(o.get("timestamp"), str) else None,
-                                "model": msg.get("model") if isinstance(msg.get("model"), str) else None,
-                                "usage": {k: None for k, _ in _USAGE_KEYS}, "usage_observations": [],
-                                "tool_uses": [], "consumed": [],
-                                "source_lines": [], "first_line": lineno, "last_line": lineno}
+                               "model": msg.get("model") if isinstance(msg.get("model"), str) else None,
+                               "usage": {k: None for k, _ in _USAGE_KEYS}, "usage_observations": [],
+                               "tool_uses": [], "consumed": [],
+                               "source_lines": [], "first_line": lineno, "last_line": lineno}
                         requests[rid] = req
                         order.append(rid)
                     # Une copie historique peut repeter une requete deja connue apres
@@ -238,7 +332,7 @@ def parse_transcript(path: Path, max_bytes: int = 0) -> dict[str, Any]:
 
 
 def attribute_calls(parsed: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """Usage par tool_use_id, selon la methode decrite en tete de module."""
+    """Usage par tool_use_id, selon la methode decrite en tete de module (parts egales, lecture historique)."""
     per: dict[str, dict[str, Any]] = {}
     for req in parsed["requests"]:
         u = req["usage"]
@@ -283,86 +377,813 @@ def totals(parsed: dict[str, Any]) -> dict[str, Any]:
     return t
 
 
-def build_observations(client: str, session_id: str | None, view: SessionView, parsed_main: dict[str, Any],
-                       parsed_subs: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Evenements d'observation (un par appel connu des hooks) + un evenement d'usage de session.
+# --------------------------------------------------------------------------- ce que les hooks ont deja ecrit
+def hook_calls(store: EventStore, session_id: str | None) -> CR.HookSeen | None:
+    """None si la session n'a aucun evenement de hook ; sinon un `CR.HookSeen` : {tool_use_id: {"agent", "start",
+    "end"}} des appels vus par les hooks, plus leurs debuts de session, tours, compactions, sous-agents et la periode
+    couverte (spool et segments qui ne sont pas des imports). Seuls les fichiers nouveaux depuis le dernier appel de ce
+    processus sont lus (un segment n'est jamais reecrit ; un fichier du spool non plus)."""
+    from agentwatch.collector import session_index as SI
+    skey = session_key(session_id)
+    if ORIGIN_HOOKS not in SI.session_summary(store.home_s, CLIENT_CLAUDE_CODE, skey, write=False).get("origins", {}):
+        return None
+    if len(_HOOK_CACHE) > 256:
+        _HOOK_CACHE.clear()          # * collecteur de longue duree : memoire bornee, relecture complete au besoin
+    cache = _HOOK_CACHE.setdefault((os.path.abspath(store.home_s), skey), {"seen": set(), "calls": CR.HookSeen()})
+    seen, calls = cache["seen"], cache["calls"]
+    spool = os.path.join(store.home_s, SPOOL_DIRNAME, CLIENT_CLAUDE_CODE, skey)
+    for e in _entries(spool):
+        name = e.name
+        if name in seen or not name.endswith(".json") or name.startswith("_") or spool_name_info(name)[1] != ORIGIN_HOOKS:
+            continue
+        try:
+            with open(e.path, "rb") as fh:
+                calls.note(json.loads(fh.read()))
+        except (OSError, ValueError):
+            continue
+        seen.add(name)
+    seg_dir = os.path.join(store.home_s, SEGMENTS_DIRNAME, CLIENT_CLAUDE_CODE, skey)
+    for e in _entries(seg_dir):
+        name = e.name
+        if name in seen or not name.startswith("segment-") or not name.endswith(".jsonl") or name.endswith(_IMPORT_SUFFIXES):
+            continue
+        try:
+            with open(e.path, "rb") as fh:
+                for line in fh:
+                    try:
+                        calls.note(json.loads(line))
+                    except ValueError:
+                        continue
+        except OSError:
+            continue
+        seen.add(name)
+    return calls
 
-    # * Un tool_use_id absent des hooks (appel anterieur a l'installation, agent sans hooks)
-    #   n'engendre aucun appel fictif : il est seulement compte dans l'evenement de session.
-    """
-    by_call_id = {c.call_id: c for c in view.calls if c.call_id}
-    events: list[dict[str, Any]] = []
-    matched = unmatched = 0
-    agents: dict[str, Any] = {}
-    for parsed in [parsed_main, *parsed_subs]:
-        per = attribute_calls(parsed)
-        for tid, row in per.items():
-            call = by_call_id.get(tid)
-            if call is None:
-                unmatched += 1
+
+# --------------------------------------------------------------------------- etat de l'import
+def state_path(home: str) -> str:
+    return os.path.join(home, STATE_DIRNAME, STATE_FILENAME)
+
+
+def load_index(home: str) -> dict[str, Any]:
+    try:
+        with open(longpath(state_path(home)), "rb") as fh:
+            obj = json.loads(fh.read())
+    except (OSError, ValueError):
+        return {"v": INDEX_VERSION, "files": {}, "sessions": {}}
+    if not isinstance(obj, dict) or obj.get("v") != INDEX_VERSION:
+        return {"v": INDEX_VERSION, "files": {}, "sessions": {}}
+    obj.setdefault("files", {})
+    obj.setdefault("sessions", {})
+    return obj
+
+
+def save_index(home: str, index: dict[str, Any]) -> None:
+    os.makedirs(longpath(os.path.join(home, STATE_DIRNAME)), exist_ok=True)
+    atomic_write_json(state_path(home), index)
+
+
+def _index_sig(home: str) -> tuple[int, int] | None:
+    try:
+        st = os.stat(longpath(state_path(home)))
+    except OSError:
+        return None
+    return st.st_size, st.st_mtime_ns
+
+
+def _index_for(home: str) -> dict[str, Any]:
+    """Index en memoire tant que le fichier n'a pas change sur disque (un autre processus l'a reecrit : relu)."""
+    sig = _index_sig(home)
+    hit = _INDEX_CACHE.get(home)
+    if hit is not None and hit[0] == sig:
+        return hit[1]
+    index = load_index(home)
+    _INDEX_CACHE[home] = (sig, index)
+    return index
+
+
+def _commit_index(home: str, index: dict[str, Any], cfg: dict[str, Any], out: dict[str, Any], force: bool) -> None:
+    """Ecrit l'index, au plus toutes les `transcripts.index_save_s` secondes pendant un suivi continu (sinon ~1 Mo
+    reecrit a chaque passage de 2 s tant qu'une session est active) ; toujours pour un premier passage du processus,
+    un fichier nouveau ou oublie, un import ponctuel ou un total de session ecrit. L'ecriture differee est faite au
+    passage suivant (meme sans lecture) une fois le delai ecoule, et a l'arret du collecteur (`flush_index`)."""
+    now = time.monotonic()
+    if not force and home in _SAVED_AT and now - _SAVED_AT[home] < _setting(cfg, "index_save_s", 10):
+        _DIRTY.add(home)
+        return
+    try:
+        save_index(home, index)
+    except OSError as exc:
+        out["errors"].append(f"etat de l'import non enregistre : {type(exc).__name__}: {exc}")
+        return
+    _DIRTY.discard(home)
+    _SAVED_AT[home] = now
+    _INDEX_CACHE[home] = (_index_sig(home), index)
+
+
+def flush_index(home: str | None = None) -> None:
+    """Enregistre l'index garde en memoire dont l'ecriture a ete differee (`home`, ou tous) : a appeler avant de rendre
+    le verrou. Ne leve pas. L'ecriture differee ne couvre que les signatures et positions de lecture (un fichier
+    rouvert est relu sans doublon, par identifiant) : un total de session ecrit est enregistre aussitot."""
+    for h in [h for h in list(_DIRTY) if home is None or h == home]:
+        hit = _INDEX_CACHE.get(h)
+        if hit is None:
+            _DIRTY.discard(h)
+            continue
+        try:
+            save_index(h, hit[1])
+        except OSError:
+            continue
+        _DIRTY.discard(h)
+        _SAVED_AT[h] = time.monotonic()
+        _INDEX_CACHE[h] = (_index_sig(h), hit[1])
+
+
+def mark_reimported(home: str, session_id: str) -> None:
+    """Session relue entierement hors du suivi incremental (`import_session`) : ses prochaines lectures incrementales
+    ecartent les identifiants deja ecrits, jusqu'a avoir lu chacun de ses fichiers jusqu'au bout. Sous le verrou du
+    collecteur (aucun autre processus ne reecrit l'index en meme temps)."""
+    index = load_index(home)
+    index["sessions"].setdefault(session_id, {})["dedupe"] = True
+    save_index(home, index)
+    _DIRTY.discard(home)
+    _INDEX_CACHE[home] = (_index_sig(home), index)
+
+
+def _state_file(home: str, key: str) -> str:
+    return os.path.join(home, STATE_DIRNAME, STATES_DIRNAME, P.sha256_hex(key.encode("utf-8"))[:24] + ".json")
+
+
+def _load_state(home: str, key: str) -> dict[str, Any] | None:
+    """Etat de lecture d'un fichier, None s'il manque (relecture complete, identifiants stables : sans doublon utile).
+    # * Il fait foi, meme en avance sur l'index : il n'est ecrit qu'apres le segment de ses evenements (fsync), et
+    #   l'index peut avoir quelques secondes de retard (ecriture espacee, `_commit_index`)."""
+    try:
+        with open(longpath(_state_file(home, key)), "rb") as fh:
+            st = json.loads(fh.read())
+    except (OSError, ValueError):
+        return None
+    return st if isinstance(st, dict) else None
+
+
+def _save_state(home: str, key: str, st: dict[str, Any]) -> None:
+    path = _state_file(home, key)
+    os.makedirs(longpath(os.path.dirname(path)), exist_ok=True)
+    atomic_write_json(path, st, fsync=False)
+
+
+def _read_sidecar(path: str | None) -> dict[str, Any]:
+    """Faits du fichier `agent-<id>.meta.json` : type, profondeur, appel lanceur, modele (jamais la description)."""
+    if not path:
+        return {}
+    try:
+        with open(longpath(path), "rb") as fh:
+            o = json.loads(fh.read())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(o, dict):
+        return {}
+    depth = o.get("spawnDepth")
+    return {"agent_type": CR._str(o.get("agentType")), "spawn_depth": depth if isinstance(depth, int) and not isinstance(depth, bool) else None,
+            "tool_use_id": CR._str(o.get("toolUseId")), "model": CR._str(o.get("model"))}
+
+
+# --------------------------------------------------------------------------- import d'une session
+def _info(row: dict[str, Any], meta: dict[str, Any], spawned: dict[str, str]) -> dict[str, Any]:
+    return {"session_id": row["session_id"], "agent_id": row["agent_id"], "agent_type": meta.get("agent_type"),
+            "spawn_depth": meta.get("spawn_depth"), "parent_tool_use_id": meta.get("tool_use_id"), "rel": row["key"],
+            "path": row["path"], "spawned": spawned}
+
+
+def _agent_entry(row: dict[str, Any], meta: dict[str, Any], summ: dict[str, Any]) -> dict[str, Any]:
+    """Totaux d'un sous-agent (contrat C3), avec les anciennes cles (entree brute) gardees."""
+    return {**summ["raw"], "total_tokens": summ["total_tokens"], "usage_coverage": summ["usage_coverage"],
+            "agent_type": meta.get("agent_type"), "model": summ.get("model") or meta.get("model"),
+            "parent_tool_use_id": meta.get("tool_use_id"), "spawn_depth": meta.get("spawn_depth"),
+            "totals": {k: summ["totals"][k] for k in ("input_tokens", "cached_input_tokens", "cache_write_input_tokens",
+                                                     "output_tokens", "cache_write_5m", "cache_write_1h")},
+            "requests": summ["requests"], "first_ns": summ.get("first_ns"), "last_ns": summ.get("last_ns"),
+            "transcript": row["key"]}
+
+
+def session_usage_events(session_id: str, files: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]],
+                         key: bytes, cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    """Total de la session (contrat C3) : fil principal (usage) et un total par sous-agent (`session_meta.agents`).
+    `files` : [(fichier decouvert, faits du .meta.json, resume du lecteur)].
+
+    # * Sous-agents par paquets de `AGENTS_PER_MARKER` (ordre de leur premiere requete) : le premier paquet sur le
+    #   marqueur du fil principal, les suivants sur des marqueurs de session sans total (`requests` 0, sans
+    #   `usage_coverage`), `agents_part` [rang, nombre]. Un seul marqueur portait tout : au-dela d'environ 295
+    #   sous-agents il depassait `max_event_bytes` (reduit, totaux perdus). Les lecteurs (correlate, tokens, stats)
+    #   prennent deja, pour chaque agent, l'entree qui compte le plus de requetes parmi tous les marqueurs.
+    # * Identifiant = empreinte du contenu de chaque marqueur : un paquet inchange n'est pas reecrit."""
+    from agentwatch.collector.ingest import sanitize_event
+    main = next(((r, s) for r, _m, s in files if r["kind"] == "main"), None)
+    agents = sorted(((r["agent_id"], _agent_entry(r, m, s)) for r, m, s in files if r["kind"] == "sub" and s.get("requests")),
+                    key=lambda kv: (kv[1].get("first_ns") or 0, str(kv[0])))
+    if main is None and not agents:
+        return []
+    chunks = [dict(agents[i:i + AGENTS_PER_MARKER]) for i in range(0, len(agents), AGENTS_PER_MARKER)] or [{}]
+    n = len(chunks)
+    summ = main[1] if main else {"requests": 0, "totals": {}, "total_tokens": None, "observed_tokens": None,
+                                 "usage_coverage": {"requests": 0, "status": "missing"}, "model": None}
+    usage = {"scope": "session", "source": CR.SOURCE, "thread_id": session_id, "agent_id": None, "format": "claude_message",
+             "requests": summ["requests"], **summ["totals"], "reasoning_output_tokens": 0,
+             "total_tokens": summ["total_tokens"], "observed_tokens": summ["observed_tokens"],
+             "usage_coverage": summ["usage_coverage"]}
+    meta: dict[str, Any] = {"transcript": os.path.basename(main[0]["path"]) if main else None,
+                            "subagent_transcripts": len(files) - bool(main), "agents": chunks[0]}
+    if n > 1:
+        meta["agents_part"] = [0, n]
+    if summ.get("copied"):
+        # * Historique recopie d'une session anterieure (reprise, bifurcation) : hors du total ci-dessus (contrat C7).
+        meta["copied_history"] = summ["copied"]
+    # ! Sans requete (session interrompue), la derniere ligne datee ; sans ligne datee, la date du fichier. L'heure de
+    #   l'import ferait passer une vieille session pour la plus recente (liste, `report --latest`, retention).
+    last = max((s.get("last_ns") or s.get("last_line_ns") or 0 for _r, _m, s in files), default=0) or None
+    if last is None:
+        if not summ["requests"] and not agents:
+            return []           # * rien de date ni de compte (resume seul, instantane de fichiers) : pas de session fantome
+        last = max((int(r.get("mtime_ns") or 0) for r, _m, _s in files), default=0) or None
+    out = []
+    for i, chunk in enumerate(chunks):
+        if i == 0:
+            u, m, tag = usage, meta, "session-usage"
+        else:
+            u = {"scope": "session", "source": CR.SOURCE, "thread_id": session_id, "agent_id": None,
+                 "format": "claude_message", "requests": 0}
+            m, tag = {"agents": chunk, "agents_part": [i, n]}, "session-usage-agents"
+        ev = S.empty_event()
+        ev.update({"source": S.SOURCE_IMPORT, "client": CLIENT_CLAUDE_CODE, "session_id": session_id, "phase": S.PHASE_USAGE,
+                   "hook_event_name": "transcript_session_usage", "model": summ.get("model") if i == 0 else None,
+                   "usage": u, "session_meta": m})
+        ev["event_id"] = P.sha256_hex(f"transcript|{session_id}|{tag}|{json.dumps([u, m], sort_keys=True)}".encode("utf-8"))[:32]
+        if last:
+            ev["received_time_ns"], ev["received_time"] = last, S.now_iso(last / 1e9)
+        ev["evidence"]["import_source"] = CR.SOURCE
+        out.append(sanitize_event(ev, key, cfg))
+    return out
+
+
+def _read_one(row: dict[str, Any], info: dict[str, Any], key: bytes, cfg: dict[str, Any], state: dict[str, Any] | None,
+              hooks: CR.HookSeen | None, now_ns: int, max_bytes: int = 0,
+              hold: bool = True) -> tuple[CR.TranscriptReader, dict[str, Any]]:
+    """Un passage du lecteur sur un fichier. `hold` (suivi incremental d'une session avec hooks) : debuts et fins pas
+    encore ecrits par les hooks retenus `transcripts.hook_grace_s` (voir CR.TranscriptReader._held)."""
+    hold_ns = int(_setting(cfg, "hook_grace_s", CR.HOOK_GRACE_NS / 1e9) * 1e9) if hold and hooks is not None else 0
+    reader = CR.TranscriptReader(info, key, cfg, state, hooks, now_ns=now_ns, hold_ns=hold_ns)
+    got = reader.read_new_lines(int(_setting(cfg, "max_line_bytes", CR.MAX_LINE_BYTES)), max_bytes)
+    reader.finish_pass(now_ns, int(_setting(cfg, "request_idle_s", CR.REQUEST_IDLE_NS / 1e9) * 1e9), row.get("mtime_ns"))
+    return reader, got
+
+
+# --------------------------------------------------------------------------- reprise ou bifurcation (contrat C7)
+# * Un transcript repris (`--resume`, `--continue`) ou bifurque recopie a son debut l'historique de la session d'origine,
+#   ligne a ligne (memes uuid et requestId). Ses lignes recopiees sont reconnues par leur uuid, cherche dans les
+#   transcripts principaux du meme dossier de projet qui commencent par la MEME requete et sont nes avant lui.
+def _head_rid(path: str) -> str | None:
+    """Identifiant de la premiere requete d'un transcript (`HEAD_SCAN_BYTES` lus au plus) ; garde en memoire (il ne
+    change plus une fois ecrit), relu seulement si le fichier a change sans en avoir."""
+    try:
+        size = os.path.getsize(longpath(path))
+    except OSError:
+        return None
+    hit = _HEAD_CACHE.get(path)
+    if hit is not None and (hit[1] is not None or hit[0] == size):
+        return hit[1]
+    rid = None
+    try:
+        with open(longpath(path), "rb") as fh:
+            read = 0
+            while rid is None and read < HEAD_SCAN_BYTES:
+                line = fh.readline(CR.MAX_LINE_BYTES + 1)
+                if not line:
+                    break
+                read += len(line)
+                if b'"assistant"' not in line:
+                    continue
+                try:
+                    o = json.loads(line)
+                except ValueError:
+                    continue
+                msg = o.get("message") if isinstance(o, dict) and isinstance(o.get("message"), dict) else None
+                if msg is not None and o.get("type") == "assistant" and msg.get("model") != "<synthetic>":
+                    rid = CR._str(o.get("requestId")) or CR._str(msg.get("id"))
+    except OSError:
+        return None
+    if len(_HEAD_CACHE) > 8192:
+        _HEAD_CACHE.clear()
+    _HEAD_CACHE[path] = (size, rid)
+    return rid
+
+
+def _birth_ns(path: str) -> int | None:
+    """Date de creation du fichier ; ? a defaut (Linux), sa date de modification, approximative."""
+    try:
+        st = os.stat(longpath(path))
+    except OSError:
+        return None
+    born = getattr(st, "st_birthtime_ns", None)
+    if born is None and os.name == "nt":
+        born = st.st_ctime_ns                 # * Windows avant Python 3.12 : date de creation
+    return int(born if born is not None else st.st_mtime_ns)
+
+
+def _uuid_set(paths: list[str]) -> set[str]:
+    """uuid de toutes les lignes des transcripts `paths` (et des objets imbriques : sans effet), en cache tant
+    qu'aucun ne change."""
+    sig: list[tuple[str, int, int]] = []
+    for p in paths:
+        try:
+            st = os.stat(longpath(p))
+        except OSError:
+            continue
+        sig.append((p, int(st.st_size), int(st.st_mtime_ns)))
+    hit = _UUID_CACHE.get(tuple(sig))
+    if hit is not None:
+        return hit
+    out: set[str] = set()
+    for p, _size, _mtime in sig:
+        try:
+            with open(longpath(p), "rb") as fh:
+                for line in iter(lambda: fh.readline(CR.MAX_LINE_BYTES + 1), b""):
+                    out.update(m.decode("utf-8", "replace") for m in _UUID_RE.findall(line))
+        except OSError:
+            continue
+    if len(_UUID_CACHE) >= 8:
+        _UUID_CACHE.clear()
+    _UUID_CACHE[tuple(sig)] = out
+    return out
+
+
+def _needs_lineage(state: dict[str, Any] | None) -> bool:
+    """Le lecteur ne sait pas encore si le debut du fichier est recopie (fichier neuf, aucune requete lue), ou lit encore
+    la copie."""
+    if state is None:
+        return True
+    copy = state.get("copy")
+    return (copy is None and not state.get("first_rid")) or (isinstance(copy, dict) and copy.get("done") is False)
+
+
+def _lineage(row: dict[str, Any], siblings: list[dict[str, Any]], files: dict[str, Any]) -> tuple[set[str] | None, list[str]]:
+    """(uuid des lignes des transcripts dont `row` recopie le debut, leurs sessions) ; (None, []) s'il n'y en a pas.
+    `siblings` : transcripts principaux du meme dossier de projet ; `files` : index (identifiant de premiere requete
+    deja connu)."""
+    def first(r: dict[str, Any]) -> str | None:
+        return (files.get(r["key"]) or {}).get("first_rid") or _head_rid(r["path"])
+    rid = first(row)
+    if not rid:
+        return None, []
+    born = _birth_ns(row["path"])
+    if born is None:
+        return None, []
+    sources = []
+    for r in siblings:
+        if r["key"] == row["key"] or r.get("kind") != "main" or first(r) != rid:
+            continue
+        b = _birth_ns(r["path"])
+        if b is not None and (b, r["key"]) < (born, row["key"]):
+            sources.append(r)
+    if not sources:
+        return None, []
+    return _uuid_set([r["path"] for r in sources]), sorted(str(r["session_id"]) for r in sources)
+
+
+def _with_lineage(info: dict[str, Any], row: dict[str, Any], state: dict[str, Any] | None,
+                  siblings: list[dict[str, Any]] | None, files: dict[str, Any]) -> dict[str, Any]:
+    if row["kind"] == "main" and siblings and _needs_lineage(state):
+        copied, sources = _lineage(row, siblings, files)
+        if copied is not None:
+            info = {**info, "copied_uuids": copied, "copy_from": sources}
+    return info
+
+
+def _note_bad_lines(store: EventStore, row: dict[str, Any], reader: CR.TranscriptReader) -> None:
+    """Premieres lignes au format inattendu d'un fichier : un incident au journal (une fois, pas a chaque passage)."""
+    if reader.new_bad_lines and reader.st["bad_lines"] == reader.new_bad_lines:
+        bad = reader.st.get("bad_line") or {}
+        store.write_diagnostic("transcript_bad_line", {"client": CLIENT_CLAUDE_CODE, "source": CR.SOURCE,
+                                                       "file": os.path.basename(row["path"]), "line": bad.get("line"),
+                                                       "error": bad.get("error"), "count": reader.new_bad_lines})
+
+
+class _Writer:
+    """Evenements d'une session ecrits par lots (un segment par lot), filtres par identifiant deja present."""
+
+    def __init__(self, store: EventStore, session_id: str, existing: set[str] | None = None) -> None:
+        self.store, self.session_id, self.existing = store, session_id, existing
+        self.buf: list[dict[str, Any]] = []
+        self.stats = {"events": 0, "written": 0, "skipped": 0, "reduced": 0, "dropped": 0}
+
+    def add(self, events: list[dict[str, Any]]) -> None:
+        self.stats["events"] += len(events)
+        for ev in events:
+            if self.existing is not None:
+                if ev["event_id"] in self.existing:
+                    self.stats["skipped"] += 1
+                    continue
+                self.existing.add(ev["event_id"])
+            self.buf.append(ev)
+        if len(self.buf) >= FLUSH_EVENTS:
+            self.flush()
+
+    def flush(self) -> None:
+        if not self.buf:
+            return
+        res = self.store.write_import_events(CLIENT_CLAUDE_CODE, self.session_id, self.buf, SEGMENT_SUFFIX)
+        self.buf = []
+        for k in ("written", "reduced", "dropped"):
+            self.stats[k] += res[k]
+
+
+def _imported_ids(store: EventStore, session_id: str) -> set[str] | None:
+    """Identifiants deja ecrits depuis les transcripts d'une session que l'index incremental ne connait pas encore
+    (`import-transcripts --session`, version precedente, arret avant l'enregistrement de l'index). None : aucun segment.
+    # * Sans ce filtre, la premiere lecture incrementale recopiait toute la session : analyse juste (dedoublonnage par
+    #   event_id) mais stockage double et compteurs d'evenements faux."""
+    seg_dir = os.path.join(store.segments_s, CLIENT_CLAUDE_CODE, session_key(session_id))
+    try:
+        with os.scandir(longpath(seg_dir)) as it:
+            names = [e.name for e in it if e.name.startswith("segment-") and e.name.endswith(SEGMENT_SUFFIX + ".jsonl")]
+    except OSError:
+        return None
+    if not names:
+        return None
+    ids: set[str] = set()
+    for name in names:
+        try:
+            with open(longpath(os.path.join(seg_dir, name)), "rb") as fh:
+                for line in fh:
+                    try:
+                        ev = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(ev, dict) and isinstance(ev.get("event_id"), str):
+                        ids.add(ev["event_id"])
+        except OSError:
+            continue
+    return ids
+
+
+def _over(budget: dict[str, Any] | None, out: dict[str, Any]) -> bool:
+    """Passage borne (collecteur continu) : echeance `budget["deadline"]` (horloge `time.monotonic()`) passee, alors
+    qu'un fichier au moins a deja ete ouvert (chaque passage avance)."""
+    deadline = (budget or {}).get("deadline")
+    return deadline is not None and out["files_opened"] > 0 and time.monotonic() >= deadline
+
+
+def _usage_due(sess: dict[str, Any], entries: list[dict[str, Any]], now_ns: int, cfg: dict[str, Any]) -> bool:
+    """Total de session (C3) a reecrire : session au repos (aucune requete ouverte ni evenement retenu), premier
+    total, ou dernier ecrit il y a plus de `transcripts.session_usage_s`. ! Sans cette borne, chaque passage de 2 s
+    d'une session active ajoutait une copie complete du marqueur ; le dernier etat est toujours ecrit au repos."""
+    if not any(e.get("open") or e.get("held_ns") for e in entries):
+        return True
+    if not (sess.get("usage_eids") or sess.get("usage_eid")):
+        return True
+    return now_ns - int(sess.get("usage_ns") or 0) >= int(_setting(cfg, "session_usage_s", SESSION_USAGE_S) * 1e9)
+
+
+def _session_pass(store: EventStore, cfg: dict[str, Any], key: bytes, index: dict[str, Any], session_id: str,
+                  rows: list[dict[str, Any]], todo: set[str], now_ns: int, out: dict[str, Any],
+                  budget: dict[str, Any] | None = None, siblings: dict[str, list[dict[str, Any]]] | None = None) -> None:
+    """Lit les fichiers modifies d'une session (principal d'abord), ecrit ses evenements, puis met l'index a jour.
+    `budget` : {"deadline", "max_bytes"} d'un passage borne ; les fichiers non lus restent a lire (index inchange).
+    `siblings` : {dossier de projet: transcripts principaux} (historique recopie d'une session anterieure)."""
+    home, files = store.home_s, index["files"]
+    max_bytes = int((budget or {}).get("max_bytes") or 0)
+    hooks = hook_calls(store, session_id)
+    metas = {r["key"]: (_read_sidecar(r["meta_path"]) if r["key"] in todo or "meta" not in files.get(r["key"], {})
+                        else files[r["key"]]["meta"]) for r in rows if r["kind"] == "sub"}
+    spawned = {m["tool_use_id"]: r["agent_id"] for r in rows if (m := metas.get(r["key"])) and m.get("tool_use_id")}
+    # * Session jamais vue par l'index, ou relue entierement a part (`import_session`) : ce qui est deja ecrit n'est pas
+    #   reecrit. Le filtre reste actif (`dedupe`) tant qu'un de ses fichiers n'est pas lu jusqu'au bout (tranches,
+    #   fichiers reportes a un passage suivant).
+    sess = index["sessions"].setdefault(session_id, {})
+    known = any(r["key"] in files for r in rows)
+    existing = _imported_ids(store, session_id) if not known or sess.get("dedupe") else None
+    writer = _Writer(store, session_id, existing)
+    updates: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+    pending = sorted((r for r in rows if r["key"] in todo), key=lambda r: (r["kind"] != "main", r["key"]))
+    for i, row in enumerate(pending):
+        if _over(budget, out):
+            out["deferred"] += len(pending) - i
+            break
+        k = row["key"]
+        state = _load_state(home, k)
+        info = _with_lineage(_info(row, metas.get(k, {}), spawned), row, state,
+                             (siblings or {}).get(k.rsplit("/", 1)[0]), files)
+        out["files_opened"] += 1
+        try:
+            reader, got = _read_one(row, info, key, cfg, state, hooks, now_ns, max_bytes)
+        except OSError as exc:
+            out["errors"].append(f"{k} : {type(exc).__name__}: {exc}")
+            continue
+        writer.add(reader.events)
+        _note_bad_lines(store, row, reader)
+        out["bad_lines"] += reader.new_bad_lines
+        # * Un fichier ouvert sans ligne nouvelle (requete a clore, evenement retenu) n'est pas une lecture : sinon le
+        #   collecteur continu ne ralentirait jamais.
+        out["files_read"] += bool(got["lines"])
+        out["lines"] += got["lines"]
+        out["bytes"] += got["bytes"]
+        out["more"] += got["more"]
+        if got["lines"]:
+            out["read_paths"].append(row["path"])
+        # * Signature gardee meme si la derniere ligne est incomplete : relu quand le fichier change, ou pour clore sa
+        #   requete une fois inactif (`_plan`), pas a chaque passage. Seule une lecture bornee (`more`) reste a finir.
+        sig = None if got["more"] else [row["size"], row["mtime_ns"]]
+        updates[k] = (reader.st, {"sig": sig, "session_id": session_id, "agent_id": row["agent_id"], "kind": row["kind"],
+                                  "offset": reader.st["offset"], "open": reader.is_open(), "last_ns": reader.st["last_ns"],
+                                  "held_ns": reader.held_since(), "first_rid": reader.st["first_rid"],
+                                  "meta": metas.get(k, {}), "summary": reader.summary()})
+    entries = [updates[r["key"]][1] if r["key"] in updates else files.get(r["key"], {}) for r in rows]
+    summaries = [(r, metas.get(r["key"], {}), e.get("summary")) for r, e in zip(rows, entries)]
+    old_ids = list(sess.get("usage_eids") or ([sess["usage_eid"]] if sess.get("usage_eid") else []))
+    usage_evs = session_usage_events(session_id, [s for s in summaries if s[2]], key, cfg) if updates else []
+    if usage_evs and not _usage_due(sess, entries, now_ns, cfg):
+        usage_evs = []
+    writer.add([ev for i, ev in enumerate(usage_evs) if i >= len(old_ids) or ev["event_id"] != old_ids[i]])
+    try:
+        writer.flush()
+        store.merge_import_segments(CLIENT_CLAUDE_CODE, session_id, SEGMENT_SUFFIX, int(_setting(cfg, "max_segments", 30)))
+    except OSError as exc:
+        out["errors"].append(f"session {session_id} : ecriture impossible ({type(exc).__name__}: {exc}), relue au prochain passage")
+        return
+    for k, (st, entry) in updates.items():
+        try:
+            _save_state(home, k, st)
+        except OSError as exc:
+            out["errors"].append(f"{k} : etat non enregistre ({type(exc).__name__})")
+            continue
+        files[k] = entry
+    if usage_evs:
+        sess["usage_eids"] = [ev["event_id"] for ev in usage_evs]
+        sess["usage_ns"] = now_ns
+        sess.pop("usage_eid", None)
+        out["usage_written"] = True      # * index a enregistrer sans delai : sinon un redemarrage reecrirait ce total
+    if existing is not None:
+        # * Filtre garde tant qu'un fichier de la session n'est pas lu jusqu'a sa fin ACTUELLE (tranche, fichier
+        #   reporte, fichier qui a grandi depuis sa derniere lecture) ou garde des evenements en attente des hooks :
+        #   ils seraient sinon ecrits une seconde fois au passage suivant.
+        done = all((e := files.get(r["key"]) or {}).get("sig") == [r["size"], r["mtime_ns"]] and e.get("held_ns") is None
+                   for r in rows)
+        if done:
+            sess.pop("dedupe", None)
+        else:
+            sess["dedupe"] = True
+    else:
+        sess.pop("dedupe", None)
+    for name in ("written", "reduced", "dropped"):
+        out[f"events_{name}" if name == "written" else f"{name}_events"] += writer.stats[name]
+    out["open_files"] += sum(1 for _st, e in updates.values() if e["open"])
+
+
+def _plan(found: dict[str, dict[str, Any]], index: dict[str, Any], now_ns: int, idle_ns: int,
+          days: float | None, hold_ns: int = CR.HOOK_GRACE_NS) -> tuple[dict[str, list[dict[str, Any]]], dict[str, set[str]], dict[str, int]]:
+    """(fichiers par session, fichiers a lire par session, compteurs). Un fichier est lu s'il est nouveau, si sa
+    signature a change, si sa derniere requete attend d'etre close (fichier inactif depuis `idle_ns`), ou si un
+    evenement retenu pour les hooks a fini d'attendre (`hold_ns`). `days` ne borne que la premiere decouverte d'une
+    session : une session deja importee est suivie quel que soit son age."""
+    files = index["files"]
+    by_session: dict[str, list[dict[str, Any]]] = {}
+    for row in found.values():
+        by_session.setdefault(row["session_id"], []).append(row)
+    cutoff = time.time_ns() - int(days * 86400e9) if days else None
+    todo: dict[str, set[str]] = {}
+    stats = {"skipped_unchanged": 0, "outside_window": 0}
+    for sid, rows in by_session.items():
+        known = any(r["key"] in files for r in rows)
+        if not known and cutoff is not None and max(r["mtime_ns"] for r in rows) < cutoff:
+            stats["outside_window"] += len(rows)
+            continue
+        for r in rows:
+            e = files.get(r["key"])
+            due = e is not None and ((e.get("open") and now_ns - int(e.get("last_ns") or r["mtime_ns"]) > idle_ns)
+                                     or (e.get("held_ns") is not None and now_ns - int(e["held_ns"]) >= hold_ns))
+            if e is None or e.get("sig") != [r["size"], r["mtime_ns"]] or due:
+                todo.setdefault(sid, set()).add(r["key"])
+            else:
+                stats["skipped_unchanged"] += 1
+    return by_session, todo, stats
+
+
+def _forget_missing(home: str, index: dict[str, Any], found: dict[str, dict[str, Any]], root: str) -> int:
+    """Fichiers disparus (nettoyage du client), absence confirmee par `stat` : leur etat est retire ; leurs evenements
+    importes restent.
+    ! Dossier des projets absent (disque non monte, reglage errone) : rien n'est oublie, sinon tout serait relu."""
+    if not os.path.isdir(longpath(root)):
+        return 0
+    gone = []
+    for k in [k for k in index["files"] if k not in found]:
+        # ! Un dossier illisible un instant (verrou, droits) est liste vide (`_entries`) : seul un fichier dont
+        #   l'absence est constatee est oublie, sinon toute la session serait relue (et ses totaux recomptes).
+        try:
+            os.stat(longpath(os.path.join(root, *k.split("/"))))
+        except FileNotFoundError:
+            gone.append(k)
+        except OSError:
+            pass
+    for k in gone:
+        del index["files"][k]
+        try:
+            os.unlink(longpath(_state_file(home, k)))
+        except OSError:
+            pass
+    return len(gone)
+
+
+LIVE_NS = 600 * 1_000_000_000         # * session modifiee depuis moins de 10 min : en cours
+
+
+def live_first(todo: dict[str, set[str]], by_session: dict[str, list[dict[str, Any]]], files: dict[str, Any],
+               now_ns: int) -> list[str]:
+    """Ordre des sessions d'un passage : d'abord le direct (session deja suivie dont un fichier lu jusqu'au bout a
+    grandi, ou session modifiee depuis moins de 10 min), puis les fichiers a finir (lus par tranches, requete a clore),
+    puis les sessions jamais lues, la plus recente d'abord (rattrapage : l'historique recent apparait en premier). Les
+    sessions sont independantes : l'ordre ne change pas les evenements."""
+    def rank(sid: str) -> tuple[int, int]:
+        newest = max(r["mtime_ns"] for r in by_session[sid])
+        grown = any((files.get(k) or {}).get("sig") for k in todo[sid])
+        known = any(r["key"] in files for r in by_session[sid])
+        return (0 if grown or newest >= now_ns - LIVE_NS else 1 if known else 2), -newest
+    return sorted(todo, key=rank)
+
+
+def import_changed(home: str, cfg: dict[str, Any], days: float | None = None, progress: Any = None,
+                   store: EventStore | None = None, deadline: float | None = None,
+                   max_bytes: int = 0) -> dict[str, Any]:
+    """Passage incremental sur tous les transcripts decouverts : seuls les fichiers nouveaux ou modifies sont ouverts,
+    dans l'ordre `live_first`. Un passage sans changement ne lit que l'index et la liste des dossiers, et ne reecrit rien.
+
+    `progress(etat)` recoit apres chaque session {sessions_done, sessions_total, files_read, events_written}.
+    # * Passage borne (collecteur continu) : passe `deadline` (horloge `time.monotonic()`), aucun nouveau fichier n'est
+    #   commence (`deferred` : fichiers laisses au passage suivant) ; `max_bytes` borne les octets lus par fichier
+    #   (`more` : fichiers a finir, lus par tranches).
+    Resultat : files_checked, files_opened, files_read (fichiers ou une ligne nouvelle a ete lue), skipped_unchanged,
+    outside_window, sessions, lines, bytes, events_written, reduced_events, dropped_events, open_files, forgotten,
+    deferred, more, bad_lines (lignes au format inattendu, sautees), read_paths, errors, duration_ms. Ne leve pas pour
+    un fichier illisible."""
+    t0 = time.perf_counter()
+    store = store or EventStore(home, cfg)
+    home = store.home_s
+    found = discover_transcripts(cfg)
+    index = _index_for(home)
+    known = len(index["files"])
+    now_ns = time.time_ns()
+    idle_ns = int(_setting(cfg, "request_idle_s", CR.REQUEST_IDLE_NS / 1e9) * 1e9)
+    hold_ns = int(_setting(cfg, "hook_grace_s", CR.HOOK_GRACE_NS / 1e9) * 1e9)
+    by_session, todo, plan_stats = _plan(found, index, now_ns, idle_ns, days, hold_ns)
+    out: dict[str, Any] = {"files_checked": len(found), "files_opened": 0, "files_read": 0, **plan_stats,
+                           "sessions": len(todo), "lines": 0, "bytes": 0, "events_written": 0, "reduced_events": 0,
+                           "dropped_events": 0, "open_files": 0,
+                           "forgotten": _forget_missing(home, index, found, os.path.abspath(str(claude_projects_dir(cfg)))),
+                           "deferred": 0, "more": 0, "bad_lines": 0, "read_paths": [], "errors": []}
+    if todo:
+        key = P.ensure_key(home)
+        order = live_first(todo, by_session, index["files"], now_ns)
+        budget = {"deadline": deadline, "max_bytes": max_bytes}
+        siblings: dict[str, list[dict[str, Any]]] = {}
+        for r in found.values():
+            if r["kind"] == "main":
+                siblings.setdefault(r["key"].rsplit("/", 1)[0], []).append(r)
+        last_save = time.perf_counter()
+        for i, sid in enumerate(order, 1):
+            if _over(budget, out):
+                out["deferred"] += sum(len(todo[s]) for s in order[i - 1:])
+                break
+            try:
+                _session_pass(store, cfg, key, index, sid, by_session[sid], todo[sid], now_ns, out, budget, siblings)
+            except Exception as exc:  # noqa: BLE001 - une session illisible ne bloque pas les autres
+                out["errors"].append(f"session {sid} : {type(exc).__name__}: {exc}")
+            if time.perf_counter() - last_save > 30:
+                _commit_index(home, index, cfg, out, force=True)       # * import long : un arret ne fait pas tout relire
+                last_save = time.perf_counter()
+            if progress is not None:
+                progress({"sessions_done": i, "sessions_total": len(order), "files_read": out["files_read"],
+                          "events_written": out["events_written"]})
+    if todo or out["forgotten"]:
+        _record_run(index, out)
+        # * Ecriture differee seulement pour le collecteur continu (`deadline`) ; un import ponctuel enregistre tout
+        #   avant de finir, et un total de session ecrit l'est aussitot (sinon reecrit au redemarrage).
+        _commit_index(home, index, cfg, out, force=bool(out["forgotten"]) or len(index["files"]) != known
+                      or deadline is None or bool(out.pop("usage_written", False)))
+    elif home in _DIRTY:
+        _commit_index(home, index, cfg, out, force=False)     # * session au repos : l'ecriture differee ne traine pas
+    out.pop("usage_written", None)
+    out["duration_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+    return out
+
+
+def _record_run(index: dict[str, Any], out: dict[str, Any]) -> None:
+    """Trace du passage (`doctor`, sante) ; les erreurs passees sont gardees (20 au plus) avec leur date."""
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    index["last_run"] = {"time": now, "files_checked": out["files_checked"], "files_read": out["files_read"],
+                         "lines": out["lines"], "events": out["events_written"], "errors": len(out["errors"])}
+    if out["events_written"]:
+        index["last_import"] = {"time": now, "files": out["files_read"], "events": out["events_written"]}
+    if out["errors"]:
+        index["errors"] = ([{"time": now, "error": e[:300]} for e in out["errors"]] + list(index.get("errors") or []))[:20]
+
+
+# --------------------------------------------------------------------------- import d'une session (commande)
+def _session_rows(cfg: dict[str, Any], view: SessionView) -> list[dict[str, Any]]:
+    """Fichiers d'une session connue du store : chemin du SessionStart des hooks, projet + session, sinon recherche
+    de l'identifiant dans tous les projets."""
+    stored = next((m.meta.get("transcript_path") for m in view.markers if m.phase == S.PHASE_SESSION_START and m.meta.get("transcript_path")), None)
+    main, subs = find_transcripts(view.project_dir, view.session_id, cfg, stored)
+    if main is not None:
+        root = os.path.abspath(str(claude_projects_dir(cfg)))
+        out = []
+        for p, kind in [(main, "main"), *[(s, "sub") for s in subs]]:
+            path = shortpath(str(p))
+            try:
+                st = os.stat(longpath(path))
+            except OSError:
                 continue
-            matched += 1
-            ev = S.empty_event()
-            ev.update({"source": S.SOURCE_IMPORT, "client": client, "session_id": session_id, "call_id": tid,
-                       "agent_id": call.agent_id, "agent_type": call.agent_type, "phase": S.PHASE_OBSERVATION,
-                       "hook_event_name": "transcript_usage", "model": row.get("model"), "event_time": row.get("consumer_timestamp"),
-                       "usage": {"scope": "call", "source": SOURCE, "method": METHOD, "cache_read_tokens": None,
-                                 **{k: row.get(k) for k in ("input_tokens", "output_tokens", "cache_creation_tokens", "uncached_input_tokens",
-                                                            "consumers", "emitters", "consumer_request_id", "emitter_request_id")}}})
-            ev["evidence"]["import_file"] = os.path.basename(parsed["path"])
-            ev["evidence"]["usage_sources"] = {part: {"file": os.path.basename(parsed["path"]), "lines": row.get(f"{part}_source_lines", [])}
-                                               for part in ("emitter", "consumer")}
-            # Versionner l'observation : une relecture corrige aussi les anciennes parts qui confondaient None et 0.
-            ev["event_id"] = sha256_hex(f"transcript-v2|{session_id}|{tid}|{json.dumps(ev['usage'], sort_keys=True)}|"
-                                        f"{json.dumps(ev['evidence']['usage_sources'], sort_keys=True)}".encode("utf-8"))[:32]
-            events.append(ev)
-        if parsed is not parsed_main:
-            agents[parsed["agent_id"] or os.path.basename(parsed["path"])[len("agent-"):-len(".jsonl")]] = totals(parsed)
-    tot = totals(parsed_main)
-    meta = {"transcript": os.path.basename(parsed_main["path"]), "transcript_bytes": parsed_main["bytes"],
-            "calls_matched": matched, "calls_without_hook_events": unmatched, "subagent_transcripts": len(parsed_subs), "agents": agents,
-            "parser_coverage": parsed_main.get("coverage", {})}
-    sev = S.empty_event()
-    sev.update({"source": S.SOURCE_IMPORT, "client": client, "session_id": session_id, "phase": S.PHASE_USAGE,
-                "hook_event_name": "transcript_usage", "model": next((r["model"] for r in parsed_main["requests"] if r["model"]), None),
-                "usage": {"scope": "session", "source": SOURCE, **tot}, "session_meta": meta})
-    sev["event_id"] = sha256_hex(f"transcript-session|{session_id}|{json.dumps(tot, sort_keys=True)}|"
-                                 f"{json.dumps(meta, sort_keys=True)}".encode("utf-8"))[:32]
-    events.append(sev)
-    return events, {"requests": tot["requests"], "total_tokens": tot["total_tokens"], "observed_tokens": tot["observed_tokens"],
-                    "usage_coverage": tot["usage_coverage"], "calls_matched": matched,
-                    "calls_without_hook_events": unmatched, "subagent_transcripts": len(parsed_subs),
-                    "warnings": list(parsed_main["warnings"]) + [w for p in parsed_subs for w in p["warnings"]]}
+            rel = os.path.relpath(path, root).replace("\\", "/") if path.lower().startswith(root.lower()) else os.path.basename(path)
+            name = os.path.basename(path)
+            out.append({"key": rel, "path": path, "kind": kind, "session_id": view.session_id,
+                        "agent_id": name[len("agent-"):-len(".jsonl")] if kind == "sub" else None,
+                        "size": int(st.st_size), "mtime_ns": int(st.st_mtime_ns),
+                        "meta_path": path[:-len(".jsonl")] + ".meta.json" if kind == "sub" else None})
+        return out
+    return [r for r in discover_transcripts(cfg).values() if view.session_id and r["session_id"] == view.session_id]
 
 
 def import_session(store: EventStore, cfg: dict[str, Any], client: str, skey: str, view: SessionView,
                    existing_ids: set[str]) -> dict[str, Any]:
-    """Importe l'usage du transcript d'une session dans le spool (idempotent : identifiants derives du contenu)."""
+    """Importe la session complete depuis ses transcripts (relecture entiere, sans l'etat incremental) ; idempotent :
+    identifiants derives du contenu, un evenement deja present (`existing_ids`) n'est pas reecrit. A appeler sous le
+    verrou du collecteur (`follow.FollowLock`) : la session est marquee pour que le suivi incremental n'en reecrive
+    rien (`mark_reimported`)."""
     summary: dict[str, Any] = {"client": client, "session": skey, "transcript": None, "subagent_transcripts": 0, "requests": 0,
-                               "total_tokens": None, "observed_tokens": None, "usage_coverage": None,
+                               "total_tokens": None, "observed_tokens": None, "usage_coverage": None, "copied": None,
                                "calls_matched": 0, "calls_without_hook_events": 0, "written": 0, "skipped": 0,
                                "warnings": []}
     if client != CLIENT_CLAUDE_CODE:
         summary["warnings"].append("transcripts lus pour claude-code seulement (rollouts Codex non lus)")
         return summary
-    stored = next((m.meta.get("transcript_path") for m in view.markers if m.phase == S.PHASE_SESSION_START and m.meta.get("transcript_path")), None)
-    main, subs = find_transcripts(view.project_dir, view.session_id, cfg, stored)
-    if main is None:
+    rows = _session_rows(cfg, view)
+    main = next((r for r in rows if r["kind"] == "main"), None)
+    if main is None or not view.session_id:
         summary["warnings"].append(f"transcript introuvable (projet {view.project_dir!r}, session {view.session_id!r}, "
                                    f"dossier {claude_projects_dir(cfg)})")
         return summary
-    max_bytes = int(_section(cfg, "transcripts").get("max_bytes", 0) or 0)
-    parsed_main = parse_transcript(main, max_bytes)
-    parsed_subs = [parse_transcript(p, max_bytes) for p in subs]
-    events, info = build_observations(client, view.session_id, view, parsed_main, parsed_subs)
-    for ev in events:
-        if ev["event_id"] in existing_ids:
-            summary["skipped"] += 1
+    key = P.ensure_key(store.home_s)
+    hooks = hook_calls(store, view.session_id)
+    metas = {r["key"]: _read_sidecar(r["meta_path"]) for r in rows if r["kind"] == "sub"}
+    spawned = {m["tool_use_id"]: r["agent_id"] for r in rows if (m := metas.get(r["key"])) and m.get("tool_use_id")}
+    writer = _Writer(store, view.session_id, existing_ids)
+    summaries = []
+    now_ns = time.time_ns()
+    siblings = _main_siblings(main)
+    for row in sorted(rows, key=lambda r: (r["kind"] != "main", r["key"])):
+        info = _with_lineage(_info(row, metas.get(row["key"], {}), spawned), row, None, siblings, {})
+        try:
+            # * Relecture complete sans etat : rien n'est retenu pour les hooks (aucun passage suivant pour l'ecrire).
+            reader, _got = _read_one(row, info, key, cfg, None, hooks, now_ns, hold=False)
+        except OSError as exc:
+            summary["warnings"].append(f"{os.path.basename(row['path'])} : {type(exc).__name__}: {exc}")
             continue
-        store.write_event(ev)
-        existing_ids.add(ev["event_id"])
-        summary["written"] += 1
-    summary.update({"transcript": str(main), **{k: info[k] for k in ("requests", "total_tokens", "observed_tokens", "usage_coverage", "calls_matched",
-                                                                   "calls_without_hook_events", "subagent_transcripts")}})
-    summary["warnings"].extend(info["warnings"])
+        writer.add(reader.events)
+        summaries.append((row, metas.get(row["key"], {}), reader.summary()))
+        summary["calls_matched"] += reader.st["allocations"]          # * appels avec une part d'usage attribuee
+        summary["calls_without_hook_events"] += reader.calls_without_hooks()
+        summary["warnings"].extend(_reader_warnings(row, reader))
+        if row is main:
+            summary.update({k: reader.summary()[k] for k in ("requests", "total_tokens", "observed_tokens", "usage_coverage",
+                                                              "copied")})
+    writer.add(session_usage_events(view.session_id, summaries, key, cfg))
+    try:
+        writer.flush()
+        if writer.stats["written"]:
+            # * Le suivi incremental reprendra a ses propres positions : il doit ecarter ce qui vient d'etre ecrit.
+            mark_reimported(store.home_s, view.session_id)
+    except OSError as exc:
+        summary["warnings"].append(f"ecriture impossible ({type(exc).__name__}: {exc})")
+    summary.update({"transcript": main["path"], "subagent_transcripts": len(rows) - 1, "written": writer.stats["written"],
+                    "skipped": writer.stats["skipped"]})
+    if writer.stats["dropped"]:
+        summary["warnings"].append(f"{writer.stats['dropped']} evenement(s) trop volumineux ecarte(s) (max_event_bytes)")
     return summary
+
+
+def _main_siblings(main: dict[str, Any]) -> list[dict[str, Any]]:
+    """Transcripts principaux du dossier de projet de `main` (reprise ou bifurcation, voir `_lineage`)."""
+    folder = os.path.dirname(main["path"])
+    rows = [{"key": e.name, "path": os.path.join(folder, e.name), "kind": "main", "session_id": e.name[:-len(".jsonl")]}
+            for e in _entries(folder) if e.name.endswith(".jsonl") and e.is_file()]
+    return [r if r["session_id"] != main["session_id"] else {**r, "key": main["key"]} for r in rows]
+
+
+def _reader_warnings(row: dict[str, Any], reader: CR.TranscriptReader) -> list[str]:
+    name, counts, out = os.path.basename(row["path"]), reader.st["counts"], []
+    for label in ("<ligne JSON invalide>", "<ligne JSON non objet>", "<ligne trop longue, ignoree>",
+                  "<ligne au format inattendu, ignoree>"):
+        if counts.get(label):
+            out.append(f"{name} : {counts[label]} {label.strip('<>')}")
+    if reader.st["tail_partial"]:
+        out.append(f"{name} : derniere ligne incomplete ignoree (ecriture en cours possible)")
+    if reader.st["req"] is not None:
+        out.append(f"{name} : derniere requete encore ouverte (fichier actif) : lue au prochain import")
+    return out

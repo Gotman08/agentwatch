@@ -158,12 +158,126 @@ _WRITE_HEADS = {
     "ac", "out-file", "rename-item", "rni", "invoke-webrequest", "iwr", "invoke-restmethod",
     "irm", "start-process", "saps", "clear-content", "clc", "rtk",
 }
+# * Invocations en lecture seule de tetes autrement classees "write" (ou inconnues) : seules les formes listees
+#   ici changent de classe ; toute autre forme garde sa classe (conservateur).
+_KUBECTL_READ_SUBS = {"get", "describe", "logs", "top"}
+_KUBECTL_VALUE_OPTS = {"-n", "--namespace", "--context", "--kubeconfig", "-s", "--server", "--cluster", "--user",
+                       "--token", "--as", "--as-group", "--request-timeout", "-v", "--v"}
+_DOCKER_READ_SUBS = {"ps", "logs", "inspect", "images"}
+_DOCKER_GROUP_READ_SUBS = {"container": {"ls", "list", "ps", "inspect", "logs"}, "image": {"ls", "list", "inspect"},
+                           "compose": {"ps", "logs", "images", "ls"}}
+_DOCKER_VALUE_OPTS = {"-H", "--host", "--context", "-c", "--config", "-l", "--log-level", "-f", "--file", "-p",
+                      "--project-name"}
+_GH_READ_ACTIONS = {"view", "list", "status"}
+_GH_VALUE_OPTS = {"-R", "--repo", "--hostname"}
+_NPM_READ_SUBS = {"view", "info", "show", "v", "ls", "list", "la", "ll"}
+_NPM_VALUE_OPTS = {"--prefix", "-C", "--workspace", "-w", "--registry", "--loglevel"}
+_PIP_READ_SUBS = {"show", "list", "freeze"}
+_PIP_VALUE_OPTS = {"--python", "--log", "--proxy", "--retries", "--timeout", "--cache-dir", "--cert", "--client-cert"}
+# ! curl : methode, corps, formulaire, televersement ou ecriture de fichier = ecriture. Les options courtes se
+#   regroupent (-sSLo) : on lit chaque lettre jusqu'a celle qui prend une valeur.
+_CURL_WRITE_LONG = ("--data", "--json", "--form", "--upload-file", "--output", "--remote-name", "--dump-header",
+                    "--cookie-jar", "--trace", "--libcurl", "--stderr", "--create-dirs", "--output-dir")
+_CURL_WRITE_SHORT = set("dFToOcD")
+_CURL_VALUE_SHORT = set("HuAebmwxKErUyYzCPQtX")
+_SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+_WGET_STDOUT = {"-O-", "-qO-", "--output-document=-"}
+_WGET_OUTPUT_OPTS = {"-O", "-qO", "--output-document"}     # * lecture seulement suivies de `-` (sortie standard)
+
+
+def _positionals(toks: list[str], value_opts: set[str]) -> list[str]:
+    """Mots hors options (et hors valeurs d'options connues) d'une commande, tete exclue."""
+    out: list[str] = []
+    skip = False
+    for tok in toks[1:]:
+        if skip:
+            skip = False
+            continue
+        if tok.startswith("-"):
+            skip = "=" not in tok and tok in value_opts
+            continue
+        out.append(tok)
+    return out
+
+
+def _curl_read_only(toks: list[str]) -> bool:
+    method: str | None = None
+    it = iter(toks[1:])
+    for tok in it:
+        low = tok.lower()
+        if tok.startswith("--"):
+            name = low.split("=", 1)[0]
+            if name.startswith(_CURL_WRITE_LONG):
+                return False
+            if name == "--request":
+                method = tok.split("=", 1)[1] if "=" in tok else next(it, "")
+        elif tok.startswith("-") and len(tok) > 1:
+            for i, letter in enumerate(tok[1:], start=1):
+                if letter in _CURL_WRITE_SHORT:
+                    return False
+                if letter == "X":
+                    method = tok[i + 1:] or next(it, "")
+                    break
+                if letter in _CURL_VALUE_SHORT:
+                    if i == len(tok) - 1:
+                        next(it, None)
+                    break
+    return method is None or method.upper() in _SAFE_METHODS
+
+
+def _wget_read_only(toks: list[str]) -> bool:
+    # ! Sans option, wget ENREGISTRE le document dans un fichier : seules la sortie standard et --spider lisent.
+    opts = toks[1:]
+    if any(t in ("-o", "--output-file", "-P", "--directory-prefix", "--post-data", "--post-file", "--method",
+                 "--body-data", "--body-file") or t.startswith(("--output-file=", "--post-", "--method=", "--body-"))
+           for t in opts):
+        return False
+    if "--spider" in opts:
+        return True
+    return any(t in _WGET_STDOUT or (t in _WGET_OUTPUT_OPTS and nxt == "-") for t, nxt in zip(opts, opts[1:] + [""]))
+
+
+def readonly_invocation(head: str, toks: list[str]) -> bool:
+    """La commande (tete normalisee, mots sans guillemets) est-elle une forme connue en lecture seule ?"""
+    if head == "curl":
+        return _curl_read_only(toks)
+    if head == "wget":
+        return _wget_read_only(toks)
+    if head == "kubectl":
+        words = _positionals(toks, _KUBECTL_VALUE_OPTS)
+        return bool(words) and words[0].lower() in _KUBECTL_READ_SUBS
+    if head == "docker":
+        words = [w.lower() for w in _positionals(toks, _DOCKER_VALUE_OPTS)]
+        if not words:
+            return False
+        if words[0] in _DOCKER_GROUP_READ_SUBS:
+            return len(words) > 1 and words[1] in _DOCKER_GROUP_READ_SUBS[words[0]]
+        return words[0] in _DOCKER_READ_SUBS
+    if head == "gh":
+        words = [w.lower() for w in _positionals(toks, _GH_VALUE_OPTS)]
+        return len(words) >= 2 and words[1] in _GH_READ_ACTIONS
+    if head in ("npm", "pnpm"):
+        words = _positionals(toks, _NPM_VALUE_OPTS)
+        return bool(words) and words[0].lower() in _NPM_READ_SUBS
+    if head in ("pip", "pip3"):
+        words = _positionals(toks, _PIP_VALUE_OPTS)
+        return bool(words) and words[0].lower() in _PIP_READ_SUBS
+    if head == "uv":
+        words = _positionals(toks, _PIP_VALUE_OPTS)
+        return len(words) >= 2 and words[0].lower() == "pip" and words[1].lower() in _PIP_READ_SUBS
+    return False
+
+
+_READONLY_FORM_HEADS = {"curl", "wget", "kubectl", "docker", "gh", "npm", "pnpm", "pip", "pip3", "uv"}
 _RUN_HEADS = {"python", "python3", "py", "node", "deno", "bun", "ruby", "perl", "php", "java",
               "bash", "sh", "zsh", "pwsh", "powershell", "cmd", "xargs", "env", "timeout", "nohup",
               "pytest", "jest", "vitest", "mocha", "tox", "nox", "ctest", "sudo", "doas", "time"}
 _SPLIT_RE = re.compile(r"\s*(?:&&|\|\||;|\||\n)\s*")
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=\S*$")
 _REDIRECT_RE = re.compile(r"(?<![<>\d])>{1,2}(?!&\d)|\d>{1,2}(?!&)")
+# ! Secret masque a l'ingestion (`<secret:0a1b2c3d4e>`, collector/privacy.py) : son `>` n'est pas une redirection. Une
+#   commande stockee, reclassee a l'analyse, passerait sinon pour une ecriture.
+_MASKED_SECRET_RE = re.compile(r"<secret:[0-9a-f]{6,64}>")
 _PATHLIKE_RE = re.compile(r"""(?<![\w@:])(?:~|\.{1,2})?[/\\]?(?:[\w.\-+@]+[/\\])+[\w.\-+@*?]*|[\w.\-+]+\.[A-Za-z0-9]{1,8}(?![\w/\\])""")
 _OPTION_RE = re.compile(r"^-{1,2}[\w\-]*(=.*)?$")
 _TOKEN_RE = re.compile(r'"[^"]*"|\'[^\']*\'|\S+')
@@ -201,6 +315,7 @@ def classify_shell(command: str) -> dict[str, Any]:
     """
     if not command or not isinstance(command, str):
         return {"kind": "unknown", "heads": [], "paths": [], "segments": 0}
+    command = _MASKED_SECRET_RE.sub("SECRET", command)
     segments = [s for s in _SPLIT_RE.split(command.strip()) if s]
     heads: list[str] = []
     paths: list[str] = []
@@ -228,6 +343,8 @@ def classify_shell(command: str) -> dict[str, Any]:
         elif head == "sed":
             kind = "write" if any(t in ("-i", "--in-place") or t.startswith("-i") for t in toks[1:]) else "read"
         elif head in _READ_HEADS:
+            kind = "read"
+        elif head in _READONLY_FORM_HEADS and readonly_invocation(head, toks):
             kind = "read"
         elif head in _WRITE_HEADS:
             kind = "write"

@@ -20,7 +20,10 @@ class TokenCoverageTests(unittest.TestCase):
         self.assertEqual(d["reasons"], {"emitter_link_missing_for_standalone_item": 1, "emitter_counter_absent": 1,
                                       "allocation_missing_despite_linked_counter": 1, "complete_allocation": 1})
         self.assertEqual([c.usage for c in calls], original)
-        self.assertIsNone(d["saving_estimate"])
+        # * Gain ESTIME si ces appels etaient retires (reports.savings) : parts d'entree connues (4 x 10), croissance du
+        #   contexte inconnue (aucun rang de requete consommatrice) : borne basse None, jamais inventee.
+        est = d["saving_estimate"]
+        self.assertEqual((est["kind"], est["uncached_low"], est["uncached_high"]), ("estimate", None, 40))
 
     def test_response_id_from_another_actor_does_not_resolve_emitter(self):
         c = call(0, usage={"source": "codex:rollout", "emitter_request_id": "r", "uncached_input_tokens": 2})

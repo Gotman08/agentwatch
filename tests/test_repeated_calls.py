@@ -220,7 +220,8 @@ class RepeatedCallsTests(unittest.TestCase):
         view = s.view()
         g = self._group(view, "Bash")
         self.assertTrue(g["periodic"])
-        self.assertEqual((g["verdict"], g["kind"]), ("agent", "polling_cadence"))
+        # * Intervalle de ~55 s, au-dela du budget de retard (30 s) : sondage lent (voir tests/test_analysis_correctness.py).
+        self.assertEqual((g["verdict"], g["kind"]), ("agent", "slow_polling"))
         self.assertIn("suivi periodique", g["why"])
         self.assertIn("boucle dans le script", g["suggestion"])
 

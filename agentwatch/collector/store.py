@@ -5,9 +5,10 @@
 #   evite le point faible d'un append JSONL concurrent sous Windows. La commande
 #   `agentwatch compact` fusionne ensuite les fichiers d'une session en un segment
 #   JSONL (lecture plus rapide), toujours par ecriture atomique.
-# * Arborescence : <home>/spool/<client>/<session_key>/<received_ns>-<pid>-<rand>.json
-#                 <home>/segments/<client>/<session_key>/segment-<n>.jsonl
-#                 <home>/diagnostics/<received_ns>-<pid>-<kind>.json
+# * Arborescence : <home>/spool/<client>/<session_key>/<received_ns>-<pid>-<rand>[-<origine>].json
+#                 <home>/segments/<client>/<session_key>/segment-<n>.jsonl (+ _index.json, voir session_index)
+#                 <home>/diagnostics/<received_ns>-<pid>-<kind>.json (+ _dropped.json, compteur de rotation)
+#                 <home>/index/sessions.json (cache des heures d'evenement par session, voir session_index)
 # * Chemin chaud (write_event, write_diagnostic) : os.path uniquement ; pathlib n'est
 #   importe que par les methodes de lecture (cote analyse).
 """
@@ -20,6 +21,7 @@ import re
 import time
 
 from agentwatch.collector.privacy import sha256_hex
+from agentwatch.core.schema import SOURCE_IMPORT, now_iso
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -29,7 +31,21 @@ if TYPE_CHECKING:
 SPOOL_DIRNAME = "spool"
 SEGMENTS_DIRNAME = "segments"
 DIAG_DIRNAME = "diagnostics"
+DIAG_DROPPED_NAME = "_dropped.json"
 _SAFE_SESSION = re.compile(r"[^A-Za-z0-9._\-]")
+
+# * Origine d'un evenement (sante de la collecte, retention). Un hook (ou un rejeu) est date a sa reception ; un
+#   import en temps reel (rollout Codex, transcript Claude) a l'heure de la ligne lue ; tout autre import au moment
+#   de l'import (ORIGIN_IMPORT : ce n'est pas une activite).
+ORIGIN_HOOKS = "hooks"
+ORIGIN_TRANSCRIPTS = "transcripts"
+ORIGIN_ROLLOUTS = "rollouts"
+ORIGIN_IMPORT = "import"
+REAL_TIME_ORIGINS = (ORIGIN_HOOKS, ORIGIN_TRANSCRIPTS, ORIGIN_ROLLOUTS)
+_IMPORT_ORIGINS = {"claude:transcript": ORIGIN_TRANSCRIPTS, "codex:rollout": ORIGIN_ROLLOUTS}
+# * Suffixe du nom d'un fichier du spool selon l'origine (aucun pour un hook : le chemin chaud ne change pas).
+_SPOOL_TAGS = {ORIGIN_TRANSCRIPTS: "t", ORIGIN_ROLLOUTS: "r", ORIGIN_IMPORT: "i"}
+_TAG_ORIGINS = {tag: origin for origin, tag in _SPOOL_TAGS.items()}
 
 
 class StoreError(Exception):
@@ -63,8 +79,34 @@ def session_key(session_id: str | None) -> str:
     return safe
 
 
-def atomic_write_bytes(path: str | os.PathLike[str], data: bytes) -> None:
-    """Ecrit `data` dans `path` via un fichier temporaire + os.replace (atomique par volume)."""
+def event_origin(event: dict[str, Any]) -> str:
+    """hooks | transcripts | rollouts | import (import date du moment de l'import)."""
+    if event.get("source") != SOURCE_IMPORT:
+        return ORIGIN_HOOKS
+    evidence = event.get("evidence")
+    return _IMPORT_ORIGINS.get(evidence.get("import_source") if isinstance(evidence, dict) else None, ORIGIN_IMPORT)
+
+
+def spool_name(event: dict[str, Any], ns: int) -> str:
+    """<heure 20 chiffres>-<pid>-<alea>[-<origine>].json : l'heure et l'origine se lisent sans ouvrir le fichier."""
+    tag = _SPOOL_TAGS.get(event_origin(event))
+    return f"{ns:020d}-{os.getpid()}-{os.urandom(3).hex()}" + (f"-{tag}" if tag else "") + ".json"
+
+
+def spool_name_info(name: str) -> tuple[int | None, str]:
+    """(heure, origine) d'un fichier du spool d'apres son nom ; heure None si le nom ne suit pas le format."""
+    head = name[:20]
+    if len(name) < 26 or not head.isdigit() or name[20:21] != "-":
+        return None, ORIGIN_HOOKS
+    parts = name[:-5].split("-")
+    return int(head), (_TAG_ORIGINS.get(parts[3], ORIGIN_HOOKS) if len(parts) == 4 else ORIGIN_HOOKS)
+
+
+def atomic_write_bytes(path: str | os.PathLike[str], data: bytes, fsync: bool = True) -> None:
+    """Ecrit `data` dans `path` via un fichier temporaire + os.replace (atomique par volume).
+
+    # * `fsync=False` : etat recalculable (curseurs d'import) ; l'atomicite reste, seule la durabilite immediate
+    #   est abandonnee (un etat perdu fait relire des lignes, dedoublonnees par event_id)."""
     path_s = longpath(os.fspath(path))
     tmp = path_s + f".tmp-{os.getpid()}-{os.urandom(3).hex()}"
     # ! O_BINARY : sous Windows, un descripteur ouvert sans ce drapeau est en mode texte
@@ -75,7 +117,8 @@ def atomic_write_bytes(path: str | os.PathLike[str], data: bytes) -> None:
             fh.write(data)
             fh.flush()
             try:
-                os.fsync(fh.fileno())
+                if fsync:
+                    os.fsync(fh.fileno())
             except OSError:
                 pass  # ? fsync indisponible sur certains volumes : on garde l'ecriture
         # ? Sous Windows, un antivirus peut tenir le fichier tout juste ecrit quelques
@@ -96,8 +139,51 @@ def atomic_write_bytes(path: str | os.PathLike[str], data: bytes) -> None:
         raise
 
 
-def atomic_write_json(path: str | os.PathLike[str], obj: Any) -> None:
-    atomic_write_bytes(path, json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+def atomic_write_json(path: str | os.PathLike[str], obj: Any, fsync: bool = True) -> None:
+    atomic_write_bytes(path, json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), fsync)
+
+
+_REDUCED = "event too large"
+MERGE_BIG_SEGMENT_BYTES = 8 * 1024 * 1024    # * segment deja gros : laisse tel quel par une fusion (cout borne)
+
+
+def _encoded(ev: dict[str, Any]) -> bytes:
+    return json.dumps(ev, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def reduce_event(ev: dict[str, Any], limit: int) -> bytes | None:
+    """Version reduite d'un evenement trop gros (memes champs que la reduction du hook, puis metadonnees) ; None si
+    elle depasse encore `limit`. Les identifiants, l'heure et l'origine (`evidence.import_source`) restent."""
+    ev["params"] = {"_dropped": _REDUCED}
+    ev["result_paths"] = None
+    ev["error_summary"] = None
+    ev["warnings"] = list(ev.get("warnings") or [])[:5] + [f"store: {_REDUCED} (> {limit} octets)"]
+    data = _encoded(ev)
+    if len(data) <= limit:
+        return data
+    evidence = ev.get("evidence") if isinstance(ev.get("evidence"), dict) else {}
+    ev["evidence"] = {k: evidence[k] for k in ("import_source", "source") if k in evidence}
+    if ev.get("session_meta") is not None:
+        ev["session_meta"] = {"_dropped": _REDUCED}
+    data = _encoded(ev)
+    return data if len(data) <= limit else None
+
+
+def _read_dropped(path: str) -> int:
+    try:
+        with open(longpath(path), "rb") as fh:
+            n = json.loads(fh.read()).get("dropped")
+    except (OSError, ValueError, AttributeError):
+        return 0
+    return n if isinstance(n, int) and n > 0 else 0
+
+
+def prune_lines(rows: list[dict[str, Any]], days: int, dry_run: bool) -> list[str]:
+    """Compte rendu de `prune` (CLI) : une ligne de bilan puis une ligne par session, la plus ancienne d'abord."""
+    verb = "a supprimer (dry-run : rien n'est supprime)" if dry_run else "supprimee(s)"
+    head = f"retention {days} jours, d'apres l'heure du dernier evenement : {len(rows)} session(s) {verb}"
+    return [head] + [f"  {r['client']}/{r['session']} : dernier evenement {r['last_event_iso']}"
+                     for r in sorted(rows, key=lambda r: r["last_event_iso"])]
 
 
 class EventStore:
@@ -151,7 +237,7 @@ class EventStore:
             if count >= max_events:
                 raise StoreError(f"quota atteint : {count} evenements dans {os.path.basename(sdir)}")
         ns = event.get("received_time_ns") or time.time_ns()
-        name = f"{ns:020d}-{os.getpid()}-{os.urandom(3).hex()}.json"
+        name = spool_name(event, ns)
         data = json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         max_bytes = int(self.config.get("max_event_bytes", 0) or 0)
         if max_bytes and len(data) > max_bytes:
@@ -161,13 +247,16 @@ class EventStore:
         return shortpath(path)
 
     def write_diagnostic(self, kind: str, detail: dict[str, Any]) -> str | None:
-        """Journal d'incidents borne. Ne leve jamais (dernier recours du hook)."""
+        """Journal d'incidents borne par `max_diagnostics_files` : au-dela, les plus anciens sont supprimes et comptes
+        (rotation, voir diagnostics_dropped). Ne leve jamais (dernier recours du hook)."""
         try:
             diag_dir = longpath(self.diagnostics_s)
             os.makedirs(diag_dir, exist_ok=True)
-            limit = int(self.config.get("max_diagnostics_files", 1000) or 1000)
-            if sum(1 for _ in os.scandir(diag_dir)) >= limit:
-                return None
+            limit = max(1, int(self.config.get("max_diagnostics_files", 1000) or 1000))
+            with os.scandir(diag_dir) as entries:
+                names = [e.name for e in entries if e.name.endswith(".json") and not e.name.startswith("_")]
+            if len(names) >= limit:
+                self._rotate_diagnostics(diag_dir, names, limit)
             ns = time.time_ns()
             path = os.path.join(diag_dir, f"{ns:020d}-{os.getpid()}-{kind}.json")
             payload = {"time_ns": ns, "kind": kind, **detail}
@@ -175,6 +264,117 @@ class EventStore:
             return shortpath(path)
         except Exception:  # noqa: BLE001 - ! jamais d'exception depuis un hook
             return None
+
+    def _rotate_diagnostics(self, diag_dir: str, names: list[str], limit: int) -> None:
+        """Supprime les incidents les plus anciens (un dixieme de la borne en plus, pour ne pas tourner a chaque
+        incident) et ajoute leur nombre au compteur. ? Deux rotations simultanees peuvent perdre un increment."""
+        excess = len(names) - limit + 1 + limit // 10
+        dropped = 0
+        for name in sorted(names)[:excess]:     # * nom = heure de l'incident : les plus anciens d'abord
+            try:
+                os.unlink(os.path.join(diag_dir, name))
+                dropped += 1
+            except OSError:
+                pass
+        if dropped:
+            path = os.path.join(diag_dir, DIAG_DROPPED_NAME)
+            atomic_write_json(path, {"dropped": _read_dropped(path) + dropped, "last_ns": time.time_ns()})
+
+    def diagnostics_dropped(self) -> int:
+        """Nombre d'incidents supprimes par la rotation du journal depuis sa creation."""
+        return _read_dropped(os.path.join(self.diagnostics_s, DIAG_DROPPED_NAME))
+
+    def write_import_events(self, client: str, session_id: str | None, events: list[dict[str, Any]],
+                            suffix: str) -> dict[str, Any]:
+        """Lot d'evenements importes (rollouts, transcripts) -> UN segment de la session, dans les bornes du store.
+
+        # * `max_event_bytes` : un evenement trop gros est reduit comme dans le hook (params, chemins, erreur, puis
+        #   preuves et metadonnees), sinon ecarte et compte dans un diagnostic. Jamais de StoreError : un import ne
+        #   s'arrete pas sur un evenement.
+        # * `max_session_events` borne le spool (un fichier par evenement), pas les segments : non applique ici.
+        Rend {"path", "written", "reduced", "dropped"}."""
+        from agentwatch.collector import session_index as SI
+        out: dict[str, Any] = {"path": None, "written": 0, "reduced": 0, "dropped": 0}
+        if not events:
+            return out
+        limit = int(self.config.get("max_event_bytes", 0) or 0)
+        lines: list[bytes] = []
+        kept: list[dict[str, Any]] = []
+        for ev in events:
+            data = _encoded(ev)
+            if limit and len(data) > limit:
+                data = reduce_event(ev, limit)
+                if data is None:
+                    out["dropped"] += 1
+                    continue
+                out["reduced"] += 1
+            lines.append(data + b"\n")
+            kept.append(ev)
+        if out["dropped"]:
+            self.write_diagnostic("drop", {"client": client, "session_id": session_id, "reason": f"{_REDUCED} (import)",
+                                           "count": out["dropped"]})
+        if not lines:
+            return out
+        seg_dir = os.path.join(self.segments_s, client, session_key(session_id))
+        os.makedirs(longpath(seg_dir), exist_ok=True)
+        name = f"segment-{time.time_ns():020d}-{os.getpid()}{suffix}.jsonl"
+        data = b"".join(lines)
+        atomic_write_bytes(os.path.join(seg_dir, name), data)
+        SI.record_segment(seg_dir, name, len(data), SI.summarize(kept))
+        out["path"], out["written"] = os.path.join(seg_dir, name), len(kept)
+        return out
+
+    def merge_import_segments(self, client: str, session_id: str | None, suffix: str, max_segments: int = 30,
+                              big_bytes: int = MERGE_BIG_SEGMENT_BYTES) -> int:
+        """Fusionne les segments d'import `*<suffix>.jsonl` d'une session au-dela de `max_segments` (un suivi en cree
+        un par passage). Rend le nombre de segments fusionnes.
+
+        # * Seuls les segments de moins de `big_bytes` sont fusionnes tant qu'il y en a au moins deux : une session
+        #   suivie des heures ne reecrit pas tout son historique a chaque fusion. Sinon, tous.
+        # * Ecriture atomique du segment fusionne, dedoublonne par event_id, puis suppression des anciens.
+        """
+        from agentwatch.collector import session_index as SI
+        seg_dir = os.path.join(self.segments_s, client, session_key(session_id))
+        try:
+            with os.scandir(longpath(seg_dir)) as it:
+                sizes = {e.name: e.stat().st_size for e in it if e.name.startswith("segment-") and e.name.endswith(suffix + ".jsonl")}
+        except OSError:
+            return 0
+        if len(sizes) <= max_segments:
+            return 0
+        small = sorted(n for n, s in sizes.items() if s < big_bytes)
+        names = small if len(small) >= 2 else sorted(sizes)
+        seen: set[str] = set()
+        lines: list[bytes] = []
+        times = SI.empty()
+        for n in names:
+            try:
+                with open(longpath(os.path.join(seg_dir, n)), "rb") as fh:
+                    for line in fh:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            ev = json.loads(line)
+                        except ValueError:
+                            continue
+                        if not isinstance(ev, dict) or ev.get("event_id") in seen:
+                            continue
+                        seen.add(ev.get("event_id"))
+                        lines.append(line)
+                        SI.add(times, ev.get("received_time_ns"), event_origin(ev))
+            except OSError:
+                return 0    # ? segment illisible : on ne fusionne pas plutot que de perdre des evenements
+        name = f"segment-{time.time_ns():020d}-{os.getpid()}{suffix}.jsonl"
+        data = b"\n".join(lines) + b"\n"
+        atomic_write_bytes(os.path.join(seg_dir, name), data)
+        for n in names:
+            try:
+                os.unlink(longpath(os.path.join(seg_dir, n)))
+            except OSError:
+                pass
+        SI.record_segment(seg_dir, name, len(data), times)
+        return len(names)
 
     # ------------------------------------------------------------------ lecture (analyse)
     def iter_sessions(self) -> Iterator[tuple[str, str, Path]]:
@@ -247,8 +447,10 @@ class EventStore:
         #   au lieu de s'ecraser ; un evenement present dans les deux est dedoublonne a l'analyse
         #   par son event_id.
         seg_path = seg_dir / f"segment-{time.time_ns():020d}-{os.getpid()}.jsonl"
+        from agentwatch.collector import session_index as SI
         lines: list[bytes] = []
         kept: list[Path] = []
+        times = SI.empty()
         for f in files:
             try:
                 obj = json.loads(f.read_text(encoding="utf-8"))
@@ -256,9 +458,13 @@ class EventStore:
                 continue  # ? fichier illisible : on le laisse en place pour diagnostic
             lines.append(json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
             kept.append(f)
+            if isinstance(obj, dict):
+                SI.add(times, obj.get("received_time_ns"), event_origin(obj))
         if not lines:
             return 0
-        atomic_write_bytes(seg_path, b"\n".join(lines) + b"\n")
+        data = b"\n".join(lines) + b"\n"
+        atomic_write_bytes(seg_path, data)
+        SI.record_segment(str(seg_dir), seg_path.name, len(data), times)
         # * Les originaux ne sont supprimes qu'apres l'ecriture atomique du segment.
         removed = 0
         for f in kept:
@@ -287,60 +493,58 @@ class EventStore:
             return self.compact_session(client, skey)
         return 0
 
-    def prune(self, retention_days: int, now: float | None = None) -> list[str]:
-        """Supprime les sessions dont le dernier evenement est plus ancien que la retention."""
-        now = now or time.time()
+    def prune(self, retention_days: int, now: float | None = None, dry_run: bool = False) -> list[dict[str, Any]]:
+        """Supprime les sessions dont l'evenement le plus recent (heure d'evenement, jamais la date des fichiers) est
+        plus ancien que la retention. `dry_run` : rien n'est supprime, la liste est la meme. Une session sans aucune
+        heure, ou dont un fichier est illisible (evenement le plus recent incertain), est gardee.
+        Retourne [{client, session, last_event_iso}] des sessions supprimees (ou qui le seraient)."""
+        from agentwatch.collector import session_index as SI
+        now = time.time() if now is None else now
         cutoff_ns = int((now - retention_days * 86400) * 1e9)
-        removed: list[str] = []
+        removed: list[dict[str, Any]] = []
         for client, skey, _ in list(self.iter_sessions()):
-            latest = 0
-            for root in (self.spool, self.segments):
-                d = root / client / skey
-                if not d.is_dir():
-                    continue
-                for f in d.iterdir():
-                    try:
-                        latest = max(latest, int(f.stat().st_mtime * 1e9))
-                    except OSError:
-                        pass
-            if latest and latest < cutoff_ns:
-                for root in (self.spool, self.segments):
-                    d = root / client / skey
-                    if d.is_dir():
-                        for f in list(d.iterdir()):
-                            try:
-                                f.unlink()
-                            except OSError:
-                                pass
-                        try:
-                            d.rmdir()
-                        except OSError:
-                            pass
-                removed.append(f"{client}/{skey}")
+            summary = SI.session_summary(self.home_s, client, skey)
+            last = SI.newest_ns(summary)
+            if not summary["complete"] or last is None or last >= cutoff_ns:
+                continue
+            if not dry_run:
+                self._remove_session(client, skey)
+            removed.append({"client": client, "session": skey, "last_event_iso": now_iso(last / 1e9)})
         return removed
 
+    def _remove_session(self, client: str, skey: str) -> None:
+        import shutil
+        for root in (self.spool_s, self.segments_s):
+            d = longpath(os.path.join(root, client, skey))
+            if os.path.isdir(d):
+                shutil.rmtree(d, ignore_errors=True)
+
     def stats(self) -> dict[str, Any]:
-        """Statistiques descriptives du stockage (pour doctor)."""
-        out: dict[str, Any] = {"sessions": 0, "spool_files": 0, "segment_files": 0, "bytes": 0, "diagnostics": 0}
+        """Statistiques descriptives du stockage (pour doctor). Les fichiers de service (`_index.json`, compteur de
+        rotation) comptent dans les octets, pas parmi les evenements, segments ou incidents."""
+        out: dict[str, Any] = {"sessions": 0, "spool_files": 0, "segment_files": 0, "bytes": 0, "diagnostics": 0,
+                               "diagnostics_dropped": self.diagnostics_dropped()}
         out["sessions"] = sum(1 for _ in self.iter_sessions())
-        for root, field in ((self.spool, "spool_files"), (self.segments, "segment_files")):
+        for root, field, ext in ((self.spool, "spool_files", ".json"), (self.segments, "segment_files", ".jsonl")):
             if root.is_dir():
                 for f in root.rglob("*"):
                     if f.is_file():
-                        out[field] += 1
+                        out[field] += 1 if f.name.endswith(ext) and not f.name.startswith("_") else 0
                         try:
                             out["bytes"] += f.stat().st_size
                         except OSError:
                             pass
-        if self.diagnostics.is_dir():
-            out["diagnostics"] = sum(1 for _ in self.diagnostics.iterdir())
+        out["diagnostics"] = len(self._diagnostic_files())
         return out
+
+    def _diagnostic_files(self) -> list[Path]:
+        if not self.diagnostics.is_dir():
+            return []
+        return [f for f in self.diagnostics.iterdir() if f.name.endswith(".json") and not f.name.startswith("_")]
 
     def read_diagnostics(self, limit: int = 200) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
-        if not self.diagnostics.is_dir():
-            return items
-        for f in sorted(self.diagnostics.iterdir(), reverse=True)[:limit]:
+        for f in sorted(self._diagnostic_files(), reverse=True)[:limit]:
             try:
                 items.append(json.loads(f.read_text(encoding="utf-8")))
             except (OSError, ValueError):

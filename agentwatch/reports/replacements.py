@@ -14,6 +14,7 @@ from typing import Any, Iterable
 from agentwatch.core.correlate import Call, SessionView
 from agentwatch.detectors.base import Finding, cost_tokens, emitter, observed_cost
 from agentwatch.reports.observed_graph import before, build_observed_graph, check_removal, reference
+from agentwatch.reports.savings import estimate_scenario, range_text
 
 ESTABLISHED = "established"
 REFUTED = "refuted"
@@ -23,7 +24,7 @@ STRATEGY_LABELS = {"retain": "Conserver le travail", "reuse": "Reutiliser un res
                    "batch": "Regrouper les acquisitions", "cadence": "Modifier la cadence",
                    "wait": "Attendre un etat terminal", "structured": "Capacite structuree",
                    "guidance": "Skill ou regle de projet"}
-_READ_OPS = {"read", "search", "list", "vcs_read"}
+_READ_OPS = {"read", "search", "list", "vcs_read", "read_multi"}
 _PROTECTED_OPS = {"run_tests", "build", "run_script", "edit", "write", "agent"}
 _FACT_LABELS = {
     "complete_call_scope": "perimetre complet",
@@ -167,8 +168,23 @@ def _cost(members: list[Call], status: str, estimated_calls: int | None, *, reta
         "tokens": {"observed_allocation": observed["tokens"],
                    "reduction_estimate": 0 if retain and cost_tokens(observed) is not None else None},
         "wall_time_reduction_ms": None,
-        "note": "Pas de conversion octets/tokens, de somme des durees paralleles, ni de gain reel infere d'une suppression.",
+        "note": ("Pas de conversion octets/tokens, de somme des durees paralleles, ni de gain reel infere d'une suppression. "
+                 "Tokens et temps : estimation (reports.savings) pour un scenario admissible seulement."),
     }
+
+
+def _attach_savings(view: SessionView, s: dict[str, Any], cfg: dict[str, Any]) -> None:
+    """Gain ESTIME du scenario (`reports.savings`), rempli comme la reduction d'appels : pour un scenario admissible
+    seulement. L'hypothese ou toutes les conditions inconnues seraient etablies porte le sien, dit hypothetique."""
+    hypothetical = s["sensitivity"]["all_unknowns_assumed_established"]
+    est = estimate_scenario(s, view, cfg)
+    hypothetical["savings_estimate"] = est if est is not None and hypothetical["validity"] == "admissible" else None
+    if est is None or s["validity"] != "admissible":
+        return
+    s["cost"]["tokens"]["reduction_estimate"] = est
+    if est["time_ms_low"] is not None or est["time_ms_high"] is not None:
+        s["cost"]["wall_time_reduction_ms"] = {"kind": est["kind"], "low": est["time_ms_low"], "high": est["time_ms_high"],
+                                               "method": est["method"]}
 
 
 def _sensitivity(facts: list[dict[str, Any]], members: list[Call], estimated_calls: int | None) -> dict[str, Any]:
@@ -376,15 +392,14 @@ def _reaction_contract(cfg: dict[str, Any], cooldown: float, members: list[Call]
 
 
 def _cadences(view: SessionView, cfg: dict[str, Any], graph: dict[str, Any], members: list[Call]) -> list[dict[str, Any]]:
-    from agentwatch.detectors.repeated_calls import _episodes, group_key, phase_of, simulate_cooldown
+    from agentwatch.detectors.repeated_calls import _episodes, cooldown_candidates, group_key, phase_of, simulate_cooldown
 
     grouped: dict[str, list[Call]] = {}
     for c in members:
         grouped.setdefault(group_key(c), []).append(c)
     d = cfg.get("detectors", {}).get("repeated_calls", {})
-    candidates = d.get("cooldowns_s", [10, 30, 60, 120, 300, 600])
-    candidates = candidates if isinstance(candidates, list) else []
-    candidates = sorted({float(x) for x in candidates if type(x) in (int, float) and math.isfinite(x) and x > 0})
+    # * Memes candidats que le detecteur G (configuration `cooldowns_s`, plafonnee par `max_cooldown_s`).
+    candidates = cooldown_candidates(d) if isinstance(d.get("cooldowns_s", []), list) else []
     results = []
     for group in grouped.values():
         if len(group) < 2:
@@ -444,6 +459,8 @@ def evaluate_finding(view: SessionView, finding: Finding, cfg: dict[str, Any],
                                   "Formaliser une procedure ou consigne ; aucun appel en moins attribue automatiquement.", None))
     for i, s in enumerate(scenarios):
         s["scenario_id"] = f"{finding.finding_id}:{s['strategy']}:{i}"
+        if i:
+            _attach_savings(view, s, cfg)
     admissible = [s for s in scenarios[1:] if s["validity"] == "admissible"]
     deltas = [s["cost"]["calls"]["reduction_estimate"] for s in admissible
               if s["affected_calls"] == baseline["affected_calls"] and s["cost"]["calls"]["reduction_estimate"] is not None]
@@ -519,12 +536,16 @@ def summary_lines(analysis: dict[str, Any] | None) -> list[str]:
         out.append(f"  Contrat : {s['contract']}")
         for request in s.get("verification_requests", []):
             checks.setdefault(request.get("verification_precondition", request["precondition"]), request)
+        if isinstance(s["cost"]["tokens"]["reduction_estimate"], dict):
+            out.append("  " + range_text(s["cost"]["tokens"]["reduction_estimate"]) + ".")
         hypothetical = s["sensitivity"]["all_unknowns_assumed_established"]
         reduction = hypothetical["calls_reduction_estimate"]
         if hypothetical["assumptions"] and reduction is not None and hypothetical["validity"] == "admissible":
             n = s["cost"]["calls"]["observed"]
             out.append(f"  Sensibilite : {reduction}/{n} appels en moins seulement si TOUTES les conditions inconnues sont "
                        "supposees etablies ; hypothese non validee.")
+            if hypothetical.get("savings_estimate"):
+                out.append("  " + range_text(hypothetical["savings_estimate"]) + " ; sous la meme hypothese seulement.")
     if checks:
         out.append("Verifications pour trancher (communes aux scenarios concernes) :")
         for name, request in checks.items():

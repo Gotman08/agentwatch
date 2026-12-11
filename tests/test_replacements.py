@@ -341,14 +341,14 @@ class ReportIntegrationTests(unittest.TestCase):
             compact = json.loads(run("report", "--session", "first", "--format", "json-refs"))
             self.assertEqual(compact["report_version"], "2.0")
             self.assertEqual(expand_report(compact), report)
-            self.assertEqual(report["report_version"], "1.1")
+            self.assertEqual(report["report_version"], "1.2")
             self.assertEqual(len(report["observed_dependency_graph"]["nodes"]), 2)
             self.assertTrue(report["findings"][0]["replacement_analysis"])
             self.assertIn("Remplacements sous conditions", run("report", "--session", "first", "--format", "markdown"))
             trends = json.loads(run("trends", "--days", "0", "--format", "json"))
             self.assertTrue(trends["recurring"][0]["replacement_analysis_example"])
             self.assertIn("non additionnes", trends["recurring"][0]["replacement_note"])
-            self.assertEqual(trends["findings_by_rule"].get("H"), None)
+            self.assertEqual(trends["findings_by_rule"].get("H"), 0)        # * regle H (MCP) : aucun appel MCP ici
 
 
 if __name__ == "__main__":

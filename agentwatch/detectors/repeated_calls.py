@@ -75,6 +75,14 @@ _READ_NAME = re.compile(r"(?i)(?:^|[_.])(?:list|get|read|status|show|info)")
 _TIMEOUT_PARAMS = ("timeout", "timeout_ms", "timeout_s", "timeout_sec", "timeout_seconds", "max_wait", "max_wait_s",
                    "max_wait_seconds", "wait_s", "wait_seconds", "yield_time_ms", "poll_interval", "interval")
 _DEFAULT_COOLDOWNS = (10, 30, 60, 120, 300, 600)
+_DEFAULT_MAX_COOLDOWN_S = 600.0
+# * Sortes de constats G qui decrivent un sondage ; reprises par la fusion A/G (detectors) et le rapport MCP.
+POLLING_KINDS = frozenset({"polling_cadence", "slow_polling", "retry_cadence", "polling_instead_of_wait", "wait_timeout"})
+# ! Plancher du plafond simule : sous 1 s, l'attente bloquante simulee ne decrit plus un outil plausible.
+MIN_MAX_COOLDOWN_S = 1.0
+# * Parametres qui designent la ressource consultee (identifiant, chemin, nom) : deux appels qui partagent une de ces
+#   valeurs (en clair ou en empreinte) portent sur la meme ressource.
+_RESOURCE_PARAM = re.compile(r"(?i)(?:^|_)(?:id|ids|path|paths|file|files|filename|name|uri|url|job|task|resource)$")
 
 
 # ---------------------------------------------------------------------------- petits outils
@@ -168,6 +176,9 @@ class _Context:
     def __init__(self, view: SessionView, cfg: dict[str, Any]) -> None:
         self.calls = view.calls
         self.starts = [c.order_ns for c in view.calls]
+        # * Cle de groupe de chaque appel, calculee une fois : `actions_between` la relisait pour chaque appel intercale
+        #   de chaque reprise (des centaines de milliers d'appels a `group_key` sur une session de 3000 appels).
+        self.group_keys = [group_key(c) for c in view.calls]
         self.case_insensitive = bool(cfg.get("case_insensitive_paths", False))
         self.inputs: dict[str, list[int]] = defaultdict(list)
         self.declared: dict[str, list[tuple[int, list[str]]]] = defaultdict(list)
@@ -211,8 +222,10 @@ class _Context:
         i = bisect.bisect_right(self.starts, prev.order_ns)
         j = bisect.bisect_left(self.starts, cur.order_ns)
         strong = weak = False
-        for w in self.calls[i:min(j, i + limit)]:
-            if w.key in (prev.key, cur.key) or group_key(w) == gk:
+        calls, gks = self.calls, self.group_keys
+        for k in range(i, min(j, i + limit)):
+            w = calls[k]
+            if gks[k] == gk or w.key in (prev.key, cur.key):
                 continue
             if self._strong(w, cur):
                 return True, weak
@@ -223,14 +236,23 @@ class _Context:
         return strong, weak
 
     def _strong(self, w: Call, c: Call) -> bool:
+        """`w` peut-il avoir change ce que `c` consulte ? Une ecriture du MEME agent, ou une ecriture qui touche la
+        ressource consultee (quel que soit l'agent).
+
+        # ! Avant 2026-12 : toute ecriture de n'importe quel agent expliquait la reprise ; un sous-agent qui ecrit ses
+        #   propres fichiers « justifiait » le sondage d'un job par l'agent principal, et le sondage disparaissait.
+        """
+        same_agent = w.agent_key == c.agent_key
         if c.category == S.CAT_MCP:
             # * Ressource distante : seule une action du meme serveur (soumission, annulation...) la change.
-            return (w.category == S.CAT_MCP and w.mcp_server == c.mcp_server and w.tool_name != c.tool_name
-                    and w.op != I.OP_MCP_READ and not _WAIT_NAME.search(w.mcp_tool or ""))
-        if c.op == I.OP_READ and c.op_target:
-            return w.is_write_like and _touches(w, str(c.op_target), self.case_insensitive)
+            action = (w.category == S.CAT_MCP and w.mcp_server == c.mcp_server and w.tool_name != c.tool_name
+                      and w.op != I.OP_MCP_READ and not _WAIT_NAME.search(w.mcp_tool or ""))
+            return action and (same_agent or shares_resource(w, c))
+        target = str(c.op_target) if c.op_target else None
+        if c.op == I.OP_READ and target:
+            return w.is_write_like and _touches(w, target, self.case_insensitive)
         if c.op in I.READ_LIKE_OPS or c.category == S.CAT_SHELL or c.op in I.RUN_LIKE_OPS:
-            return w.is_write_like
+            return w.is_write_like and (same_agent or _touches(w, target, self.case_insensitive))
         ns = _namespace(c.tool_name)
         if ns:
             # * Fonctions d'un meme espace (collaboration.*) : un message ou une tache donnee a un sous-agent
@@ -238,6 +260,25 @@ class _Context:
             return (w.agent_key == c.agent_key and _namespace(w.tool_name) == ns and w.tool_name != c.tool_name
                     and not _WAIT_NAME.search(w.tool_name or "") and not _READ_NAME.search(w.tool_name or ""))
         return False
+
+
+def _resource_values(c: Call) -> set[str]:
+    out: set[str] = set()
+    hidden = c.params.get("_fp") if isinstance(c.params.get("_fp"), dict) else {}
+    for prefix, items in (("v", c.params.items()), ("fp", hidden.items())):
+        for k, v in items:
+            if str(k).startswith("_") or not _RESOURCE_PARAM.search(str(k)):
+                continue
+            for x in (v if isinstance(v, list) else [v]):
+                if isinstance(x, (str, int)) and not isinstance(x, bool) and str(x).strip():
+                    out.add(f"{prefix}:{x}")
+    return out
+
+
+def shares_resource(w: Call, c: Call) -> bool:
+    """Les deux appels designent-ils une meme ressource (identifiant, chemin ou nom, en clair ou en empreinte) ?"""
+    mine = _resource_values(c)
+    return bool(mine) and bool(mine & _resource_values(w))
 
 
 # ---------------------------------------------------------------------------- reprises
@@ -370,16 +411,75 @@ def simulate_cooldown(calls: list[Call], phases: list[str], episodes: list[tuple
             "mean_delay_s": round(sum(delays) / len(delays), 1) if delays else None}
 
 
-def _cadence(calls: list[Call], reps: list[dict[str, Any]], episodes: list[tuple[int, int]], d: dict[str, Any]) -> dict[str, Any]:
+def max_cooldown_s(d: dict[str, Any]) -> float:
+    """Plafond des delais simules (`max_cooldown_s`, 600 s par defaut, au moins `MIN_MAX_COOLDOWN_S`) : delais minimaux
+    candidats et attente bloquante."""
     import math
+    v = d.get("max_cooldown_s", _DEFAULT_MAX_COOLDOWN_S)
+    ok = type(v) in (int, float) and math.isfinite(v) and v > 0
+    return max(MIN_MAX_COOLDOWN_S, float(v)) if ok else _DEFAULT_MAX_COOLDOWN_S
+
+
+def cooldown_candidates(d: dict[str, Any]) -> list[float]:
+    """Delais minimaux candidats de la configuration (`cooldowns_s`), valides et plafonnes par `max_cooldown_s`."""
+    import math
+    raw = d.get("cooldowns_s", list(_DEFAULT_COOLDOWNS))
+    raw = raw if isinstance(raw, list) else list(_DEFAULT_COOLDOWNS)
+    cap = max_cooldown_s(d)
+    return sorted({float(c) for c in raw if type(c) in (int, float) and math.isfinite(c) and 0 < c <= cap})
+
+
+def simulate_blocking_wait(calls: list[Call], phases: list[str], episodes: list[tuple[int, int]], max_wait_s: float,
+                           round_trip: list[bool] | None = None) -> dict[str, Any]:
+    """Ce qu'aurait donne une attente bloquante : un appel qui rend la main au changement de phase, ou au plus tard
+    apres `max_wait_s`.
+
+    # * Modele : dans chaque episode, la premiere consultation est gardee ; chaque attente suivante rend la main au
+    #   premier changement de phase observe apres son debut (a l'instant de l'appel qui l'a vu : borne haute) ou a
+    #   son plafond, puis l'agent relance. Aucun retard ajoute par rapport aux consultations observees.
+    # ! Hypothese, jamais etablie par la trace : un outil d'attente bloquante existe ou peut etre fourni (serveur, ou
+    #   boucle dans le script de l'agent). Chaque retour coute un aller-retour du modele.
+    """
+    import math
+
+    if not math.isfinite(max_wait_s) or max_wait_s <= 0:
+        raise ValueError("max_wait_s must be finite and positive")
+    cap = max(1, int(max_wait_s * 1e9))
+    kept = changes_seen = 0
+    first_rts = 0
+    for a, b in episodes:
+        kept += 1
+        first_rts += bool(round_trip[a]) if round_trip is not None else 0
+        changes = [calls[k].order_ns for k in range(a + 1, b + 1)
+                   if phases[k] != phases[k - 1] and "unknown" not in (phases[k], phases[k - 1])]
+        changes_seen += len(changes)
+        # * Compte par segment, pas par attente : de t au changement suivant (ou a la fin), ceil(ecart / plafond)
+        #   retours. Meme resultat que la boucle attente par attente, mais le cout ne depend plus du plafond
+        #   (un plafond minuscule sur une longue session faisait des milliards de tours).
+        t, end = calls[a].order_ns, calls[b].order_ns
+        for c in changes:
+            if c > t:
+                kept += -(-(c - t) // cap)
+                t = c
+        if t < end:
+            kept += -(-(end - t) // cap)
+    kept = min(kept, len(calls))
+    observed_rt = sum(bool(x) for x in round_trip) if round_trip is not None else 0
+    model_rt = first_rts + (kept - len(episodes))
+    return {"max_wait_s": max_wait_s, "calls": kept, "avoided": max(0, len(calls) - kept),
+            "avoided_round_trips": max(0, observed_rt - model_rt) if round_trip is not None else 0,
+            "changes": changes_seen, "added_delay_s": 0.0 if changes_seen else None,
+            "model": "blocking_wait_returns_on_phase_change",
+            "assumption": ("un outil d'attente bloquante (rend la main au changement d'etat, delai maximal) existe ou "
+                           "peut etre fourni ; non etabli par la trace")}
+
+
+def _cadence(calls: list[Call], reps: list[dict[str, Any]], episodes: list[tuple[int, int]], d: dict[str, Any]) -> dict[str, Any]:
     from agentwatch.config import fixed_delay_budget
 
     phases = [phase_of(calls[0])] + [r["phase"] for r in reps]
     rts = [False] + [bool(r["round_trip"]) for r in reps]
-    candidates = d.get("cooldowns_s", _DEFAULT_COOLDOWNS)
-    candidates = candidates if isinstance(candidates, list) else _DEFAULT_COOLDOWNS
-    candidates = sorted({float(c) for c in candidates if isinstance(c, (int, float)) and not isinstance(c, bool)
-                         and math.isfinite(c) and c > 0})
+    candidates = cooldown_candidates(d)
     sims = [simulate_cooldown(calls, phases, episodes, c, rts) for c in candidates]
     spans = [(calls[b].order_ns - calls[a].order_ns) / 1e9 for a, b in episodes if b > a]
     typical = median(spans) if spans else 0.0
@@ -388,8 +488,10 @@ def _cadence(calls: list[Call], reps: list[dict[str, Any]], episodes: list[tuple
     ok = [s for s in sims if s["cooldown_s"] <= tolerance]
     best = max(ok, key=lambda s: s["cooldown_s"]) if ok else None
     changes = max((s["changes"] for s in sims), default=0)
+    cap = max_cooldown_s(d)
     return {"typical_wait_s": round(typical, 1), "tolerated_delay_s": round(tolerance, 1), "simulation": sims,
-            "recommended": best, "phase_changes_seen": changes,
+            "recommended": best, "phase_changes_seen": changes, "max_cooldown_s": cap,
+            "blocking_wait": simulate_blocking_wait(calls, phases, episodes, cap, rts),
             "policy_selection": "fixed_configuration_before_replay",
             "delay_measure": "poll_start_delay_not_result_receipt",
             "basis": (f"budget fixe de retard = {tolerance:g} s ; cadence choisie independamment de l'issue de la trace"
@@ -704,6 +806,8 @@ def _summarise(gk: str, calls: list[Call], reps: list[dict[str, Any]], d: dict[s
                            "consigne : attendre dans un seul appel (boucle dans le script jusqu'a la fin, avec delai max) plutot "
                            "qu'un appel par aller-retour du modele")
                           + (f" ; {cad_txt}" if cad_txt else ""))
+            if _slow_polling(cadence, iv_stats, int(d.get("min_avoidable_calls", 3))):
+                kind, why, suggestion = _slow_polling_texts(cadence, iv_stats, why, suggestion)
     elif values["no_gain"] * 2 >= n_rt and values["no_gain"] >= 2:
         verdict, kind = "agent", "unexplained_repeats"
         # * Un resultat identique ne prouve pas un gaspillage : verifier qu'un etat n'a pas bouge est un travail utile,
@@ -766,6 +870,32 @@ def _summarise(gk: str, calls: list[Call], reps: list[dict[str, Any]], d: dict[s
     }
 
 
+def _slow_polling(cadence: dict[str, Any], iv_stats: dict[str, Any] | None, min_avoidable: int) -> bool:
+    """Sondage deja espace (intervalle median >= budget de retard) : aucune cadence dans le budget n'evite d'appel,
+    mais une attente bloquante en eviterait au moins `min_avoidable` (allers-retours du modele)."""
+    if not iv_stats or iv_stats.get("median") is None or iv_stats["median"] < cadence["tolerated_delay_s"]:
+        return False
+    rec = cadence.get("recommended")
+    if rec and rec["avoided"] >= min_avoidable:
+        return False
+    bw = cadence.get("blocking_wait") or {}
+    return int(bw.get("avoided_round_trips") or 0) >= min_avoidable
+
+
+def _slow_polling_texts(cadence: dict[str, Any], iv_stats: dict[str, Any], why: str, suggestion: str) -> tuple[str, str, str]:
+    bw = cadence["blocking_wait"]
+    why = (why + f" ; intervalle median {fmt_duration(iv_stats['median'])}, au-dela du budget de retard "
+           f"({fmt_duration(cadence['tolerated_delay_s'])}) : aucune cadence dans ce budget n'evite d'appel, et chaque "
+           "consultation coute un aller-retour du modele")
+    suggestion = (suggestion + f" ; attente bloquante (rend la main au changement d'etat, plafond "
+                  f"{fmt_duration(bw['max_wait_s'])}) : {bw['calls']} appel(s) au lieu de {bw['calls'] + bw['avoided']}, "
+                  f"{bw['avoided_round_trips']} aller(s)-retour(s) du modele en moins"
+                  + (", sans retard ajoute aux changements observes" if bw["changes"] else
+                     ", aucun changement de phase observe (fin du travail non vue)")
+                  + " ; hypothese : " + bw["assumption"])
+    return "slow_polling", why, suggestion
+
+
 def _rhythm(view: SessionView, repeat_of: dict[str, dict[str, Any]], gap_ms: int, top: int,
             unreliable: set[str] | None = None) -> list[dict[str, Any]]:
     """Rythme de chaque outil : volume, intervalles entre appels successifs d'un meme agent, pics par minute et
@@ -817,6 +947,7 @@ def _totals(groups: list[dict[str, Any]]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------- signalements
 _TITLES = {
     "polling_cadence": "Sondage a cadence serree",
+    "slow_polling": "Sondage lent : chaque consultation coute un aller-retour du modele",
     "polling_instead_of_wait": "Sondage alors qu'un outil d'attente existe",
     "wait_timeout": "Attente relancee a chaque echeance",
     "retry_cadence": "Reessais contre un service indisponible",
@@ -831,6 +962,9 @@ def _eligible(g: dict[str, Any], min_avoidable: int) -> bool:
     if kind in ("polling_cadence", "retry_cadence"):
         rec = (g.get("cadence") or {}).get("recommended")
         return bool(rec) and rec["avoided"] >= min_avoidable      # * rien de chiffrable : le tableau garde le groupe
+    if kind == "slow_polling":
+        bw = (g.get("cadence") or {}).get("blocking_wait") or {}
+        return int(bw.get("avoided_round_trips") or 0) >= min_avoidable
     if kind == "unexplained_repeats":
         return g["values"].get("no_gain", 0) >= 2
     return g["round_trips"] >= 2

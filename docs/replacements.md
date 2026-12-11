@@ -8,7 +8,7 @@ ne constitue pas une validation scientifique.
 ## Utilisation et perimetre
 
 Les commandes `report` et `trends` habituelles suffisent. Le JSON de session
-passe en version **1.1** :
+(version **1.2** depuis l'ajout des sections `timing` et `agent_tree`) contient :
 
 - `observed_dependency_graph` : noeuds, aretes prouvees et references non resolues ;
 - `findings[].replacement_analysis` : contrats, preconditions, transformations,
@@ -216,11 +216,31 @@ n'effectue ni decouverte reseau ni lancement d'outil pour remplir ces inconnues.
 Les couts du scenario principal sont chiffres seulement apres admissibilite,
 avec perimetre et unite explicites : appels, octets et couverture, parts de tokens
 allouees. Les couts inconnus restent `null`. Aucune conversion octets/tokens,
-aucune somme des durees paralleles en temps mural economisable.
+aucune somme des durees paralleles en temps mural economisable, aucun gain reel
+deduit d'une suppression.
+
+Depuis 1.0.0, un scenario **admissible** recoit en plus un gain ESTIME calcule par
+`reports.savings` (methode decrite dans
+[detectors.md](detectors.md#estimations-et-classement)) :
+
+- `cost.tokens.reduction_estimate` : dictionnaire d'estimation (`kind: "estimate"`,
+  fourchettes `*_low` / `*_high` en tokens, cout en dollars, `mode`, `method`) au
+  lieu d'un nombre ;
+- `cost.wall_time_reduction_ms` : `{kind, low, high, method}` quand une duree est
+  estimable, sinon `null`.
+
+Seules les strategies qui retirent ou fusionnent des appels sont chiffrees :
+`reuse`, `cadence` et `wait` en retrait (`wait` garde la premiere consultation),
+`batch` en fusion ; les autres restent `null`. Un scenario non admissible n'en
+recoit aucun. L'estimation repose sur les parts de tokens allouees, pas sur une
+mesure : ce n'est pas une economie observee.
 
 La sensibilite fait varier chaque precondition inconnue, puis les suppose toutes
 etablies ensemble. Cette derniere variante reste **hypothetique**, meme si un
-compteur calculable apparait. Une condition refutee n'est jamais effacee.
+compteur calculable apparait. Son gain estime
+(`sensitivity.all_unknowns_assumed_established.savings_estimate`) n'est rempli que
+si cette hypothese rend le scenario admissible, et s'affiche "sous la meme
+hypothese seulement". Une condition refutee n'est jamais effacee.
 Cette exploration n'est pas exhaustive : la coherence des hypotheses conjointes
 n'est pas verifiee et le resultat n'est pas une borne superieure de gain.
 Les fourchettes ne comparent que des perimetres identiques. Scenarios alternatifs
@@ -302,14 +322,14 @@ pas de promouvoir une hypothese en preuve ni d'ignorer les autres conditions.
 
 ## Export JSON avec references
 
-`report --format json` conserve le format **1.1**, sans modifier les lecteurs
-existants. `report --format json-refs` choisit explicitement le format **2.0** :
+`report --format json` produit le format classique **1.2**, sans modifier les
+lecteurs existants. `report --format json-refs` choisit explicitement le format **2.0** :
 
 ~~~json
 {
   "report_version": "2.0",
   "encoding": "agentwatch-shared-json-v1",
-  "expanded_report_version": "1.1",
+  "expanded_report_version": "1.2",
   "report": {"...": "rapport encode"},
   "shared": {"identifiant": "structure ou chaine partagee"}
 }
@@ -331,7 +351,7 @@ from agentwatch.reports.shared_json import expand_report
 
 with open("rapport-refs.json", encoding="utf-8") as stream:
     rapport = expand_report(json.load(stream))
-assert rapport["report_version"] == "1.1"
+assert rapport["report_version"] == "1.2"
 ~~~
 
 L'expansion rejette les versions inconnues, references absentes et cycles.

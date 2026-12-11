@@ -126,6 +126,9 @@ def measure(view: SessionView, cfg: dict[str, Any]) -> dict[str, Any]:
             "cached_input_tokens": sum(int(u.get("cached_input_tokens") or 0) for u in responses),
             "output_tokens": sum(int(u.get("output_tokens") or 0) for u in responses),
             "reasoning_output_tokens": sum(int(u.get("reasoning_output_tokens") or 0) for u in responses),
+            # * Ecriture en cache : ecrite par le transcript Claude (contrat C1), rarement par Codex ; inconnue n'est pas zero.
+            "cache_write_input_tokens": sum(int(u.get("cache_write_input_tokens") or 0) for u in responses),
+            "cache_write_known_responses": sum(1 for u in responses if isinstance(u.get("cache_write_input_tokens"), int)),
             "compaction": {"requests": len(compactions), **{k: sum(int(u.get(k) or 0) for u in compactions)
                                                             for k in ("input_tokens", "cached_input_tokens", "output_tokens")}},
             "counts": dict(counts), "clusters": dict(clusters), "ctx": dict(ctx), "sessions": 1 if view.calls else 0, "tasks": tasks,
@@ -333,7 +336,8 @@ def _merge_context(parts: list[dict[str, Any] | None]) -> dict[str, Any] | None:
     return out
 
 
-_SUMS = ("calls", "responses", "input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "sessions")
+_SUMS = ("calls", "responses", "input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens", "sessions",
+         "cache_write_input_tokens", "cache_write_known_responses")
 
 
 def merge(measures: list[dict[str, Any]]) -> dict[str, Any]:
@@ -508,6 +512,9 @@ def _descriptive(before: dict[str, Any], after: dict[str, Any]) -> list[dict[str
         ("output_per_response", "tokens de sortie par reponse", lambda m: m["output_tokens"] / m["responses"] if m["responses"] else None),
         ("cache_share", "part de l'entree en cache (%)",
          lambda m: 100 * m["cached_input_tokens"] / m["input_tokens"] if m["input_tokens"] else None),
+        ("cache_write_per_response", "tokens ecrits en cache par reponse (reponses ou l'ecriture est connue)",
+         lambda m: (m.get("cache_write_input_tokens", 0) / m["cache_write_known_responses"]
+                    if m.get("cache_write_known_responses") else None)),
         ("waits", "appels d'attente (occasions d'attendre)", lambda m: m["counts"].get("attentes", 0)),
         ("no_gain_per_100_waits", "reprises d'attente sans apport pour 100 appels d'attente",
          lambda m: 100 * m["counts"].get("G.sans_apport_attente", 0) / m["counts"]["attentes"] if m["counts"].get("attentes") else None),

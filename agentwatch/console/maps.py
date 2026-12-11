@@ -1,4 +1,12 @@
-"""Supervise le renderer Map MIT, un observateur natif par racine."""
+"""Supervise le renderer Map MIT : un observateur natif par projet ouvert, demarre a la demande.
+
+# ! Le dossier du projet est seulement observe. Etat de la carte, journal des changements et log vivent sous
+#   <home>/console/projects/<cle>/ (AGENTWATCH_MAP_STATE_DIR), jamais dans le dossier observe.
+# * Decision v1 : la carte est gardee parce qu'elle n'ecrit rien dans le projet (serveur interne limite a GET
+#   /model, /tree, /whoami ; initialisation, hooks et lancement de processus desactives ; le renderer refuse de
+#   demarrer sans dossier d'etat). Si le dossier d'etat tombait dans le projet (dossier AgentWatch place dans le
+#   projet), la carte est refusee avec un message au lieu d'y ecrire.
+"""
 from __future__ import annotations
 
 import json
@@ -12,7 +20,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from .storage import Project
+from .storage import Project, within
 
 VENDOR = Path(__file__).parent / "vendor" / "agenttrail"
 
@@ -20,6 +28,8 @@ VENDOR = Path(__file__).parent / "vendor" / "agenttrail"
 class MapProcess:
     def __init__(self, project: Project):
         self.project = project
+        self.state = project.home / "map"
+        self.last_used = time.monotonic()
         self.proc: subprocess.Popen | None = None
         self.port: int | None = None
         self.token = secrets.token_urlsafe(32)
@@ -40,10 +50,10 @@ class MapProcess:
             self.cache = {}
             self.next_start = time.monotonic() + 30
             self.attempts += 1
-            node = shutil.which("node")
-            if not node:
-                self.error = "Node.js 20 ou plus est necessaire pour la carte."
+            self.error = refusal(self.project)
+            if self.error:
                 return
+            node = shutil.which("node")
             try:
                 # Resolve Volta shim so this PID actually owns the child and its lifetime.
                 check = subprocess.run([node, "-p", 'JSON.stringify({exe:process.execPath,major:Number(process.versions.node.split(".")[0])})'], capture_output=True, text=True,
@@ -53,18 +63,19 @@ class MapProcess:
                     raise RuntimeError("Node.js 20 ou plus est necessaire pour la carte.")
                 if Path(runtime.get("exe", "")).is_file():
                     node = runtime["exe"]
-                if (self.project.home / "file-events.jsonl").is_symlink():
-                    raise ValueError("Le journal des fichiers doit appartenir a ce projet.")
-                log_path = self.project.home / "map.log"
+                self.state.mkdir(parents=True, exist_ok=True)
+                if (self.state / "file-events.jsonl").is_symlink():
+                    raise ValueError("Le journal des fichiers doit appartenir a la console.")
+                log_path = self.state / "map.log"
                 self.log = log_path.open("w", encoding="utf-8")
-                env = {**os.environ, "AGENTWATCH_MAP_TOKEN": self.token}
+                env = {**os.environ, "AGENTWATCH_MAP_TOKEN": self.token, "AGENTWATCH_MAP_STATE_DIR": str(self.state)}
                 self.proc = subprocess.Popen([node, str(VENDOR / "bin" / "agenttrail.mjs"), str(self.project.root),
                                               "--port", "0", "--no-open"], stdin=subprocess.PIPE,
                                              stdout=self.log, stderr=self.log, env=env,
                                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 for _ in range(100):
                     if self.proc.poll() is not None:
-                        raise RuntimeError("Le processus Map s'est arrete. Consulter .agentwatch/map.log.")
+                        raise RuntimeError(f"Le processus Map s'est arrete. Consulter {log_path}.")
                     for line in log_path.read_text("utf-8", errors="replace").splitlines():
                         if line.startswith('{"agentwatchMap"'):
                             self.port = int(json.loads(line)["port"])
@@ -104,6 +115,7 @@ class MapProcess:
 
     def model(self) -> dict[str, Any]:
         with self.lock:
+            self.last_used = time.monotonic()
             if not self.port or not self.proc or self.proc.poll() is not None:
                 raise RuntimeError(self.error or "Observateur Map arrete.")
             if time.monotonic() - self.cache_at < .8:
@@ -124,15 +136,15 @@ class MapProcess:
 
     def capture_changes(self) -> int:
         """Persist the complete watcher journal, including bursts larger than Map's 12-row preview."""
-        path = self.project.home / "file-events.jsonl"
+        path = self.state / "file-events.jsonl"
         if not path.exists():
             return 0
         if not path.is_file() or path.is_symlink():
             raise ValueError("Journal des changements invalide.")
         stat = path.stat()
+        pid = self.project.id
         with self.project.db() as db:
-            db.execute("CREATE TABLE IF NOT EXISTS change_cursor(name TEXT PRIMARY KEY,offset INTEGER,signature TEXT)")
-            row = db.execute("SELECT offset,signature FROM change_cursor WHERE name='map'").fetchone()
+            row = db.execute("SELECT offset,signature FROM change_cursor WHERE project=?", (pid,)).fetchone()
             offset = row[0] if row and row[1] == str(stat.st_ino) and stat.st_size >= row[0] else 0
             count = 0
             with path.open("rb") as stream:
@@ -144,13 +156,13 @@ class MapProcess:
                     if len(line) <= 65536:
                         try:
                             event = json.loads(line)
-                            db.execute("INSERT OR IGNORE INTO changes(path,at_ns) VALUES(?,?)",
-                                       (str(event["file"]), int(event["at"]) * 1_000_000))
+                            db.execute("INSERT OR IGNORE INTO changes(project,path,at_ns) VALUES(?,?,?)",
+                                       (pid, str(event["file"]), int(event["at"]) * 1_000_000))
                             count += 1
                         except (ValueError, KeyError, TypeError):
                             pass
                     offset = stream.tell()
-            db.execute("INSERT OR REPLACE INTO change_cursor VALUES('map',?,?)", (offset, str(stat.st_ino)))
+            db.execute("INSERT OR REPLACE INTO change_cursor VALUES(?,?,?)", (pid, offset, str(stat.st_ino)))
         return count
 
 
@@ -159,7 +171,33 @@ def map_model(map_process: MapProcess) -> dict[str, Any]:
     # The original hook UI labels stopped sessions "idle" from heuristics. AgentWatch's own operation/session
     # views carry the real status/provenance; do not replay historical hooks into this live filesystem map.
     data.update(runs=[], hooksInstalled=True, boards=[], handoffs=[], cycles=[])
-    data["project"] = map_process.project.root.name
+    data["project"] = map_process.project.name
     data["repoPath"] = str(map_process.project.root)
     data["watcher"] = map_process.info()
     return data
+
+
+NOTE = ("La carte observe le dossier local du projet sans rien y ecrire : son etat et le journal des fichiers vivent "
+        "sous <home>/console/projects/<cle>/map. Elle demarre a la demande et s'arrete apres 5 minutes sans "
+        "consultation. Les coches du plan (PLAN.md) n'attestent pas la reussite des operations.")
+
+
+def refusal(project: Project) -> str | None:
+    """Raison pour laquelle la carte ne peut pas tourner pour ce projet, None si elle le peut."""
+    if project.root is None:
+        return "Dossier du projet absent de cette machine : carte indisponible."
+    if within(project.home / "map", project.root):
+        return ("Le dossier AgentWatch se trouve dans ce projet : la carte y ecrirait son etat. "
+                "Carte desactivee pour ce projet (deplacez AGENTWATCH_HOME hors du projet pour l'utiliser).")
+    if not shutil.which("node"):
+        return "Node.js 20 ou plus est necessaire pour la carte."
+    return None
+
+
+def map_availability(project: Project) -> dict[str, Any]:
+    """Carte disponible pour ce projet ? Sinon, la raison a afficher (aucun processus lance ici)."""
+    reason = refusal(project)
+    return {"project": project.id, "available": reason is None, "reason": reason,
+            "url": f"/p/{project.id}/map" if reason is None else None,
+            "root": str(project.root) if project.root else None, "state_dir": str(project.home / "map"),
+            "writes_into_project": False, "note": NOTE}

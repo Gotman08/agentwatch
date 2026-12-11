@@ -1,6 +1,6 @@
 # Compatibilite et preuves
 
-Date de verification : 2026-09-15. Machine : Windows 11 Pro 10.0.26200, Python 3.14.4
+Date de verification : 2026-09-15, completee le 2026-12-07 pour la version 1.0.0 (section suivante). Machine : Windows 11 Pro 10.0.26200, Python 3.14.4
 (`C:\Python314\python.exe`), Git Bash et PowerShell 5.1 disponibles, WSL Ubuntu (Python
 3.12.3) present mais non utilise pour les tests.
 
@@ -8,6 +8,49 @@ Vocabulaire des statuts : **documente** (lu dans la documentation officielle), *
 fixture** (payload synthetique ecrit d'apres la documentation), **verifie reellement**
 (observe avec le client installe), **indisponible** (non observable dans cet
 environnement).
+
+## Version 1.0.0 (verifications du 2026-12-07)
+
+| Point | Statut | Detail |
+|---|---|---|
+| Rollouts Codex compresses `.jsonl.zst` | **verifie reellement** | Les 251 rollouts du poste etaient compresses. Lus avec `compression.zstd` (Python 3.14+) ou `zstandard` (3.11 a 3.13, extra `zstd`) ; sans l'un ni l'autre, ignores et signales par `doctor`. Un fichier endommage est marque `damaged` et signale une fois. |
+| Transcripts Claude Code lus sans hooks | **verifie reellement** | Format observe sur Claude Code 2.1.260 a 2.1.334 (957 transcripts, 2,5 Go). Reprises et bifurcations : 7 sessions sur 114 recopient 1 064 requetes d'une autre (marquees `inherited_from_parent`, hors totaux). |
+| Inventaire des definitions Codex (`additional_tools`) | **verifie reellement** | 117 lignes dans 98 rollouts sur 251 ; jusqu'a 74 Ko de description de l'outil `exec`, dont les 47 outils du serveur codex_app. |
+| Hooks Claude Code en arriere-plan (`"async": true`) | documente (relu le 2026-12-07) | Defaut de `configure`. Stop et SessionEnd restent bloquants : en mode non interactif (`-p`), Claude Code tue a la fermeture les hooks d'arriere-plan encore actifs, et ces evenements terminent l'execution. `timeout` n'est pas applique aux hooks d'arriere-plan : `hook_entry.py` arme un chien de garde de 60 s. Une version qui ne connaitrait pas `async` est supposee l'ignorer et lancer le hook en mode bloquant : non verifie. |
+| Objet `mcp_server` {name, source} du payload | documente (2.1.274+) | Garde en preuve (`mcp_server_name`, `mcp_server_source`) ; la cle du serveur reste le prefixe du nom d'outil. |
+| Notification, PermissionRequest | documente + fixture | Installes par defaut ; marqueurs `activity` sans texte. |
+| PermissionDenied | sources secondaires (issue GitHub, resume de changelog) : 2.1.88+ | Installe seulement a partir de cette version ; ferme l'appel avec le statut `denied`. Non observe en direct. |
+| `duration_ms` de PostToolUseFailure | **verifie reellement** + documente | Verifie sur les 2 echecs reels d'un depot de sauvegarde. |
+| SessionStart d'une reprise (`context_tokens`, `seconds_since_last_response`, `estimated_cache_write_usd`, `prompt_cache_likely_expired`) | documente (2.1.251+) + fixture | Nombres seulement. |
+| Hooks Claude Code en direct sur ce poste | indisponible | Aucun hook installe sur cette machine pendant les verifications 1.0.0 : la voie hooks est couverte par des fixtures ; la collecte reelle passe par les transcripts. |
+
+Mesures 1.0.0 (meme machine, donnees reelles) :
+
+| Mesure | Valeur |
+|---|---|
+| Premier rattrapage de l'historique par le collecteur | environ 4 a 5 min pour 251 rollouts et 1 000 transcripts |
+| Passage du collecteur sans rien de nouveau | environ 20 ms pour 251 rollouts |
+| Latence du direct (collecteur) | moins de 3 s ; un fichier inactif depuis plus de 6 h qui reprend : au plus 10 s (9,4 s mesurees) |
+| Console et collecteur au repos | environ 2 % d'un coeur, 35 a 60 Mo |
+| Pic memoire de l'analyse dans la console | environ 600 Mo pour la plus grosse session (12 000 appels), borne par `console.analysis_event_limit` |
+| Analyse d'une session dans la console | 3,3 s a 5 300 appels, 9 s a 12 000 |
+| Apparition dans la console | 2,33 s au plus pour les evenements de hooks et les sessions de moins de 2 000 appels ; 10 a 30 s plus l'analyse au-dela |
+| Hooks en arriere-plan | chaque appel d'outil ne paie plus deux hooks bloquants (environ 0,1 a 0,4 s selon la charge) |
+| Premiere ouverture d'un fichier d'index par un autre processus | 13 a 37 ms (antivirus Windows) |
+
+## Linux (verifications du 2026-12-11)
+
+Machine : Raspberry Pi (Linux aarch64, Debian 13), Python 3.13.5 avec `zstandard` 0.26, Node 26, Claude Code 2.1.345.
+
+| Point | Statut | Detail |
+|---|---|---|
+| Tests | **verifie reellement** | `pytest tests` et `node --test tests/*.cjs` passent (avant correction : 3 echecs propres a Linux ou a Python 3.13, decrits ci-dessous). |
+| Transcripts Claude Code lus sans hooks | **verifie reellement** | 82 transcripts (63 Mo) lus en 36 s au premier rattrapage. |
+| Console : demarrage, arret, relance sur le meme port | **verifie reellement** | `start`, `stop` puis `start` : le port est repris sans attente. |
+| Rollout `.jsonl.zst` tronque avec `zstandard` | corrige | Le `stream_reader` du paquet rendait la fin d'un fichier tronque sans erreur : le rollout passait pour complet. La lecture se fait maintenant trame par trame (`decompressobj`, morceaux de 1 Ko : sortie par appel bornee, au plus la sortie d'un morceau perdue sur une trame corrompue) : une trame inachevee leve l'erreur, comme `compression.zstd`. `inspect` exporte les lignes lues avant le dommage, le signale et continue. |
+| Sonde de port (`port_free`) | corrige | Sans SO_REUSEADDR, les connexions en TIME_WAIT d'une console arretee faisaient croire le port occupe ; la sonde prend les options de liaison de la console. |
+| Serveurs MCP de claude.ai | corrige | Leurs instructions (`claude.ai Figma`) et leurs outils (`mcp__claude_ai_Figma__...`) faisaient deux lignes du rapport MCP ; les 9 serveurs a instructions de la machine retrouvent leurs outils sous le meme nom. |
+| Rollouts Codex | indisponible | Aucun rollout Codex sur cette machine. |
 
 ## Sources officielles consultees
 
@@ -51,7 +94,7 @@ test reel ci-dessous).
 | Interruptions | documente (`is_interrupt`) + fixture | evenement `Interrupt` de session (documente + fixture) ; pas de statut par appel |
 | Commandes longues / polling | un appel = un debut + une fin ; aucun evenement intermediaire (documente) | idem |
 | Outils herberges (recherche web) | outils locaux `WebFetch`/`WebSearch` vus par les hooks (documente) | hors hooks (documente) |
-| Usage de tokens | absent des hooks ; **verifie reellement** dans le transcript (2.1.275 : `message.usage` par requete, `requestId` repete sur les lignes d'une meme reponse, blocs `tool_use` / `tool_result`, sous-agents `agent-<id>.jsonl` avec `agentId`) via `import-transcripts` ; import JSONL (`import-usage`) | absent des hooks ; `[otel]` exporte vers OTLP seulement ; rollouts non lus |
+| Usage de tokens | absent des hooks ; **verifie reellement** dans le transcript (2.1.275, puis 2.1.260 a 2.1.334 : `message.usage` par requete, `requestId` repete sur les lignes d'une meme reponse, blocs `tool_use` / `tool_result`, sous-agents `agent-<id>.jsonl` avec `agentId`), lu par le collecteur et `import-transcripts` ; import JSONL (`import-usage`) | absent des hooks ; `[otel]` exporte vers OTLP seulement ; **verifie reellement** dans les rollouts (`token_usage_record`, `token_count`), lus par le collecteur et `import-rollouts` |
 | Confiance des hooks | non requise | **requise** : approbation via `/hooks` (empreinte de la definition) ; en `exec`, `--dangerously-bypass-hook-trust` ; etat par hook **verifie reellement** (0.155.0-alpha.9.2) via `codex app-server`, methode `hooks/list` (`trustStatus` : `untrusted`, `trusted`, `modified`, `managed`), lu par `doctor` |
 
 ## Rollouts Codex (lecture passive, sans hooks)
@@ -284,10 +327,10 @@ processus enfants vers `AppData\Local\Packages\<paquet>\LocalCache\...`. Consequ
 - Claude Code : `duration` et `prompt_id` dependent de la version (>= 2.1.267 et
   >= 2.1.196) ; le CLI du PATH est en 2.1.87.
 - Linux / macOS / WSL : non executes.
-- Journaux natifs : les transcripts Claude Code ne sont lus que pour l'usage en tokens, sur
-  demande (`import-transcripts`) ; les rollouts Codex sont lus par `import-rollouts` (et avant
-  les rapports). Leurs formats internes ne sont pas garantis stables (verifies sur 2.1.275 et
-  codex-cli 0.153.4 a 0.155.0-alpha.9.2) : une ligne de forme inconnue est ignoree, pas mal lue.
+- Journaux natifs : les transcripts Claude Code et les rollouts Codex sont lus en continu par le
+  collecteur (`agentwatch start`), et rattrapes avant `sessions`, `report`, `trends` et `compare`.
+  Leurs formats internes ne sont pas garantis stables (verifies sur Claude Code 2.1.260 a 2.1.334 et
+  codex-cli 0.153.4 a 0.155.0-alpha.9.2) : une ligne de forme inconnue est comptee et sautee, pas mal lue.
 - Sante de la collecte : le silence d'un client est deduit des dates de modification de ses
   journaux (Codex : tous les rollouts des `health.codex_days` = 30 derniers jours, car un fil
   repris ecrit dans le dossier de son jour de creation) ; un client qui ecrirait ailleurs (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`) exige de

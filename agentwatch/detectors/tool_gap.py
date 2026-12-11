@@ -45,7 +45,7 @@ FAMILY_KEYWORDS: dict[str, tuple[str, ...]] = {
     "slurm": ("slurm", "job", "sbatch", "squeue", "cluster"),
     "http": ("fetch", "http", "web", "api"),
     "github": ("github", "pull", "issue", "repo"),
-    "cloud": ("aws", "azure", "gcloud", "kube", "cloud"),
+    "cloud": ("aws", "azure", "gcloud", "kube", "kubectl", "kubernetes", "k8s", "cloud"),
     "container": ("docker", "container", "compose"),
 }
 _URL_HOST_RE = re.compile(r"https?://([^/\s'\"]+)")
@@ -112,18 +112,48 @@ def target_of(family: str, head: str, command: str) -> str:
     return head
 
 
+_CAMEL_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+# * Mots trop generiques pour relier une cible a un serveur (domaines, protocole, hote local).
+_GENERIC_WORDS = {"com", "org", "net", "io", "fr", "eu", "de", "uk", "www", "api", "http", "https", "localhost", "local",
+                  "host", "server", "mcp", "app"}
+
+
+def name_words(text: str | None, strip_digits: bool = False) -> set[str]:
+    """Mots d'un nom : decoupe sur tout caractere non alphanumerique et sur la casse (camelCase), en minuscules ;
+    pluriel en `s` aussi retire ; chiffres finaux retires sur demande (`romeo2` -> `romeo`).
+
+    # ! Mots entiers seulement : une sous-chaine (`job` dans `jobber`, `ssh` dans `sshfs`) n'est pas un mot.
+    """
+    out: set[str] = set()
+    for part in re.split(r"[^A-Za-z0-9]+", _CAMEL_RE.sub(" ", text or "")):
+        word = part.lower()
+        if strip_digits:
+            word = word.rstrip("0123456789")
+        if not word:
+            continue
+        out.add(word)
+        if len(word) > 3 and word.endswith("s"):
+            out.add(word[:-1])
+    return out
+
+
+def _target_matches(target: str, server: str) -> bool:
+    mine = name_words(target, strip_digits=True) - _GENERIC_WORDS
+    return bool(mine & (name_words(server, strip_digits=True) - _GENERIC_WORDS))
+
+
 def related_servers(family: str, target: str, servers: dict[str, set[str]]) -> list[dict[str, str]]:
-    """Serveurs MCP dont le nom cite la cible, ou dont le nom / les outils portent un mot de la famille."""
+    """Serveurs MCP dont le nom cite la cible, ou dont le nom / les outils portent un mot de la famille (mots entiers)."""
     out: list[dict[str, str]] = []
     keywords = FAMILY_KEYWORDS.get(family, ())
     for server, tools in servers.items():
-        name = server.lower()
-        if target and target != family and (target in name or name in target):
+        words = name_words(server)
+        if target and target != family and _target_matches(target, server):
             out.append({"server": server, "basis": f"nom du serveur lie a la cible {target!r}"})
             continue
-        hit = next((k for k in keywords if k in name), None)
+        hit = next((k for k in keywords if k in words), None)
         if hit is None:
-            hit = next((k for k in keywords for t in tools if k in (t or "").lower()), None)
+            hit = next((k for k in keywords for t in sorted(tools) if k in name_words(t)), None)
             if hit is not None:
                 out.append({"server": server, "basis": f"outil(s) du serveur portant le mot {hit!r} (famille {family})"})
         else:

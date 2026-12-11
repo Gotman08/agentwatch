@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from typing import Any, Iterable
 
+from agentwatch.core.usage import usage_parts
+
 MIN_PREFIX = 8
 
 
@@ -55,7 +57,16 @@ def agent_cells(report: dict[str, Any], a: dict[str, Any]) -> dict[str, str]:
     modele, tokens du fil). Ce qui n'est pas ecrit dans les donnees reste « inconnu » : rien n'est deduit.
     Partage par les vues Markdown et Rich."""
     u = a.get("usage") or {}
-    if u and u.get("source") == "codex:rollout":
+    if u.get("scope") == "call":
+        # ! Part calculee pour l'appel qui a lance l'agent : des tokens du parent, jamais ceux de l'agent.
+        u = {}
+    if u and u.get("scope") == "agent_transcript":
+        # * Totaux du transcript du sous-agent (contrat C3), quel que soit le format des cles.
+        p = usage_parts(u) or {}
+        tokens = (f"entree non mise en cache {_n(p.get('uncached_input'))} (dont ecriture en cache {_n(p.get('cache_write'))}) ; "
+                  f"lue en cache {_n(p.get('cached_input'))} ; sortie {_n(p.get('output'))} ; {_n(u.get('requests'))} requetes "
+                  f"({a.get('usage_basis')})")
+    elif u and u.get("source") == "codex:rollout":
         tokens = (f"total {_n(u.get('total_tokens'))} ; entree {_n(u.get('input_tokens'))} dont {_n(u.get('cached_input_tokens'))} "
                   f"en cache ; sortie {_n(u.get('output_tokens'))} ; {_n(u.get('requests'))} requetes ({a.get('usage_basis')})")
     elif u:
@@ -111,7 +122,8 @@ def tokens_cost_text(cost: dict[str, Any]) -> str:
     tok = cost.get("tokens")
     if not isinstance(tok, dict):
         return "tokens : aucun releve (agentwatch import-transcripts ou import-rollouts)"
-    src = {"claude-code:transcript": "transcript", "codex:rollout": "rollout"}.get(str(tok.get("source")), str(tok.get("source")))
+    src = {"claude-code:transcript": "transcript", "claude:transcript": "transcript", "codex:rollout": "rollout"}.get(
+        str(tok.get("source")), str(tok.get("source")))
     if tok.get("total") is None:
         return (f"repartition partielle : {tok.get('observed_total')} tokens sur les seules composantes connues ; total non releve "
                 f"({tok.get('complete_for', 0)}/{cost.get('calls')} appels avec entree et sortie ; releves par reponse : {src})")
@@ -133,16 +145,25 @@ def provenance(collection: str, origins: dict[str, int], client: str) -> dict[st
     """D'ou viennent les evenements de la session, en une phrase lisible et des drapeaux pour le rendu."""
     hooks = int(origins.get("hook", 0))
     rollout = int(origins.get("codex:rollout", 0))
+    transcript = int(origins.get("claude:transcript", 0))
     other = {k: v for k, v in origins.items() if k not in ("hook", "codex:rollout")}
-    if collection == "rollout":
-        text = (f"rollouts Codex lus passivement ({rollout} evenement(s)) ; aucun hook dans cette session : ni surcout de hook, "
-                "ni duree « entre hooks »")
+    if collection in ("transcript", "mixed"):
+        other.pop("claude:transcript", None)
+    if collection in ("rollout", "transcript"):
+        text = (f"rollouts Codex lus passivement ({rollout} evenement(s))" if collection == "rollout"
+                else f"transcripts Claude Code lus passivement ({transcript} evenement(s))")
+        # * Appels tous lus dans les journaux, mais des hooks ont pu ecrire des marqueurs (debut de session, invites,
+        #   fin de tour) : les dire, jamais « aucun hook ».
+        text += (f" ; {hooks} evenement(s) de hooks sans appel d'outil (debut de session, invites, fin de tour)" if hooks
+                 else " ; aucun hook dans cette session : ni surcout de hook, ni duree « entre hooks »")
     elif collection == "hooks":
         text = f"hooks du client {client} ({hooks} evenement(s))"
     elif collection == "mixed":
-        text = f"hooks ({hooks} evenement(s)) et rollouts Codex ({rollout} evenement(s))"
+        text = " et ".join(f"{name} ({n} evenement(s))" for name, n in (
+            ("hooks", hooks), ("rollouts Codex", rollout), ("transcripts Claude Code", transcript)) if n)
     else:
         text = "origine des appels non etablie"
     if other:
         text += " ; imports complementaires : " + ", ".join(f"{k} ({v})" for k, v in sorted(other.items()))
-    return {"collection": collection, "hook_events": hooks, "rollout_events": rollout, "other_imports": other, "text": text}
+    return {"collection": collection, "hook_events": hooks, "rollout_events": rollout, "transcript_events": transcript,
+            "other_imports": other, "text": text}
