@@ -91,7 +91,11 @@ def _newest_rollout_activity(paths: Iterable[str], state: dict[str, Any] | None 
     """Activite la plus recente des rollouts : date de modification, ou heure de la derniere ligne ecrite. Sous Windows,
     la date d'un rollout que Codex garde ouvert reste celle de sa creation (constate le 2026-09-19). Un rollout deja
     importe et inchange depuis (`state`, etat de l'import) donne sa derniere ligne lue sans rien relire : un `.jsonl.zst`
-    devrait sinon etre decompresse en entier."""
+    devrait sinon etre decompresse en entier.
+    # ! Rollout inchange depuis sa lecture (meme signature) : sa derniere ligne seule, lue jusqu'au bout. Sa date de
+    #   modification ne dit rien de Codex : un dossier copie ou restaure garde la date de la copie (constate le
+    #   2026-12-11 : 251 rollouts copies puis lus jusqu'au bout, annonces « collecte probablement cassee »). Un rollout
+    #   que Codex ecrit encore change de taille, donc de signature : il passe par la branche suivante."""
     from agentwatch.collector import rollout_io as RIO
     tracked = (state or {}).get("files") or {}
     best: float | None = None
@@ -105,12 +109,14 @@ def _newest_rollout_activity(paths: Iterable[str], state: dict[str, Any] | None 
         st = tracked.get(RIO.state_key(p)) or {}
         if st.get("sig") and list(st["sig"]) == sig:
             ns = st.get("last_ns")
-        elif RIO.is_compressed(p):
+            a = ns / 1e9 if ns else m
+            best = a if best is None else max(best, a)
+            continue
+        if RIO.is_compressed(p):
             born = RIO.compressed_at_ns(p)
             unread.append((born / 1e9 if born is not None else float("inf"), m, p))
             continue
-        else:
-            ns = RIO.last_line_ns(p)
+        ns = RIO.last_line_ns(p)
         a = max(m, ns / 1e9) if ns else m
         best = a if best is None else max(best, a)
     # * `.jsonl.zst` jamais lu : sa derniere ligne precede sa compression (date de creation du fichier). Du plus
@@ -247,7 +253,18 @@ def _silent_detail(code: str, activity: float, origins: dict[str, int], where: s
         return f"activite dans {where} le {_fmt(activity)} mais aucun evenement dans le store"
     last = max(origins.values()) / 1e9
     return (f"activite dans {where} le {_fmt(activity)} mais dernier evenement le {_fmt(last)} "
-            f"({int((activity - last) / 60)} min sans evenement) : collecte probablement cassee")
+            f"({_gap(activity - last)} sans evenement) : collecte probablement cassee")
+
+
+def _gap(seconds: float) -> str:
+    """Duree lisible d'un silence : minutes jusqu'a 2 h, heures jusqu'a 2 jours, jours au-dela (« 15 j », pas
+    « 21882 min »)."""
+    minutes = int(seconds / 60)
+    if minutes < 120:
+        return f"{minutes} min"
+    if minutes < 48 * 60:
+        return f"{minutes // 60} h"
+    return f"{minutes // 1440} j"
 
 
 def _fix_start() -> str:

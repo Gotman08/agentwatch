@@ -16,12 +16,13 @@ import tempfile
 import time
 import unicodedata
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
 from agentwatch.adapters import base as B
 from agentwatch.collector import daemon as D
+from agentwatch.collector import health as H
 from agentwatch.collector import privacy as P
 from agentwatch.collector import rollouts as R
 from agentwatch.collector.store import EventStore
@@ -444,6 +445,58 @@ class TimestampTests(unittest.TestCase):
             self.assertIn("2026-11-23T09:27:16.737Z", {ev["received_time"] for ev in events})
             stamped = [ev["received_time"] for ev in events if ev["received_time"] in line_times]
             self.assertGreater(len(stamped), len(events) // 2)
+
+
+class CodexSilenceTests(unittest.TestCase):
+    """Sante de la collecte Codex sur un dossier de rollouts copie puis lu jusqu'au bout : pas de panne annoncee."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.home, self.sessions = root / "home", root / "sessions"
+        self.day = self.sessions.joinpath(*time.strftime("%Y %m %d", time.localtime()).split())
+        self.day.mkdir(parents=True)
+        self.home.mkdir()
+        (self.home / "config.json").write_text(json.dumps({"health": {"codex_sessions_dir": str(self.sessions)},
+                                                           "rollouts": {"background_priority": False}}), encoding="utf-8")
+        self.cfg = load_config(self.home)
+        self.store = EventStore(self.home, self.cfg)
+        # * Fil termine il y a 15 jours, fichier copie maintenant : date de modification de la copie, bien apres.
+        self.b = RolloutBuilder(ROOT)
+        self.b.t = datetime.now(timezone.utc) - timedelta(days=15, hours=1)
+        self.b.meta().turn("turn-1", "Merci de verifier le build.")
+        self.b.exec_("call_1", [self.b.cmd("exec-a", "git status", "ok")])
+        self.b.end_turn("turn-1")
+        self.path = self.day / f"rollout-2026-11-26T09-57-00-{ROOT}.jsonl"
+        self.path.write_text(self.b.text(), encoding="utf-8")
+        R.import_rollouts(self.store, self.cfg, [str(self.path)])
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _codex(self) -> dict:
+        return next(r for r in H.collection_status(self.home, self.cfg, self.store) if r["client"] == "codex")
+
+    def test_a_copied_rollout_read_to_the_end_is_not_a_silent_failure(self) -> None:
+        state = R.load_state(str(self.home))
+        last_ns = next(iter(state["files"].values()))["last_ns"]
+        self.assertGreater(self.path.stat().st_mtime - last_ns / 1e9, 14 * 86400)
+        self.assertAlmostEqual(H.client_activity_mtime("codex", self.cfg, state) or 0, last_ns / 1e9, delta=1)
+        row = self._codex()
+        self.assertEqual((row["state"], row["code"]), ("ok", "ok"), row["detail_fr"])
+        self.assertEqual([w for w in H.check_collection(self.home, self.cfg, self.store) if w["client"] == "codex"], [])
+
+    def test_a_rollout_written_after_its_import_is_still_a_silence_shown_in_days(self) -> None:
+        self.b.t = datetime.now(timezone.utc) - timedelta(minutes=1)
+        self.b.turn("turn-2", "Et maintenant ?")
+        self.path.write_text(self.b.text(), encoding="utf-8")       # * Codex ecrit encore, rien ne le lit
+        row = self._codex()
+        self.assertEqual((row["state"], row["code"]), ("stale", "silent_since_activity"))
+        self.assertIn("(15 j sans evenement)", row["detail_fr"])
+
+    def test_gaps_are_written_in_minutes_hours_or_days(self) -> None:
+        self.assertEqual([H._gap(s) for s in (45 * 60, 119 * 60, 2 * 3600, 47 * 3600 + 59 * 60, 48 * 3600, 21882 * 60)],
+                         ["45 min", "119 min", "2 h", "47 h", "2 j", "15 j"])
 
 
 if __name__ == "__main__":
