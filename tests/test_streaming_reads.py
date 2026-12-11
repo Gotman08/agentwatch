@@ -238,5 +238,86 @@ class ChunkedReadTests(unittest.TestCase):
                                     f"{p.name}: lecture impossible ([Errno 5] erreur d'entree-sortie)"])
 
 
+THREAD = "01a0cccc-0000-7000-8000-000000000003"
+ROLLOUT = f"rollout-2026-09-19T10-00-00-{THREAD}.jsonl"
+
+
+class SourceReadOrderTests(unittest.TestCase):
+    """Sources relues dans l'ordre du fichier : un rollout compresse n'est decompresse qu'une fois."""
+
+    OUTPUTS = ["rg: a.txt: No such file or directory (os error 2)", "aucune ligne", "rg: b.txt: No such file or directory",
+               "toujours rien", "fatal: not a git repository", "rien"]
+    CALL_ORDER = [5, 1, 3, 0, 4, 2]           # * appels fermes dans le desordre du rollout (appels paralleles)
+
+    def setUp(self) -> None:
+        try:
+            import zstandard   # type: ignore[import-not-found]
+        except ImportError:
+            raise unittest.SkipTest("zstandard absent : aucun rollout compresse a ecrire") from None
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        home, sessions = root / "home", root / "sessions"
+        day = sessions / "2026" / "09" / "19"
+        day.mkdir(parents=True)
+        home.mkdir()
+        (home / "config.json").write_text(json.dumps({"health": {"codex_sessions_dir": str(sessions)}}), encoding="utf-8")
+        P.ensure_key(home)
+        self.cfg = load_config(home)
+        lines = [json.dumps({"timestamp": "2026-09-19T10:00:00.000Z", "payload": {"output": out}}).encode() + b"\n"
+                 for out in self.OUTPUTS]
+        self.offsets = [sum(len(x) for x in lines[:i]) for i in range(len(lines))]
+        (day / (ROLLOUT + ".zst")).write_bytes(zstandard.ZstdCompressor().compress(b"".join(lines)))
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _calls(self, summary: str) -> list[Call]:
+        return [Call(key=f"k{i}", client="codex", session_id=THREAD, seq=n, category=S.CAT_SHELL, status=S.STATUS_ERROR,
+                     exit_code=1, error_summary=summary, params={"shell_heads": ["rg"], "command": "rg motif"},
+                     evidence={"source_end": {"file": ROLLOUT, "offset": self.offsets[i], "line": i + 1}})
+                for n, i in enumerate(self.CALL_ORDER)]
+
+    def _opens(self) -> Any:
+        return mock.patch.object(RIO, "open_rollout", wraps=RIO.open_rollout)
+
+    def test_error_causes_are_read_in_file_order_and_returned_in_call_order(self) -> None:
+        calls = self._calls("x")
+        with self._opens() as opened:
+            out = STATS._recover_from_source(self.cfg, calls)
+        self.assertEqual(opened.call_count, 1)                      # * avant : une decompression par retour en arriere
+        self.assertEqual(list(out), ["k0", "k4", "k2"])             # * ordre des appels, comme avant
+        self.assertEqual([out[k]["kind"] for k in out], ["rg", "git", "rg"])
+        self.assertEqual(out["k0"]["detail_source"], f"debut de la sortie relu dans {ROLLOUT}:1")
+
+    def test_error_cause_lookups_are_still_chosen_in_call_order(self) -> None:
+        with mock.patch.object(STATS, "MAX_SOURCE_LOOKUPS", 2):
+            out = STATS._recover_from_source(self.cfg, self._calls("x"))
+        self.assertEqual(list(out), [])                             # * appels relus : sources 5 et 1, sans erreur reconnue
+
+    def test_exit_statuses_read_sources_in_file_order_with_the_same_decisions(self) -> None:
+        calls = self._calls("a" * 400)                              # * resume tronque : la source est relue
+        with self._opens() as opened:
+            I.reinterpret_exit_status(calls, self.cfg)
+        self.assertEqual(opened.call_count, 1)
+        got = {c.key: (c.status, c.evidence.get("status_basis")) for c in calls}
+        found, fine = ("error", "error_found_in_source"), ("success", "reinterpreted_exit_code")
+        self.assertEqual(got, {"k0": found, "k1": fine, "k2": found, "k3": fine, "k4": found, "k5": fine})
+
+    def test_exit_status_lookups_are_still_chosen_in_call_order(self) -> None:
+        calls = self._calls("a" * 400)
+        with mock.patch.object(I, "MAX_SOURCE_LOOKUPS", 2):
+            I.reinterpret_exit_status(calls, self.cfg)
+        got = {c.key: c.evidence.get("status_basis") for c in calls}
+        # * Les deux premiers appels (sources 5 et 1) sont relus ; les autres restent indetermines (sortie tronquee).
+        self.assertEqual(got, {"k5": "reinterpreted_exit_code", "k1": "reinterpreted_exit_code",
+                               "k3": "undetermined_truncated_output", "k0": "undetermined_truncated_output",
+                               "k4": "undetermined_truncated_output", "k2": "undetermined_truncated_output"})
+
+    def test_unusable_sources_sort_last_without_error(self) -> None:
+        self.assertLess(I.source_read_order({"file": "a", "offset": 9}), I.source_read_order(None))
+        self.assertLess(I.source_read_order({"file": "a", "offset": 9}), I.source_read_order({"file": "a", "offset": "9"}))
+        self.assertLess(I.source_read_order({"file": "a", "offset": 9}), I.source_read_order({"file": "b", "offset": 0}))
+
+
 if __name__ == "__main__":
     unittest.main()

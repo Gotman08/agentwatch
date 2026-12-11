@@ -211,10 +211,13 @@ def _recover_from_source(cfg: dict[str, Any] | None, unclassified: list[Any]) ->
     key = R.source_key(cfg)                            # * None si aucune cle n'existe deja : on ne relit pas
     if key is None:
         return {}
+    from agentwatch.core.intent import source_read_order
     cache: dict[str, str | None] = {}
-    out: dict[str, dict[str, Any]] = {}
-    for c in unclassified[:MAX_SOURCE_LOOKUPS]:
-        src = c.evidence.get("source_end")
+    found: dict[int, dict[str, Any]] = {}
+    picked = unclassified[:MAX_SOURCE_LOOKUPS]         # * choisis dans l'ordre des appels...
+    # * ... mais relus dans l'ordre du fichier : un rollout compresse n'est decompresse qu'une fois (voir source_read_order).
+    for i in sorted(range(len(picked)), key=lambda i: source_read_order(picked[i].evidence.get("source_end"))):
+        src = picked[i].evidence.get("source_end")
         head, _complete = R.read_call_source(cfg, src, key, cache)
         if not head:
             continue
@@ -222,8 +225,8 @@ def _recover_from_source(cfg: dict[str, Any] | None, unclassified: list[Any]) ->
         if k["kind"] == "unclassified":
             continue                                   # * la source ne montre pas davantage : on n'invente rien
         k["detail_source"] = f"debut de la sortie relu dans {src.get('file')}:{src.get('line')}"
-        out[c.key] = k
-    return out
+        found[i] = k
+    return {picked[i].key: found[i] for i in sorted(found)}     # * dans l'ordre des appels, comme avant
 
 
 def error_breakdown(view: SessionView, limit: int = 12, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
