@@ -565,41 +565,34 @@ def _emit(text: str, out: str | None, what: str = "rapport") -> None:
         _out(text)
 
 
-def _session_views(home: Path, cfg: dict[str, Any], store: Any, *, client: str | None = None, project: str | None = None,
-                   only: tuple[str, str] | None = None, days: float | None = None) -> Any:
-    """Vues des sessions retenues, une a la fois (generateur). `days` : dernier evenement dans les N derniers jours,
-    lu dans l'index des sessions avant tout chargement."""
-    from agentwatch.collector import session_index as SI
-    from agentwatch.core.session import load_session, project_matches
+def _mcp_parts(cfg: dict[str, Any], store: Any, *, client: str | None = None, project: str | None = None,
+               only: tuple[str, str] | None = None, days: float | None = None) -> Any:
+    """Parties MCP (`mcp_report.mcp_part`) des sessions retenues, une a la fois (generateur). `days` : dernier evenement
+    dans les N derniers jours, lu dans l'index des sessions avant tout chargement. Parties gardees par session et filtre
+    `--project` avant chargement : reports/derived_cache.py."""
+    from agentwatch.reports import derived_cache as DC
+    from agentwatch.reports.mcp_report import mcp_part
     cutoff = time.time_ns() - int(days * 86_400e9) if days else None
-    try:
-        summaries = SI.store_summaries(str(home)) if cutoff is not None else {}
-    except Exception:  # noqa: BLE001 - index illisible : chaque session est chargee et jugee sur sa vue
-        summaries = {}
-    for c, skey, _ in list(store.iter_sessions()):
-        if (client and c != client) or (only and (c, skey) != only):
-            continue
-        if SI.outside_window(summaries, c, skey, cutoff):
-            continue
-        view = load_session(store, c, skey, cfg)
-        if cutoff is not None and view.last_ns is not None and view.last_ns < cutoff:
-            continue
-        if not project_matches(project, view.project_dir):
-            continue
-        yield view
+
+    def build(view: Any, _parts: tuple[str, ...], _client: str, _skey: str) -> dict[str, Any]:
+        return {"mcp": mcp_part(view, cfg)}
+
+    for _c, _k, _base, values in DC.collect(store, cfg, ("mcp",), build, client=client, project=project,
+                                            since_ns=cutoff, only=only, strict=False):
+        yield values["mcp"]
 
 
 def cmd_mcp(args: argparse.Namespace) -> int:
     """Serveurs MCP sur plusieurs sessions : cout en tokens (sorties et definitions), echecs, durees et conseils."""
     from agentwatch.collector.store import EventStore
-    from agentwatch.reports.mcp_report import mcp_rollup, render_mcp_markdown
+    from agentwatch.reports.mcp_report import mcp_rollup_parts, render_mcp_markdown
     home = home_dir(args.home)
     cfg = load_config(home)
     store = EventStore(home, cfg)
     _catch_up(home, cfg, store, args.client)
     only = _resolve_session(store, args.session, args.client) if args.session else None
-    rollup = mcp_rollup(_session_views(home, cfg, store, client=args.client, project=args.project, only=only,
-                                       days=None if only else args.days), cfg)
+    rollup = mcp_rollup_parts(_mcp_parts(cfg, store, client=args.client, project=args.project, only=only,
+                                         days=None if only else args.days), cfg)
     _emit(json.dumps(rollup, indent=2, ensure_ascii=False) if args.format == "json" else render_mcp_markdown(rollup), args.out)
     return 0
 
@@ -641,7 +634,12 @@ def cmd_compare(args: argparse.Namespace) -> int:
     cfg = load_config(home)
     store = EventStore(home, cfg)
     _catch_up(home, cfg, store, args.client)
-    views = [load_session(store, r["client"], r["session_key"], cfg) for r in list_sessions(store, cfg, client=args.client)]
+    rows = list_sessions(store, cfg, client=args.client)
+    if args.project:
+        # * Dossier du projet lu dans la ligne de la session (meme vue) avant de la charger ; verifie apres chargement
+        #   seulement quand la ligne ne le donne pas.
+        rows = [r for r in rows if "project_dir" not in r or project_matches(args.project, r["project_dir"])]
+    views = [load_session(store, r["client"], r["session_key"], cfg) for r in rows]
     if args.project:
         views = [v for v in views if project_matches(args.project, v.project_dir)]
     unreliable = [v for v in views if v.timing_unreliable_agents]
