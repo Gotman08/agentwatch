@@ -861,10 +861,78 @@ def cmd_compare(args: argparse.Namespace) -> int:
     return 0
 
 
+def _inspect_source(home: Path, cfg: dict[str, Any], session: str, client: str | None) -> tuple[str, Any, list[Any]]:
+    """(client, module d'export, fichiers sources) de la session a inspecter, resolus AVANT d'ouvrir la sortie.
+
+    # * Sans --client : le client que le store connait pour cet identifiant, sinon celui dont les journaux contiennent
+    #   la session. Constate le 2026-12-11 : le defaut codex repondait « aucun rollout pour la session » a un identifiant
+    #   Claude Code copie depuis `agentwatch sessions`.
+    """
+    from agentwatch.reports import inspect as codex_export
+    from agentwatch.reports import inspect_claude as claude_export
+    mods = {CLIENT_CODEX: codex_export, CLIENT_CLAUDE_CODE: claude_export}
+    other = {CLIENT_CODEX: CLIENT_CLAUDE_CODE, CLIENT_CLAUDE_CODE: CLIENT_CODEX}
+    if client:
+        candidates = [client]
+    else:
+        from agentwatch.collector.store import EventStore
+        known = {c for c, _k in EventStore(home, cfg).find_session(session) if c in mods}
+        candidates = sorted(known) if len(known) == 1 else [CLIENT_CODEX, CLIENT_CLAUDE_CODE]
+    found: dict[str, list[Any]] = {}
+    errors: list[str] = []
+    for c in candidates:
+        try:
+            files = mods[c].session_files(cfg, session)
+        except ValueError as exc:
+            if not (c == CLIENT_CLAUDE_CODE and str(exc).startswith("aucun transcript")):
+                errors.append(str(exc))         # * prefixe ambigu, identifiant invalide
+            continue
+        if files:
+            found[c] = list(files)
+    if len(found) > 1:
+        raise SystemExit(f"session {session!r} trouvee chez codex et chez claude-code : precisez --client")
+    if found:
+        c, files = next(iter(found.items()))
+        return c, mods[c], files
+    if errors:
+        raise SystemExit(" ; ".join(errors))
+    if client:
+        what = "aucun rollout Codex" if client == CLIENT_CODEX else "aucun transcript Claude Code"
+        raise SystemExit(f"{what} pour la session {session!r} (session {other[client]} ? --client {other[client]}, "
+                         "ou sans --client pour le deduire)")
+    raise SystemExit(f"aucun rollout Codex ni transcript Claude Code pour la session {session!r} (voir `agentwatch sessions`)")
+
+
+def _write_replacing(out_path: Path, write: Any) -> Any:
+    """Ecrit dans un fichier temporaire voisin, renomme sur `out_path` seulement en cas de succes : un echec ne laisse
+    ni fichier vide ni fichier existant tronque (constate le 2026-12-11 : --out sur un fichier existant et une session
+    mal tapee vidaient ce fichier)."""
+    import tempfile
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{out_path.name}.", suffix=".tmp", dir=str(out_path.parent))
+    try:
+        with open(fd, "w", encoding="utf-8", newline="\n") as fh:
+            result = write(fh)
+        # * Memes droits qu'une ecriture directe : ceux du fichier remplace, sinon ceux d'un nouveau fichier.
+        if out_path.exists():
+            shutil.copymode(out_path, tmp)
+        else:
+            mask = os.umask(0)
+            os.umask(mask)
+            os.chmod(tmp, 0o666 & ~mask)
+        os.replace(tmp, out_path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return result
+
+
 def cmd_inspect(args: argparse.Namespace) -> int:
     """Export detaille relu dans les journaux du client, secrets masques, fichier local."""
     from agentwatch.collector.store import EventStore
-    from agentwatch.reports import inspect as INS
     home = home_dir(args.home)
     cfg = load_config(home)
     filters = {k: getattr(args, k, None) for k in ("kinds", "role", "contains", "source_line")}
@@ -875,27 +943,27 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         raise SystemExit("--through-line necessite --run ou --list-runs")
     if getattr(args, "fields_only", False) and not (getattr(args, "run", None) and getattr(args, "fields", None)):
         raise SystemExit("--fields-only necessite --run et --field")
-    if args.client == "claude-code":
-        from agentwatch.reports import inspect_claude as INS
-    else:
+    since, until = _slice_bounds(args)
+    # * Session et fichiers sources resolus (introuvable, prefixe ambigu) avant toute ecriture.
+    client, INS, sources = _inspect_source(home, cfg, args.session, getattr(args, "client", None))
+    if client != CLIENT_CLAUDE_CODE:
         if run_view or any(v is not None for v in filters.values()):
             raise SystemExit("les filtres types de cette version concernent --client claude-code")
-        _auto_import_rollouts(home, cfg, EventStore(home, cfg))    # * parts calculees par appel a jour
-    since, until = _slice_bounds(args)
     ext = "md" if args.format == "markdown" else "jsonl"
     out_path = Path(args.out) if args.out else home / "exports" / f"{args.session[:13]}-{time.strftime('%Y%m%d-%H%M%S')}.{ext}"
     # * L'export ne doit jamais tronquer son propre journal source (ni un autre
     #   fil de la session), meme via un lien ou un chemin relatif equivalent.
-    try:
-        for item in INS.session_files(cfg, args.session):
-            source_path = Path(item[0] if isinstance(item, tuple) else item)
-            same = out_path.resolve() == source_path.resolve()
-            if not same and out_path.exists():
-                same = out_path.samefile(source_path)
-            if same:
-                raise ValueError("le fichier de sortie est un journal source : export refuse pour le preserver")
-    except ValueError as exc:
-        raise SystemExit(str(exc)) from None
+    for item in sources:
+        source_path = Path(item[0] if isinstance(item, tuple) else item)
+        same = out_path.resolve() == source_path.resolve()
+        if not same and out_path.exists():
+            same = out_path.samefile(source_path)
+        if same:
+            raise SystemExit("le fichier de sortie est un journal source : export refuse pour le preserver")
+    if out_path.is_dir():
+        raise SystemExit(f"--out designe un dossier : {out_path}")
+    if client != CLIENT_CLAUDE_CODE:
+        _auto_import_rollouts(home, cfg, EventStore(home, cfg))    # * parts calculees par appel a jour
     if run_view:
         from agentwatch.reports import inspect_runs
         try:
@@ -906,18 +974,15 @@ def cmd_inspect(args: argparse.Namespace) -> int:
                 result = inspect_runs.compact_answer(result)
         except ValueError as exc:
             raise SystemExit(str(exc)) from None
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(out_path, "w", encoding="utf-8", newline="\n") as fh:
-            inspect_runs.render(result, fh, args.format)
+        _write_replacing(out_path, lambda fh: inspect_runs.render(result, fh, args.format))
         _out(f"vue par run ecrite : {out_path} ({out_path.stat().st_size} octets) ; "
              "versions consignees uniquement, aucune consommation API ni economie deduite")
         return 0
-    out_path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        with open(out_path, "w", encoding="utf-8", newline="\n") as fh:
-            summary = INS.export_session(cfg, str(home), args.session, fh, thread=args.thread, since=since, until=until,
-                                         max_chars=args.max_chars, reasoning=args.reasoning, fmt=args.format,
-                                         conclusions=not args.no_conclusions, **(filters if args.client == "claude-code" else {}))
+        summary = _write_replacing(out_path, lambda fh: INS.export_session(
+            cfg, str(home), args.session, fh, thread=args.thread, since=since, until=until, max_chars=args.max_chars,
+            reasoning=args.reasoning, fmt=args.format, conclusions=not args.no_conclusions,
+            **(filters if client == CLIENT_CLAUDE_CODE else {})))
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
     flags = ", ".join(f"{k.strip('[]')} {v}" for k, v in summary["flags"].items() if v) or "aucun"
@@ -1776,7 +1841,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("inspect", help="export detaille d'une session (messages, appels, resultats, tokens), "
                                        "relu dans les journaux du client, secrets masques")
-    s.add_argument("--client", choices=SUPPORTED_CLIENTS, default="codex", help="client source (defaut : codex)")
+    s.add_argument("--client", choices=SUPPORTED_CLIENTS,
+                   help="client source (defaut : deduit de la session, par le store puis par les journaux des clients)")
     s.add_argument("--kind", dest="kinds", action="append", help="Claude : type canonique a garder (message, appel, resultat, notification...), repetable")
     s.add_argument("--role", choices=("user", "assistant", "tool"), help="Claude : role du contenu, resultats d'outils separes")
     s.add_argument("--contains", help="Claude : texte litteral insensible a la casse, recherche avant bornage")
