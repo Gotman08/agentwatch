@@ -137,6 +137,28 @@ class ClaudeCodeAdapter:
             ev["session_meta"]["effort"] = effort
         return ev
 
+    def parse_tool_end(self, start: dict[str, Any], payload: dict[str, Any], ctx: Any) -> dict[str, Any]:
+        """Fin d'appel (PostToolUse, PostToolUseFailure) sans relire l'entree : `start` est l'evenement rendu par
+        `parse_hook_payload` pour le debut du MEME appel (payload identique hors `hook_event_name`, `tool_input` compris,
+        meme contexte), non modifie depuis ; il est repris (et modifie) puis seule la reponse de `payload` est lue.
+
+        # * Meme resultat que `parse_hook_payload(payload)` : l'entete et la partie entree de `_parse_tool` ne lisent
+        #   que des champs communs aux deux payloads. Sert a l'import des transcripts, ou la fin suit son debut."""
+        fresh = S.empty_event()
+        ev = start
+        for k in ("event_id", "received_time", "received_time_ns"):
+            ev[k] = fresh[k]
+        name = payload.get("hook_event_name")
+        ev["hook_event_name"] = name if isinstance(name, str) else None
+        ev["phase"] = _PHASES.get(ev["hook_event_name"] or "", S.PHASE_UNKNOWN)
+        ev["evidence"] = {"payload_keys": sorted(str(k) for k in list(payload)[:40]),     # * en tete, comme a la lecture
+                          **{k: v for k, v in ev["evidence"].items() if k != "payload_keys"}}
+        if ev["phase"] == S.PHASE_END:
+            self._parse_response(ev, payload, ctx)
+        elif ev["phase"] == S.PHASE_FAILURE:
+            self._parse_failure(ev, payload, ctx)
+        return ev
+
     # ------------------------------------------------------------------ attentes
     def _parse_activity(self, ev: dict[str, Any], payload: dict[str, Any], ctx: Any) -> None:
         """Notification et PermissionRequest : marqueurs d'attente, sans aucun texte.

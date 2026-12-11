@@ -19,7 +19,8 @@
 # ! Confidentialite : appels construits comme des payloads de hook et passes par l'adaptateur Claude Code puis
 #   `sanitize_event` (memes parametres retenus, memes empreintes HMAC). Invites et messages : longueurs, empreintes de
 #   paragraphes et signatures MinHash (helpers des rollouts), jamais le texte. L'etat ne garde aucun texte : l'entree
-#   d'un appel encore ouvert entre deux passages est relue dans le transcript (octet de sa ligne).
+#   d'un appel encore ouvert entre deux passages est relue dans le transcript (octet de sa ligne). Pendant un passage,
+#   la fin d'un appel reprend son debut deja adapte (memoire seulement) : l'entree n'est analysee qu'une fois.
 # * Reprise ou bifurcation d'une session : le nouveau transcript commence par l'historique du parent recopie ligne a
 #   ligne (memes uuid, requestId, heures et usage ; seul sessionId change). Constate le 2026-12-07 : 7 sessions sur 114
 #   recopient 1 064 requetes d'une autre. Les lignes recopiees (uuid connu du transcript d'origine, voir
@@ -30,6 +31,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import os
@@ -58,6 +60,7 @@ _INTERRUPT = "[Request interrupted by user"
 _RAW = (("input", "input_tokens"), ("cache_write", "cache_creation_input_tokens"),
         ("cache_read", "cache_read_input_tokens"), ("output", "output_tokens"))
 _MAX_CLOSED, _MAX_EMIT, _MAX_API, _MAX_HELD = 50, 2000, 64, 2000
+_MAX_STARTS = 1000                         # * debuts d'appels gardes pour leur fin (`TranscriptReader._starts`)
 _SIGS: dict[bytes, Any] = {}               # * parametres MinHash par cle locale (calcules une fois par processus)
 _LINE_ERRORS = (TypeError, ValueError, KeyError, AttributeError, IndexError, OverflowError, RecursionError)
 # * Evenements d'une ligne recopiee qui restent ceux de la session : son debut, et l'etat de son contexte (inventaire).
@@ -221,6 +224,16 @@ def _init_state(state: dict[str, Any] | None) -> dict[str, Any]:
     return st
 
 
+def _tree_copy(v: Any) -> Any:
+    """Copie profonde d'un evenement (arbre JSON : dict, list, scalaires) ; 2,3 fois plus rapide que copy.deepcopy
+    (mesure le 2026-12-11 sur 635 debuts d'appels : 60 contre 140 us). Autre type : copy.deepcopy."""
+    if isinstance(v, dict):
+        return {k: _tree_copy(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_tree_copy(x) for x in v]
+    return v if v is None or isinstance(v, (str, int, float)) else copy.deepcopy(v)
+
+
 class TranscriptReader:
     """Lignes d'un transcript -> evenements AgentWatch. Etat serialisable (`st`) entre deux passages.
 
@@ -249,6 +262,7 @@ class TranscriptReader:
         self.events: list[dict[str, Any]] = []
         self._src: dict[str, Any] | None = None
         self._inputs: dict[str, Any] = {}       # * entrees des appels ouverts lues pendant CE passage (jamais dans l'etat)
+        self._starts: dict[str, tuple[dict[str, Any], str | None, bool, dict[str, Any]]] = {}   # * voir `_start_event`
         self._inh = False                       # * ligne en cours recopiee de l'historique d'une autre session
         self._more = False                      # * lecture bornee par `max_bytes` : la suite au passage suivant
         self.new_bad_lines = 0
@@ -737,7 +751,14 @@ class TranscriptReader:
                            **R.payload_facts(text, self.fp)})
 
     def _start_event(self, cid: str, call: dict[str, Any], ns: int | None, tool_input: Any) -> None:
-        ev = self._adapt({**self._payload(cid, call, tool_input), "hook_event_name": "PreToolUse"})
+        """Debut d'un appel. Appel encore ouvert : l'evenement rendu par l'adaptateur est garde en memoire pour sa fin
+        (`_starts` : payload hors entree, projet, entree absente, copie de l'evenement ; jamais dans l'etat), qui ne lit
+        alors que la reponse (`_end_event`)."""
+        payload = self._payload(cid, call, tool_input)
+        ev = self._adapt({**payload, "hook_event_name": "PreToolUse"})
+        if cid in self.st["calls"] and len(self._starts) < _MAX_STARTS:
+            payload["tool_input"] = None
+            self._starts[cid] = (payload, self._project(), tool_input is None, _tree_copy(ev))
         self._finish(ev, ns, self._eid("start", cid))
 
     def _held(self, cid: str, kind: str, ns: int | None, call: dict[str, Any]) -> bool:
@@ -876,20 +897,37 @@ class TranscriptReader:
         hook = self._hook(cid)
         if (hook and hook.get("end")) or self._held(cid, "end", ns, call):
             self._inputs.pop(cid, None)
+            self._starts.pop(cid, None)
             return
         self._end_event(cid, call, b, o, ns, text, tbytes, images, docs)
 
     def _end_event(self, cid: str, call: dict[str, Any], b: dict[str, Any], o: dict[str, Any], ns: int | None,
                    text: str, tbytes: int, images: int, docs: int) -> None:
         tur = o.get("toolUseResult")
-        payload = self._payload(cid, call, self._tool_input(cid, call))
+        payload = self._payload(cid, call, None)
+        # * Debut adapte pendant ce passage, dans le meme contexte : l'entree n'est ni relue ni analysee une 2e fois
+        #   (outil, empreinte, parametres, cible, commande shell : resultat identique). Sinon (fin lue a un passage
+        #   suivant, debut ecrit par les hooks ou retenu) : entree relue dans sa ligne et chemin complet.
+        start = self._starts.pop(cid, None)
+        if start is not None and (start[0] != payload or start[1] != self._project()):
+            start = None
+        if start is not None:
+            self._inputs.pop(cid, None)
+            missing = start[2]
+        else:
+            payload["tool_input"] = self._tool_input(cid, call)
+            missing = payload["tool_input"] is None
         if b.get("is_error") is True:
             payload.update({"hook_event_name": "PostToolUseFailure", "error": text or (tur if isinstance(tur, str) else None),
                             "is_interrupt": text.lstrip().startswith(_INTERRUPT)})
         else:
             payload.update({"hook_event_name": "PostToolUse", "tool_response": tur if tur is not None else b.get("content")})
-        ev = self._adapt(payload)
-        if payload["tool_input"] is None:
+        if start is not None:
+            ev = self.adapter.parse_tool_end(start[3], payload, self._ctx_cls(self.cfg, self.fp, self._project()))
+            ev["evidence"].pop("payload_keys", None)
+        else:
+            ev = self._adapt(payload)
+        if missing:
             ev["warnings"].append("tool_input not found again in the transcript")
         # * Taille lue par le modele (le contenu du bloc), pas la reponse structuree de l'outil.
         ev["output_size_bytes"], ev["output_size_source"] = tbytes, "transcript_tool_result_content"
