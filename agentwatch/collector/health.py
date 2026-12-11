@@ -410,6 +410,36 @@ def _w(client: str, code: str, message: str) -> dict[str, Any]:
     return {"client": client, "code": code, "level": LEVEL_WARN, "message": message}
 
 
+def _foreign_path(p: Any) -> bool:
+    """Chemin ecrit par un autre systeme : lettre de lecteur ou partage Windows lu sous POSIX, chemin POSIX lu sous
+    Windows."""
+    if not isinstance(p, str) or not p:
+        return False
+    if os.name == "nt":
+        return p.startswith("/") and not p.startswith("//")
+    return p.startswith("\\\\") or (len(p) > 2 and p[0].isalpha() and p[0].isascii() and p[1] == ":" and p[2] in "\\/")
+
+
+def _dir_key(p: str) -> str:
+    return os.path.normcase(os.path.realpath(os.path.expanduser(p)))
+
+
+def installed_elsewhere(home: Path | str, meta: dict[str, Any]) -> str | None:
+    """Hooks installes sur une autre machine (store copie) : chemins d'un autre systeme, ou autre dossier de donnees
+    que `home`. Rien n'y est verifiable ici (interpreteur, point d'entree, fichier de reglages du client) : rend une
+    ligne d'information, sans correction a lancer. None : installation de cette machine pour ce dossier.
+    # * Seuls les chemins qu'ecrit `configure` lui-meme (dossier de donnees, point d'entree, reglages du client) disent le
+    #   systeme : l'interpreteur peut venir de --python."""
+    installed_home = meta.get("home") if isinstance(meta.get("home"), str) and meta.get("home") else None
+    if any(_foreign_path(meta.get(k)) for k in ("home", "hook_entry", "config_path")):
+        where = installed_home or meta.get("config_path")
+        return "hooks installes sur une autre machine" + (f" ({where})" if where else "") + " : non verifiables ici"
+    if installed_home and _dir_key(installed_home) != _dir_key(str(home)):
+        return (f"hooks installes pour un autre dossier de donnees ({installed_home}), sur une autre machine sans "
+                f"doute : non verifiables ici")
+    return None
+
+
 def _install_warnings(client: str, meta: dict[str, Any]) -> list[dict[str, Any]]:
     """Configuration des hooks d'un client installe depuis ce dossier de donnees."""
     from agentwatch.installer import claude_code as IC
@@ -461,7 +491,9 @@ def check_collection(home: Path | str, cfg: dict[str, Any], store: EventStore | 
     out: list[dict[str, Any]] = []
     for client in SUPPORTED_CLIENTS:
         meta = read_install_meta(home, client)
-        if meta:
+        # * Store copie d'une autre machine : sa configuration des hooks n'est pas verifiable ici, et `configure`
+        #   installerait des hooks sur CETTE machine pour un store qu'elle ne collecte pas. doctor le dit, sans alarme.
+        if meta and not installed_elsewhere(home, meta):
             out.extend(_install_warnings(client, meta))
         row = rows.get(client) or {}
         if row.get("code") in _WARN_CODES and (meta or row.get("origins")):

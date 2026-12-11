@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import io
 import json
 import os
 import random
@@ -16,10 +17,12 @@ import tempfile
 import time
 import unicodedata
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
+from agentwatch import cli
 from agentwatch.adapters import base as B
 from agentwatch.collector import daemon as D
 from agentwatch.collector import health as H
@@ -497,6 +500,72 @@ class CodexSilenceTests(unittest.TestCase):
     def test_gaps_are_written_in_minutes_hours_or_days(self) -> None:
         self.assertEqual([H._gap(s) for s in (45 * 60, 119 * 60, 2 * 3600, 47 * 3600 + 59 * 60, 48 * 3600, 21882 * 60)],
                          ["45 min", "119 min", "2 h", "47 h", "2 j", "15 j"])
+
+
+class InstalledElsewhereTests(unittest.TestCase):
+    """Store copie d'une autre machine : ses hooks ne sont pas verifiables ici, sans alarme ni `configure` conseille."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name) / "home"
+        self.home.mkdir()
+        (self.home / "config.json").write_text(json.dumps({
+            "transcripts": {"claude_projects_dir": str(Path(self.tmp.name) / "projects"), "auto_import": False},
+            "health": {"codex_sessions_dir": str(Path(self.tmp.name) / "sessions")},
+            "rollouts": {"auto_import": False}}), encoding="utf-8")
+        self.cfg = load_config(self.home)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _meta(self, **meta: object) -> None:
+        p = H.install_meta_path(self.home, "claude-code")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps({"client": "claude-code", "configured_at": "2026-09-16T07:32:06Z", "scope": "local",
+                                 **meta}), encoding="utf-8")
+
+    def _windows_copy(self) -> None:
+        # * Cas reel : store Windows copie sur Linux (et l'inverse sous Windows).
+        if os.name == "nt":
+            self._meta(python="/usr/bin/python3", hook_entry="/home/alice/agentwatch/hook_entry.py",
+                       config_path="/home/alice/proj/.claude/settings.local.json", home="/home/alice/.agentwatch")
+        else:
+            self._meta(python="C:\\Python314\\pythonw.exe", hook_entry="C:\\Users\\nicol\\Desktop\\agentwatch\\hook_entry.py",
+                       config_path="C:\\Users\\nicol\\Documents\\Simplexe\\.claude\\settings.local.json",
+                       home="C:\\Users\\nicol\\.agentwatch")
+
+    def _doctor(self) -> str:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err), \
+                mock.patch.object(cli, "_client_version", return_value=(None, None)):
+            self.assertEqual(cli.main(["--home", str(self.home), "doctor", "--no-codex-trust"]), 0)
+        return out.getvalue() + err.getvalue()
+
+    def test_hooks_of_another_system_give_one_information_line(self) -> None:
+        self._windows_copy()
+        self.assertEqual([w for w in H.check_collection(self.home, self.cfg) if w["client"] == "claude-code"], [])
+        text = self._doctor()
+        self.assertIn("hooks installes sur une autre machine (", text)
+        self.assertIn(") : non verifiables ici", text)
+        self.assertEqual(text.count("non verifiables ici"), 1)
+        self.assertNotIn("configure --client claude-code --apply", text)
+        self.assertNotIn("panne silencieuse", text)
+        self.assertNotIn("n'existe plus", text)
+
+    def test_another_data_folder_is_not_checked_either(self) -> None:
+        other = Path(self.tmp.name) / "autre-home"
+        self._meta(python=str(Path(self.tmp.name) / "nope" / "python"), hook_entry=str(Path(self.tmp.name) / "x.py"),
+                   config_path=str(Path(self.tmp.name) / "settings.json"), home=str(other))
+        self.assertEqual(H.check_collection(self.home, self.cfg), [])
+        self.assertIn("autre dossier de donnees", H.installed_elsewhere(self.home, H.read_install_meta(self.home, "claude-code") or {}) or "")
+
+    def test_hooks_installed_here_are_still_checked(self) -> None:
+        self._meta(python=str(Path(self.tmp.name) / "nope" / "python"), config_path=str(Path(self.tmp.name) / "settings.json"),
+                   home=str(self.home.resolve()))
+        self.assertIsNone(H.installed_elsewhere(self.home, H.read_install_meta(self.home, "claude-code") or {}))
+        codes = [w["code"] for w in H.check_collection(self.home, self.cfg)]
+        self.assertIn("interpreter_missing", codes)
+        self.assertIn("panne silencieuse", self._doctor())
 
 
 if __name__ == "__main__":

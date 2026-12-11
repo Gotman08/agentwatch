@@ -1400,6 +1400,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         meta = _read_install_meta(home, client)
         if meta:
             _out(f"    configure le {meta.get('configured_at')} dans {meta.get('config_path')} (version alors : {meta.get('client_version')})")
+            from agentwatch.collector.health import installed_elsewhere
+            elsewhere = installed_elsewhere(home, meta)
+            if elsewhere:
+                _out(f"    {elsewhere}")
         if client == CLIENT_CLAUDE_CODE:
             for scope in ("user", "project", "local"):
                 p = IC.settings_path(scope)
