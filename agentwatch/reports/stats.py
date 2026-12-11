@@ -434,18 +434,26 @@ def session_tokens(view: SessionView) -> dict[str, Any] | None:
         _, best = max(enumerate(usages), key=lambda item: (as_count(item[1].get("requests")),
                                                          bool(item[1].get("usage_coverage")), item[0]))
         return dict(best)
-    per_thread: dict[str, dict[str, Any]] = {}
+    # * Un long fil Codex continue dans des PAGES (fichiers `<fil>_<page>`) : un total par fichier (`page_id`), le plus
+    #   complet de chacun, puis les fichiers du fil sont sommes (sinon une seule page comptait : 189 requetes sur 317).
+    per_file: dict[tuple[str, str], dict[str, Any]] = {}
     for u in rollout:
-        tid = str(u.get("thread_id") or "?")
-        if tid not in per_thread or as_count(u.get("requests")) > as_count(per_thread[tid].get("requests")):
-            per_thread[tid] = u
+        key = (str(u.get("thread_id") or "?"), str(u.get("page_id") or ""))
+        if key not in per_file or as_count(u.get("requests")) > as_count(per_file[key].get("requests")):
+            per_file[key] = u
+    per_thread: dict[str, list[dict[str, Any]]] = {}
+    for (tid, _page), u in per_file.items():
+        per_thread.setdefault(tid, []).append(u)
     names = {m.meta.get("agent_id"): m.meta for m in view.markers if m.phase == S.PHASE_SUBAGENT_START and m.meta.get("agent_id")}
     threads = []
-    for tid, u in per_thread.items():
+    for tid, us in per_thread.items():
+        u = us[0]
         meta = names.get(u.get("agent_id")) or {}
         threads.append({"thread_id": tid, "agent_id": u.get("agent_id"), "agent_type": meta.get("agent_type"),
-                        "agent_nickname": meta.get("agent_nickname"), "windows": u.get("windows"),
-                        **{k: as_count(u.get(k)) for k in _ROLLOUT_KEYS}})
+                        "agent_nickname": meta.get("agent_nickname"),
+                        # * fenetres numerotees pour le fil entier (une page reprend celle de sa base) : la plus haute
+                        "windows": u.get("windows") if len(us) == 1 else max(as_count(x.get("windows")) for x in us),
+                        **{k: sum(as_count(x.get(k)) for x in us) for k in _ROLLOUT_KEYS}})
     threads.sort(key=lambda r: -r["total_tokens"])
     tot: dict[str, Any] = {k: sum(r[k] for r in threads) for k in _ROLLOUT_KEYS}
     tot["uncached_input_tokens"] = tot["input_tokens"] - tot["cached_input_tokens"]
