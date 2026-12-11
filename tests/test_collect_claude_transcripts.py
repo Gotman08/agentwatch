@@ -410,6 +410,49 @@ class SubAgents(_Base):
         self.assertEqual(by["toolu_a2_R"].agent_id, "a2")
         self.assertIsNotNone(by["toolu_a2_R"].usage)
 
+    def test_background_agent_ends_and_workflow_agents_link_to_their_run(self) -> None:
+        # * Constate le 2026-12-11 : agents d'arriere-plan (110b9991 : 13 sur 13) toujours `not_observed`, leur fin
+        #   n'etant ecrite que par une notification de tache ; sous-agents de workflow (430e9532 : 304) sans lanceur.
+        tx = Tx()
+        tx.prompt("lance")
+        tx.tool("rA", "toolu_BG", "Agent", {"prompt": MISSION_2, "subagent_type": "general-purpose",
+                                            "run_in_background": True}, _usage(1, 100, 0, 10))
+        tx.result("toolu_BG", "Async agent launched", tur={"status": "async_launched", "agentId": "abg", "isAsync": True})
+        tx.tool("rB", "toolu_WF", "Workflow", {"script": "SECRET SCRIPT"}, _usage(1, 100, 100, 10))
+        tx.result("toolu_WF", "Workflow launched", tur={"status": "async_launched", "taskId": "w1",
+                                                        "taskType": "local_workflow", "runId": "wf_ab-12"})
+        note = ("<task-notification>\n<task-id>{}</task-id>\n<tool-use-id>{}</tool-use-id>\n<status>{}</status>\n"
+                "<summary>SECRET SUMMARY</summary>\n</task-notification>")
+        done = note.format("abg", "toolu_BG", "completed")
+        # * Une notification sous ses trois formes : un seul arret ; celle du workflow n'est pas celle d'un agent.
+        tx._row("queue-operation", operation="enqueue", content=done)
+        tx.attachment({"type": "queued_command", "prompt": done})
+        tx.prompt(done, prompt_id="p2", origin={"kind": "task-notification"})
+        tx._row("queue-operation", operation="enqueue", content=note.format("w1", "toolu_WF", "completed"))
+        tx.text("rC", "ok", _usage(1, 50, 200, 5), stop="end_turn")
+        self.put(f"{SID}.jsonl", tx.text_bytes())
+        for aid, rel, meta in (("abg", "", {"agentType": "general-purpose", "toolUseId": "toolu_BG"}),
+                               ("aw1", "workflows/wf_ab-12/", {"agentType": "workflow-subagent", "inWorkflowRun": True})):
+            sub = Tx(agent=aid)
+            sub.prompt("SECRET MISSION")
+            sub.tool("s1-" + aid, f"toolu_{aid}_R", "Read", {"file_path": os.path.join(CWD, "b.py")}, _usage(2, 300, 0, 8))
+            sub.result(f"toolu_{aid}_R", "B" * 50)
+            sub.text("s2-" + aid, "SECRET SUB REPLY", _usage(0, 60, 300, 12), stop="end_turn")
+            self.put(f"{SID}/subagents/{rel}agent-{aid}.jsonl", sub.text_bytes())
+            self.put(f"{SID}/subagents/{rel}agent-{aid}.meta.json", json.dumps(meta))
+        self.run_import()
+        evs = self.events()
+        stops = self.of(evs, S.PHASE_SUBAGENT_STOP)
+        self.assertEqual([(e["agent_id"], e["session_meta"]["task_status"]) for e in stops], [("abg", "completed")])
+        self.assertNotIn("SECRET", json.dumps(evs))
+        agents = {a.agent_id: a for a in self.view().agent_infos}
+        self.assertEqual((agents["abg"].link_basis, agents["abg"].end_state), ("exact:tool_response.agentId", "stopped"))
+        wf = next(c for c in self.view().calls if c.call_id == "toolu_WF")
+        self.assertEqual((agents["aw1"].link_basis, agents["aw1"].parent_call_seq, agents["aw1"].parent_agent_id),
+                         ("exact:workflow_run", wf.seq, "main"))
+        # * Relecture : aucun arret de plus.
+        self.assertEqual(self.run_import()["events_written"], 0)
+
     def test_unchanged_session_marker_is_not_rewritten(self) -> None:
         self.build()
         self.run_import()

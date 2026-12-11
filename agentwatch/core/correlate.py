@@ -182,7 +182,9 @@ class AgentInfo:
     resumes: int
     parent_call_key: str | None
     parent_call_seq: int | None
-    link_basis: str | None         # exact:tool_response.agentId | temporal_containment | ambiguous | None
+    # exact:tool_response.agentId | exact:collab_receivers | exact:workflow_run | exact:task_name | temporal_containment
+    # | ambiguous | None
+    link_basis: str | None
     model: str | None
     client_duration_ms: int | None
     usage: dict[str, Any] | None
@@ -519,6 +521,9 @@ def _agent_slots(view: SessionView) -> dict[str, dict[str, Any]]:
         if m.phase in (S.PHASE_SUBAGENT_START, S.PHASE_SUBAGENT_STOP) and aid_m:
             s = slot(str(aid_m))
             s["type"] = s["type"] or m.meta.get("agent_type")
+            run = _workflow_run(m.meta.get("agent_transcript_path"))
+            if run and not s.get("workflow_run_id"):
+                s["workflow_run_id"] = run
             if m.phase == S.PHASE_SUBAGENT_START:
                 for k in ("agent_nickname", "agent_path", "parent_thread_id", "depth"):
                     if s.get(k) is None and m.meta.get(k) is not None:
@@ -555,10 +560,28 @@ def _agent_slots(view: SessionView) -> dict[str, dict[str, Any]]:
     return ids
 
 
-def _exact_spawners(spawners: list[Call]) -> dict[str, tuple[Call, str]]:
+def _workflow_run(path: Any) -> str | None:
+    """Execution de workflow d'un sous-agent Claude Code : dossier `subagents/workflows/<runId>/` de son transcript."""
+    parts = path.replace("\\", "/").split("/") if isinstance(path, str) else []
+    for i in range(1, len(parts) - 2):
+        if parts[i] == "workflows" and parts[i - 1] == "subagents" and parts[i + 1]:
+            return parts[i + 1]
+    return None
+
+
+def _exact_spawners(spawners: list[Call],
+                    slots: dict[str, dict[str, Any]] | None = None) -> dict[str, tuple[Call, str]]:
     """Agent -> (appel lanceur, base) quand le lien est ecrit : agentId de la reponse Agent (Claude Code) ou fils
-    destinataires de l'appel spawn_agent (element CollabAgentToolCall, Codex)."""
+    destinataires de l'appel spawn_agent (element CollabAgentToolCall, Codex) ; avec les faits par agent (`slots`),
+    execution de workflow (runId de la reponse Workflow = dossier du transcript du sous-agent, Claude Code) ou chemin
+    rendu par spawn_agent (`task_name` = `agent_path` du fil, Codex).
+
+    # ! Constate le 2026-12-11 : 304 des 305 sous-agents de 430e9532 (workflows) et tous les fils lances par
+    #   spawn_agent de 01a1577d et 01a0c67a restaient sans appel lanceur, ces deux liens ecrits n'etant pas lus.
+    """
     exact: dict[str, tuple[Call, str]] = {}
+    runs: dict[str, Call] = {}
+    paths: dict[str, list[Call]] = {}
     for c in spawners:
         aid = c.evidence.get("spawned_agent_id")
         if isinstance(aid, str) and aid:
@@ -567,6 +590,23 @@ def _exact_spawners(spawners: list[Call]) -> dict[str, tuple[Call, str]]:
         for rid in receivers if isinstance(receivers, list) else []:
             if isinstance(rid, str) and rid:
                 exact.setdefault(rid, (c, "exact:collab_receivers"))
+        run = c.evidence.get("workflow_run_id")
+        if isinstance(run, str) and run:
+            runs.setdefault(run, c)
+        path = c.evidence.get("spawned_agent_path")
+        if isinstance(path, str) and path:
+            paths.setdefault(path, []).append(c)
+    for aid, s in (slots or {}).items():
+        if aid in exact:
+            continue
+        if s.get("workflow_run_id") in runs:
+            exact[aid] = (runs[s["workflow_run_id"]], "exact:workflow_run")
+        elif s.get("agent_path") in paths:
+            # * Meme chemin relance plus tard : le dernier appel lance avant le debut de l'agent.
+            cands = sorted(paths[s["agent_path"]], key=lambda c: c.order_ns)
+            first = s.get("core_first_ns") or s.get("first_ns")
+            before = [c for c in cands if first and c.order_ns and c.order_ns <= first]
+            exact[aid] = ((before or cands)[-1 if before else 0], "exact:task_name")
     return exact
 
 
@@ -659,7 +699,9 @@ def _build_agents(view: SessionView) -> list[AgentInfo]:
                 thread_usage[aid_u] = u
     transcript_usage = _transcript_agent_totals(view)
     spawners = [c for c in view.calls if c.category == S.CAT_AGENT]
-    exact = _exact_spawners(spawners)
+    # * Appel Workflow (Claude Code) : lanceur des sous-agents de son execution, par lien exact seulement.
+    runs = [c for c in view.calls if c.category != S.CAT_AGENT and c.evidence.get("workflow_run_id")]
+    exact = _exact_spawners(spawners + runs, ids)
     linked = {id(c) for c, _ in exact.values()}
     free_spawners = [c for c in spawners if id(c) not in linked]
     infos: list[AgentInfo] = []
@@ -849,6 +891,7 @@ def _apply_tool_event(ev: dict[str, Any], phase: str, ns: int, agent: str, epoch
                   "payload_failed_state",
                   "spawned_agent_id", "spawned_agent_type", "spawned_agent_model", "spawned_agent_status",
                   "spawned_agent_duration_ms", "spawned_agent_tool_calls", "spawned_agent_tool_stats",
+                  "spawned_agent_path", "workflow_run_id",
                   "state_fp", "result_phase", "timed_out", "exec_call_id", "read_only_hint", "call_identity_basis",
                   "rollout_item", "item_status", "web_action", "extension_action", "result_tools", "image_chars",
                   "collab_receivers", "collab_sender", "collab_status",

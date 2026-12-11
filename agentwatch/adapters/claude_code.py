@@ -332,6 +332,11 @@ class ClaudeCodeAdapter:
         _client_duration(ev, payload, resp)
         if isinstance(resp, dict) and ev["tool_name"] in ("Agent", "Task"):
             self._parse_agent_response(ev, resp)
+        if (isinstance(resp, dict) and (ev["tool_name"] == "Workflow" or resp.get("taskType") == "local_workflow")
+                and isinstance(resp.get("runId"), str) and resp["runId"]):
+            # * Outil Workflow : identifiant de l'execution, nom du dossier `subagents/workflows/<runId>/` de ses agents
+            #   (lien exact entre l'appel et les sous-agents qu'il lance).
+            ev["evidence"]["workflow_run_id"] = resp["runId"][:80]
         if isinstance(resp, dict):
             ev["output_truncated"] = resp.get("truncated") if isinstance(resp.get("truncated"), bool) else None
             if ev["tool_category"] == S.CAT_SHELL:
