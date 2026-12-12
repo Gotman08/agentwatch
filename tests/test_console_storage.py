@@ -14,6 +14,7 @@ from agentwatch.console import storage as STORAGE
 from agentwatch.console.ingest import project_basis
 from agentwatch.console.storage import (NO_PROJECT, NO_PROJECT_NAME, SCHEMA_VERSION, ConsoleDB, compress_event,
                                         decode_event, drop_sessions, normalize_project, pack, unpack)
+from agentwatch.core.correlate import build_session
 from agentwatch.core.schema import PHASE_SESSION_START
 from tests.test_console import Fixture
 
@@ -258,6 +259,33 @@ class ProjectTests(Fixture):
         self.assertEqual(by_call, {f'c{i}': ['start', 'end', 'observation'] for i in range(3)})
         self.assertEqual(outside, {'calls': 3, 'errors': 1, 'open': 1, 'events': 6})
         self.assertEqual(self.db.session_events(sid, 100, outside)[0][0]['call_id'], 'old-fail')
+
+    def test_session_events_limit_counts_each_agent_copy_of_an_ended_call(self):
+        # * Cas reel (01a1606e borne a 1 500 : 1 169 appels et 0 ouvert au lieu de 1 170 et 1) : le rollout d'un
+        #   sous-agent Codex fourche rejoue le debut du spawn_agent du parent sous son propre agent_id, sans fin ni
+        #   marque d'heritage. L'analyse complete en fait un appel ouvert distinct ; la fin du parent marquait tout le
+        #   call_id comme termine et la copie n'etait jamais comptee hors fenetre.
+        self.put(call_id='spawn', received_time_ns=self.ns)
+        self.put(call_id='spawn', agent_id='child', received_time_ns=self.ns + 1)
+        self.put(call_id='spawn', phase='end', status='success', received_time_ns=self.ns + 2)
+        # * Seule fin d'un agent heritee du parent (ecartee) : son debut propre reste un appel ouvert.
+        self.put(call_id='spawn', agent_id='other', received_time_ns=self.ns + 3)
+        self.put(call_id='spawn', agent_id='other', phase='end', status='error',
+                 evidence={'inherited_from_parent': True}, received_time_ns=self.ns + 4)
+        for i in range(3):
+            self.put(call_id=f'c{i}', received_time_ns=self.ns + 10 + i)
+            self.put(call_id=f'c{i}', phase='end', status='success', received_time_ns=self.ns + 20 + i)
+        while self.reader.step()['read']:
+            pass
+        with self.db.connect() as conn:
+            sid = conn.execute('SELECT id FROM sessions').fetchone()[0]
+        full = build_session(self.db.session_events(sid)[0], {})
+        outside = {}
+        window = build_session(self.db.session_events(sid, 6, outside)[0], {})
+        self.assertEqual(sorted(c.key for c in full.calls if c.status == 'open'), ['child|spawn', 'other|spawn'])
+        self.assertEqual(outside, {'calls': 3, 'errors': 0, 'open': 2, 'events': 5})
+        self.assertEqual((len(window.calls) + outside['calls'], outside['open']),
+                         (len(full.calls), sum(c.status == 'open' for c in full.calls)))
 
 
 if __name__ == '__main__':

@@ -222,7 +222,27 @@ def decode_event(blob: bytes, shared: dict[str, str] | None = None) -> dict[str,
 
 # * Cle d'appel d'un evenement d'appel dans la base : son call_id, sinon l'evenement seul (aucun appariement possible).
 _CALL_KEY = "COALESCE(NULLIF(call_id,''),'#'||id)"
+# * Agent d'un evenement dans la base, ecrit comme l'analyse l'ecrit (`agent_id or "main"`).
+_AGENT_KEY = "COALESCE(NULLIF(agent_id,''),'main')"
 _END_PHASES = ("end", "failure")
+
+
+def _inherited(ev: Any) -> bool:
+    """Evenement illisible, ou rejoue depuis le fil parent (enfant fourche) : l'analyse complete l'ecarte aussi."""
+    if not isinstance(ev, dict):
+        return True
+    evidence = ev.get("evidence")
+    return isinstance(evidence, dict) and evidence.get("inherited_from_parent") is True
+
+
+def _decoded(conn: sqlite3.Connection, ids: list[int]) -> Iterator[tuple[int, Any]]:
+    """(id, observation) des evenements `ids`, dans l'ordre de la session, decodes un par un (memoire constante)."""
+    for rid, blob in conn.execute("SELECT id,data FROM events WHERE id IN (SELECT value FROM json_each(?)) "
+                                  "ORDER BY at_ns,id", (encode(ids),)):
+        try:
+            yield rid, json.loads(zlib.decompress(blob))
+        except (zlib.error, ValueError):
+            yield rid, None
 
 
 def _outside_totals(conn: sqlite3.Connection, sid: str, groups: list[sqlite3.Row],
@@ -231,41 +251,42 @@ def _outside_totals(conn: sqlite3.Connection, sid: str, groups: list[sqlite3.Row
     un appel par agent et call_id, evenements herites du fil parent exclus, statut de la premiere fin, ouvert sans fin.
 
     # * Cout borne : une fin decodee par appel ; tous les evenements des seuls appels sans fin (rares).
+    # ! Fin ou non decidee par agent et call_id, jamais par call_id seul : un sous-agent Codex fourche rejoue le debut
+    #   du spawn_agent de son parent sous son propre agent_id, sans fin ni marque d'heritage. L'analyse complete en
+    #   fait un appel ouvert distinct ; la fin du parent marquait tout le call_id comme termine et la copie n'etait
+    #   jamais lue (01a1606e borne a 1 500 : 1 169 appels et 0 ouvert au lieu de 1 170 et 1).
     # ! Un echec shell peut etre requalifie a l'analyse (code 1 d'une recherche sans correspondance : `intent`) : les
     #   fins en echec passent par la meme correlation que la fenetre (`build_session`), sinon les erreurs hors fenetre
     #   etaient surcomptees (430e9532 : 349 au lieu de 343).
     """
-    ended = encode([g["k"] for g in groups if g["ended"]])
-    unended = encode([g["k"] for g in groups if not g["ended"]])
     phases = ",".join("?" * len(CALL_PHASES))
-    ends = ",".join("?" * len(_END_PHASES))
-    status: dict[str, str | None] = {}
+    owner: dict[int, tuple[str, str]] = {}
+    ends: list[int] = []
+    others: list[int] = []
+    for rid, agent, k, phase in conn.execute(
+            f"SELECT id,{_AGENT_KEY},{_CALL_KEY},phase FROM events WHERE session=? AND phase IN ({phases}) AND "
+            f"{_CALL_KEY} IN (SELECT value FROM json_each(?))", (sid, *CALL_PHASES, encode([g["k"] for g in groups]))):
+        owner[rid] = (agent, k)
+        (ends if phase in _END_PHASES else others).append(rid)
+    status: dict[tuple[str, str], str] = {}
     failed: list[dict[str, Any]] = []
-    for k, phase, blob in conn.execute(
-            f"SELECT {_CALL_KEY},phase,data FROM events WHERE session=? AND ("
-            f"(phase IN ({ends}) AND {_CALL_KEY} IN (SELECT value FROM json_each(?))) OR "
-            f"(phase IN ({phases}) AND {_CALL_KEY} IN (SELECT value FROM json_each(?)))) ORDER BY at_ns,id",
-            (sid, *_END_PHASES, ended, *CALL_PHASES, unended)):
-        try:
-            ev = json.loads(zlib.decompress(blob))
-        except (zlib.error, ValueError):
+    for rid, ev in _decoded(conn, ends):
+        key = owner[rid]
+        if key in status or _inherited(ev):
             continue
-        evidence = ev.get("evidence") if isinstance(ev, dict) else None
-        if not isinstance(ev, dict) or (isinstance(evidence, dict) and evidence.get("inherited_from_parent") is True):
-            continue
-        key = f"{ev.get('agent_id') or 'main'}|{k}"
-        if phase in _END_PHASES:
-            if status.get(key) is None:
-                status[key] = ev.get("status") or "unknown"
-                if status[key] in FAILED_STATUSES:
-                    failed.append(ev)
-        else:
-            status.setdefault(key, None)
+        status[key] = ev.get("status") or "unknown"
+        if status[key] in FAILED_STATUSES:
+            failed.append(ev)
+    # * Appel sans fin retenue (aucune, ou seulement des fins heritees) : ouvert s'il a un evenement propre.
+    opened: set[tuple[str, str]] = set()
+    for rid, ev in _decoded(conn, [rid for rid in others if owner[rid] not in status]):
+        if owner[rid] not in opened and not _inherited(ev):
+            opened.add(owner[rid])
     errors = 0
     if failed:
         from agentwatch.core.correlate import build_session      # * import tardif : la base n'en depend pas sinon
         errors = sum(1 for c in build_session(failed, cfg or {}).calls if c.status in FAILED_STATUSES)
-    return {"calls": len(status), "errors": errors, "open": sum(1 for s in status.values() if s is None),
+    return {"calls": len(status) + len(opened), "errors": errors, "open": len(opened),
             "events": sum(g["n"] for g in groups)}
 
 
@@ -495,8 +516,7 @@ class ConsoleDB:
                 room = max(limit - len(markers), limit // 2)
                 # * Un appel = ses evenements de meme call_id (un evenement sans call_id est seul) ; le plus recent
                 #   d'apres son premier evenement. Les appels entrent entiers, du plus recent au plus ancien.
-                groups = conn.execute(f"SELECT {_CALL_KEY} k,MIN(at_ns) first,COUNT(*) n,"
-                                      f"MAX(phase IN ('end','failure')) ended FROM events "
+                groups = conn.execute(f"SELECT {_CALL_KEY} k,MIN(at_ns) first,COUNT(*) n FROM events "
                                       f"WHERE session=? AND phase IN ({phases}) GROUP BY k ORDER BY first DESC,k DESC",
                                       (sid, *CALL_PHASES)).fetchall()
                 used = cut = 0
