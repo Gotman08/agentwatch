@@ -170,81 +170,168 @@ class ResumeReadBeforeItsFirstAnswer(_LineageBase):
 
     # * Constate le 2026-12-12 sur 75db8032 -> 36e019a5 : la derniere requete de l'origine n'est pas dans la reprise. Lue
     #   avant sa premiere reponse, la reprise passait pour l'origine (91 appels, 13 188 570 tokens) et l'origine pour sa
-    #   copie (0 appel) ; une fois une requete lue, la part n'est plus revue : l'erreur restait apres la reponse."""
+    #   copie (0 appel) ; une fois une requete lue, la part n'est plus revue : l'erreur restait apres la reponse.
+    # * Revue du 2026-12-12 : les lignes sans requete du plus petit ne decident pas. Ecrites dans l'origine apres le
+    #   debut de la reprise (commande locale, invite interrompue, ligne systeme), elles faisaient de la reprise l'origine
+    #   de tout l'historique."""
 
-    def _scenario(self, parent: Tx, keep: list[int], own_lines: int, expected: dict[str, list[str]]) -> None:
-        """Origine `parent` et reprise (lignes `keep` de l'origine, puis `own_lines` lignes propres : invite C, reponse r4)
-        lues de zero sous les deux ordres de dates ; puis, si la reprise n'avait pas sa reponse, la reponse ajoutee et
-        relue en incremental."""
-        own = _own(BASE + timedelta(hours=1), 1000, "C", "r4", 5)
+    def _scenario(self, parent: Tx, keep: list[int], own_lines: int, expected: dict[str, list[str]],
+                  own: Tx | None = None, tag: str = "") -> None:
+        """Origine `parent` et reprise (lignes `keep` de l'origine, puis les `own_lines` premieres lignes propres `own`,
+        par defaut invite C et reponse r4) lues de zero sous les deux ordres de dates ; puis, si la reprise n'avait pas
+        sa reponse, la suite ajoutee et relue en incremental."""
+        own = own or _own(BASE + timedelta(hours=1), 1000, "C", "r4", 5)
         now = time.time_ns()
         results = []
         for i, origin_first in enumerate((True, False)):
             self.put_lines(SID, _lines(parent, SID), now - (2 if origin_first else 1) * 10**9)
             self.put_lines(SID2, _lines(parent, SID2, keep) + _lines(own, SID2)[:own_lines],
                            now - (1 if origin_first else 2) * 10**9)
-            home, cfg = self.fresh_import(f"home{i}")
+            home, cfg = self.fresh_import(f"home{tag}{i}")
             got = {sid: self.counted(home, cfg, sid)[0] for sid in (SID, SID2)}
             self.assertEqual(got, expected, "origine d'abord" if origin_first else "copie d'abord")
-            if own_lines < 2:
+            if own_lines < len(own.lines):
                 self.put_lines(SID2, _lines(parent, SID2, keep) + _lines(own, SID2))
                 self.assertEqual(T.import_changed(str(home), cfg)["errors"], [])
                 got = {sid: self.counted(home, cfg, sid)[0] for sid in (SID, SID2)}
             results.append(got)
         self.assertEqual(results[0], {**expected, SID2: ["r4"]}, "la reponse lue ensuite ne change pas la part de l'origine")
         self.assertEqual(results[1], results[0])
-        final, cfg = self.fresh_import("home-final")
+        final, cfg = self.fresh_import(f"home{tag}-final")
         self.assertEqual({sid: self.counted(final, cfg, sid)[0] for sid in (SID, SID2)}, results[0],
                          "meme part qu'un import de zero des fichiers finaux")
 
+    @staticmethod
+    def _history() -> Tx:
+        tx = Tx(start=BASE)
+        tx.prompt("A", "p1")
+        tx.text("r1", "un", _usage(3, 100, 0, 10), stop="end_turn")
+        tx.prompt("B", "p2")
+        tx.text("r2", "deux", _usage(2, 50, 100, 20), stop="end_turn")
+        return tx
+
+    @staticmethod
+    def _placeholder(start: datetime) -> Tx:
+        """Lignes propres d'une bifurcation lancee pendant un tour : reponse `<synthetic>` a l'invite recopiee encore
+        sans reponse (748cfe7b -> 41c442be), puis invite C et reponse r4 une heure apres."""
+        tx = Tx(start=start)
+        tx.n = 1000
+        tx._row("assistant", message={"id": "s-1", "role": "assistant", "model": "<synthetic>",
+                                      "content": [{"type": "text", "text": "No response requested."}]})
+        tx.t = BASE + timedelta(hours=1)
+        tx.prompt("C", "p-r4")
+        tx.text("r4", "fait", _usage(1, 10, 100, 5), stop="end_turn")
+        return tx
+
     def test_origin_with_a_request_after_the_last_copied_one(self) -> None:
-        parent = Tx(start=BASE)
-        parent.prompt("A", "p1")
-        parent.text("r1", "un", _usage(3, 100, 0, 10), stop="end_turn")
-        parent.prompt("B", "p2")
-        parent.text("r2", "deux", _usage(2, 50, 100, 20), stop="end_turn")
+        # * 748cfe7b -> 41c442be : la bifurcation recopie l'invite p3 encore sans reponse et y repond `<synthetic>` ;
+        #   l'origine y repond (r3, pas dans la copie). Sa premiere ligne propre de conversation est une reponse du
+        #   modele : c'est l'origine, la copie ait-elle ou non deja une ligne propre.
+        parent = self._history()
         parent.prompt("B bis", "p3")
         parent.text("r3", "pas dans la reprise", _usage(1, 10, 100, 30), stop="end_turn")
-        self._scenario(parent, [0, 1, 2, 3], 1, {SID: ["r1", "r2", "r3"], SID2: []})
+        own = self._placeholder(BASE + timedelta(seconds=40))
+        for own_lines in (0, 1):
+            with self.subTest(own_lines=own_lines):
+                self._scenario(parent, [0, 1, 2, 3, 4], own_lines, {SID: ["r1", "r2", "r3"], SID2: []}, own, f"-{own_lines}-")
 
     def test_same_requests_whatever_the_file_dates(self) -> None:
         # * Origine sans requete apres la derniere recopiee : memes requetes des deux cotes. Sa ligne de fin de tour non
         #   recopiee precede l'invite de la reprise ; la date des fichiers (recopies : a l'envers) ne decide plus.
-        parent = Tx(start=BASE)
-        parent.prompt("A", "p1")
-        parent.text("r1", "un", _usage(3, 100, 0, 10), stop="end_turn")
-        parent.prompt("B", "p2")
-        parent.text("r2", "deux", _usage(2, 50, 100, 20), stop="end_turn")
+        parent = self._history()
         parent._row("system", subtype="stop_hook_summary")
         self._scenario(parent, [0, 1, 2, 3], 1, {SID: ["r1", "r2"], SID2: []})
 
     def test_resume_without_own_line_that_skipped_a_branch(self) -> None:
         # * 75db8032 : la requete r3 de l'origine est une branche abandonnee, suivie d'une ligne recopiee (message local)
-        #   plus recente. Meme sans ligne propre a la reprise, une ligne propre de l'origine anterieure a la derniere de
-        #   la reprise fait de l'autre l'origine.
-        parent = Tx(start=BASE)
-        parent.prompt("A", "p1")
-        parent.text("r1", "un", _usage(3, 100, 0, 10), stop="end_turn")
-        parent.prompt("B", "p2")
-        parent.text("r2", "deux", _usage(2, 50, 100, 20), stop="end_turn")
+        #   plus recente. Une ligne propre de l'origine anterieure a la derniere ligne commune fait de l'autre la copie,
+        #   avec ou sans ligne propre a la reprise (36e019a5 coupe a 376 et 385 lignes).
+        parent = self._history()
         parent.prompt("B bis", "p3")
         parent.text("r3", "branche abandonnee", _usage(1, 10, 100, 30), stop="end_turn")
         parent.block("local", {"type": "text", "text": "message local"}, {}, model="<synthetic>")
-        self._scenario(parent, [0, 1, 2, 3, 4, 6], 0, {SID: ["r1", "r2", "r3"], SID2: []})
+        for own_lines in (0, 1):
+            with self.subTest(own_lines=own_lines):
+                self._scenario(parent, [0, 1, 2, 3, 4, 6], own_lines, {SID: ["r1", "r2", "r3"], SID2: []}, tag=f"-{own_lines}-")
 
-    def test_line_rule_reads_both_ways(self) -> None:
-        # * Meme verdict quel que soit le transcript lu d'abord (`_copy_direction(b, a)` est l'inverse).
+    def test_origin_with_an_unanswered_prompt_left_out_of_the_copy(self) -> None:
+        # * Invite reeditee avant toute reponse (pX, absente de la copie) au milieu de l'historique, puis r3 non recopiee
+        #   en fin de fichier : la premiere ligne propre de l'origine, une invite, est anterieure a la derniere ligne
+        #   commune.
         parent = Tx(start=BASE)
         parent.prompt("A", "p1")
         parent.text("r1", "un", _usage(3, 100, 0, 10), stop="end_turn")
+        parent.prompt("B premiere version", "pX")
         parent.prompt("B", "p2")
-        parent.text("r2", "pas dans la reprise", _usage(2, 50, 100, 20), stop="end_turn")
-        own = _own(BASE + timedelta(hours=1), 1000, "C", "r4", 5)
-        o = self.put(f"{SID}.jsonl", ("\n".join(_lines(parent, SID)) + "\n").encode("utf-8"))
-        k = self.put(f"{SID2}.jsonl", ("\n".join(_lines(parent, SID2, [0, 1]) + _lines(own, SID2)[:1]) + "\n").encode("utf-8"))
-        po, pk = T._profile(o), T._profile(k)
-        self.assertIs(T._copy_direction(po, pk), True, "la reprise recopie l'origine")
-        self.assertIs(T._copy_direction(pk, po), False)
+        parent.text("r2", "deux", _usage(2, 50, 100, 20), stop="end_turn")
+        parent.prompt("B bis", "p3")
+        parent.text("r3", "pas dans la reprise", _usage(1, 10, 100, 30), stop="end_turn")
+        self._scenario(parent, [0, 1, 3, 4], 1, {SID: ["r1", "r2", "r3"], SID2: []})
+
+    def _late_lines(self, kind: str) -> Tx:
+        """Lignes sans requete ecrites dans l'origine deux heures apres le debut de sa reprise."""
+        tx = Tx(start=BASE + timedelta(hours=2))
+        tx.n = 2000
+        if kind == "commande locale":
+            tx._row("system", subtype="local_command", content="<command-name>/cost</command-name>")
+        elif kind == "invite interrompue":
+            tx.prompt("D", "p-late")
+            tx._row("user", message={"role": "user", "content": [{"type": "text", "text": "[Request interrupted by user]"}]})
+        else:
+            tx.prompt("D", "p-late")
+            tx._row("assistant", isApiErrorMessage=True,
+                    message={"id": "e-1", "role": "assistant", "model": "<synthetic>",
+                             "content": [{"type": "text", "text": "API Error: 500"}]})
+        return tx
+
+    def test_origin_line_without_request_after_the_copy(self) -> None:
+        # * Revue du 2026-12-12 : l'origine a p1..r2 puis, deux heures apres, une ligne sans requete ; la reprise recopie
+        #   p1..r2 et ajoute son invite et r3 une heure apres. La premiere ligne propre la plus ancienne (l'invite de la
+        #   reprise) faisait de la reprise l'origine : origine [], reprise r1, r2, r3, quel que soit l'ordre des dates.
+        parent = self._history()
+        own = _own(BASE + timedelta(hours=1), 1000, "C", "r3", 5)
+        expected = {SID: ["r1", "r2"], SID2: ["r3"]}
+        now = time.time_ns()
+        for kind in ("commande locale", "invite interrompue", "erreur d'API"):
+            late = self._late_lines(kind)
+            for i, origin_first in enumerate((True, False)):
+                with self.subTest(kind, origin_first=origin_first):
+                    self.put_lines(SID, _lines(parent, SID) + _lines(late, SID), now - (2 if origin_first else 1) * 10**9)
+                    self.put_lines(SID2, _lines(parent, SID2) + _lines(own, SID2), now - (1 if origin_first else 2) * 10**9)
+                    home, cfg = self.fresh_import(f"late-{kind}-{i}")
+                    self.assertEqual({sid: self.counted(home, cfg, sid)[0] for sid in (SID, SID2)}, expected)
+                    self.assertEqual(T._copy_direction(T._profile(str(self.slug / f"{SID}.jsonl")),
+                                                       T._profile(str(self.slug / f"{SID2}.jsonl"))), True)
+            with self.subTest(kind, lecture="incrementale"):
+                # * Lue avant la ligne tardive, puis apres : meme part qu'un import de zero des fichiers finaux.
+                self.put_lines(SID, _lines(parent, SID), now - 2 * 10**9)
+                self.put_lines(SID2, _lines(parent, SID2) + _lines(own, SID2), now - 3 * 10**9)
+                home, cfg = self.fresh_import(f"late-{kind}-inc")
+                self.put_lines(SID, _lines(parent, SID) + _lines(late, SID))
+                self.assertEqual(T.import_changed(str(home), cfg)["errors"], [])
+                self.assertEqual({sid: self.counted(home, cfg, sid)[0] for sid in (SID, SID2)}, expected)
+
+    def test_line_rule_reads_both_ways(self) -> None:
+        # * Meme verdict quel que soit le transcript lu d'abord (`_copy_direction(b, a)` est l'inverse) : bifurcation
+        #   dont la reponse `<synthetic>` precede ou suit celle de l'origine, reprise dont l'origine a une ligne tardive.
+        parent = self._history()
+        parent.prompt("B bis", "p3")
+        parent.text("r3", "pas dans la reprise", _usage(1, 10, 100, 30), stop="end_turn")
+        late = self._late_lines("commande locale")
+        cases = {"reponse synthetique avant celle de l'origine": (parent.lines, [0, 1, 2, 3, 4],
+                                                                  self._placeholder(BASE + timedelta(seconds=2.1)).lines[:1]),
+                 "reponse synthetique apres": (parent.lines, [0, 1, 2, 3, 4],
+                                               self._placeholder(BASE + timedelta(seconds=40)).lines[:1]),
+                 "ligne tardive de l'origine": (parent.lines[:4] + late.lines, [0, 1, 2, 3],
+                                                _own(BASE + timedelta(hours=1), 1000, "C", "r4", 5).lines)}
+        for name, (origin, keep, mine) in cases.items():
+            with self.subTest(name):
+                o = self.put(f"{SID}.jsonl", ("\n".join(origin) + "\n").encode("utf-8"))
+                copy = [ln for i, ln in enumerate(origin) if i in keep] + mine
+                k = self.put(f"{SID2}.jsonl", ("\n".join(ln.replace(SID, SID2) for ln in copy) + "\n").encode("utf-8"))
+                po, pk = T._profile(o), T._profile(k)
+                self.assertIs(T._copy_direction(po, pk), True, "la reprise recopie l'origine")
+                self.assertIs(T._copy_direction(pk, po), False)
 
 
 class LiveResume(_LineageBase):
