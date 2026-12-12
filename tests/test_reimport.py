@@ -591,6 +591,21 @@ class CodexSafetyTests(_CodexOld):
         self.assertEqual(R.import_changed_rollouts(self.store, self.cfg)["files_read"], 0)
         self.assertEqual(self.snapshot(), before)
 
+    def test_file_deleted_between_the_plan_and_the_reread_is_caught_at_the_set_aside(self) -> None:
+        paths = self.old_store()
+        before, files = self.snapshot(), R.load_state(str(self.home))["files"]
+        plan = RI.plan_codex(self.home, self.cfg)
+        RI.mark_codex(self.home, plan)
+        os.unlink(paths[1])                      # * apres le plan de `reimport`, avant sa relecture
+        _forget_caches()
+        RI.run_codex(self.store, self.cfg, plan)
+        self.assertEqual(self.snapshot(), before, "rien deplace, rien relu")
+        state = R.load_state(str(self.home))
+        self.assertEqual(state["files"], files)
+        self.assertNotIn("reimport", state)
+        self.assertEqual(state["reimport_kept"], [ROOT])
+        self.assertEqual(self.retired(), [])
+
     def test_interrupted_set_aside_resumes_in_the_same_folder(self) -> None:
         paths = self.old_store()
         self.mark()
@@ -790,6 +805,25 @@ class ClaudeSafetyTests(_Requests, _ClaudeHome):
         self.assertEqual(len(relu), 1, "relecture partielle mise de cote, jamais supprimee")
         self.assertEqual(T.import_changed(str(self.home), self.cfg)["files_read"], 0, "etats de lecture remis")
         self.assertEqual({sid: self.snapshot(sid) for sid in (SID, SID2)}, before)
+
+    def test_transcript_deleted_after_the_listing_is_caught_at_the_set_aside(self) -> None:
+        before = self.old_resume()
+        self.mark()
+        real = T._forget_missing
+
+        def listed_then_deleted(*a: Any, **k: Any) -> int:
+            n = real(*a, **k)
+            os.unlink(self.slug / f"{SID}.jsonl")    # * efface juste apres la liste des transcripts
+            return n
+
+        with mock.patch.object(T, "_forget_missing", listed_then_deleted):
+            T.import_changed(str(self.home), self.cfg)
+        _forget_caches()
+        self.assertEqual({sid: self.snapshot(sid) for sid in (SID, SID2)}, before, "rien deplace, rien relu")
+        index = T.load_index(str(self.home))
+        self.assertFalse(any(isinstance(s.get("reimport"), dict) for s in index["sessions"].values()))
+        self.assertFalse(Path(RI.retired_root(self.home, "claude-code")).exists())
+        self.assertIsNone(RI.notice(RI.stored_counts(self.home)))
 
     def test_interrupted_group_set_aside_resumes_in_the_same_folders(self) -> None:
         self.old_resume()

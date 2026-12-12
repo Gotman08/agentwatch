@@ -202,7 +202,20 @@ et par session, et marqueurs d'inventaire du contexte. Etat de lecture : `<home>
   evenements restent ceux de l'ancienne lecture (reprise lue a l'envers, liens de sous-agents, champs de
   signalement). `agentwatch reimport` relit ensemble tous les transcripts d'un groupe de reprises (meme projet et meme
   premiere requete, ou copie declaree) ; un groupe dont un transcript a disparu est garde tel quel (relu seul, il
-  compterait autrement l'historique recopie). Voir la section des rollouts plus bas.
+  compterait autrement l'historique recopie, et les evenements du fichier disparu seraient perdus). Un transcript
+  disparu est repere de trois facons : entree d'index dont le fichier manque ; fichier oublie par l'index (compte dans
+  la session, `forgotten`, avec la premiere requete d'un transcript principal, `forgotten_head`, qui garde la session
+  dans son groupe), quelle que soit la version du lecteur qui l'avait lu ; store d'une version qui n'en gardait pas
+  trace : fichier source (`evidence.source.file`) ou sous-agent d'un evenement des segments qu'aucun transcript
+  present ne porte (lecture des segments par le plan de `reimport` seulement, jamais par l'import ni `sessions`). Un
+  transcript efface APRES la marque (relecture interrompue) annule la relecture du groupe : chaque session redevient
+  ce qu'elle etait (voir [installation.md](installation.md#mise-a-jour-dun-store-reimport)). Voir la section des
+  rollouts plus bas.
+- Version du lecteur d'un transcript : dans son entree d'index et dans son etat de lecture
+  (`import/claude-transcripts/<empreinte>.json`), ecrit juste apres les segments ; l'index n'est enregistre que toutes
+  les 30 s pendant un rattrapage. Un arret entre les deux (coupure) laisse un etat sans entree : la version est celle
+  de l'etat, et une session lue par ce lecteur n'est pas annoncee comme ancienne. Un etat d'une version precedente
+  n'en porte pas : la session reste a relire.
 - Rien d'autre que des nombres, des identifiants, des empreintes et des signatures MinHash n'est garde : ni
   prompt, ni reponse, ni resultat d'outil en clair.
 
@@ -283,8 +296,11 @@ ne le relit pas (ses evenements gardent leurs identifiants et le premier eveneme
 restent. `sessions` et `doctor` le disent en une ligne, avec la commande qui corrige : `agentwatch reimport` (voir
 [installation.md](installation.md#mise-a-jour-dun-store-reimport)). Elle met de cote (deplace) les seuls segments
 d'IMPORT de la session (`-rollout`, `-transcript`) sous `<home>/import/retired-sessions/reimport/<client>/`, remet a
-zero l'etat de ses fichiers et les relit depuis le debut ; les segments des hooks restent en place. Un import dans un
-`--home` neuf applique aussi tout.
+zero l'etat de ses fichiers et les relit depuis le debut ; les segments des hooks restent en place. Le deplacement a
+lieu avant la lecture du PREMIER fichier de la session, marque ou non (sous-agent ne depuis la marque, base d'une
+page jamais lue) : des segments ecrits avant lui partiraient avec les anciens. Un fichier de la session efface apres
+la marque annule la relecture (Codex : fil archive ou efface ; l'etat d'avant la marque est garde dans la marque,
+`prev`). Un import dans un `--home` neuf applique aussi tout.
 
 | Ligne du rollout | Evenement AgentWatch |
 |---|---|
