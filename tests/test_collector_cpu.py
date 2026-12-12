@@ -450,6 +450,40 @@ class TimestampTests(unittest.TestCase):
             stamped = [ev["received_time"] for ev in events if ev["received_time"] in line_times]
             self.assertGreater(len(stamped), len(events) // 2)
 
+    def test_stored_early_millisecond_is_read_from_the_ns(self) -> None:
+        # * Store ecrit avant la correction (cas reels 110b9991 et 01a1a265) : texte stocke d'une milliseconde en avance,
+        #   jamais reecrit. Debut, fin, appels et marqueurs prennent l'heure des nanosecondes, a la lecture.
+        from agentwatch.core.correlate import build_session
+        t0 = iso_to_ns("2026-11-23T09:27:16.737Z")
+        assert t0 is not None
+
+        def ev(phase: str, ns: int, stored: str | None, **kw: object) -> dict[str, object]:
+            e = S.empty_event()
+            e.update({"client": "codex", "session_id": "s1", "phase": phase, "received_time_ns": ns, **kw})
+            e["received_time"] = stored
+            return e
+
+        events = [ev(S.PHASE_SESSION_START, t0, "2026-11-23T09:27:16.736Z"),
+                  ev(S.PHASE_START, t0 + 1_000_000, "2026-11-23T09:27:16.737Z", call_id="c1", tool_name="Bash",
+                     tool_category=S.CAT_SHELL),
+                  ev(S.PHASE_END, t0 + 263_000_000, "2026-11-23T09:27:16.999Z", call_id="c1", tool_name="Bash",
+                     tool_category=S.CAT_SHELL, status=S.STATUS_SUCCESS),
+                  ev(S.PHASE_TURN_END, t0 + 1_263_000_000, "2026-11-23T09:27:17.999Z")]
+        stored_ids = [e["event_id"] for e in events]
+        view = build_session(events, {})
+        self.assertEqual((view.first_time, view.last_time), ("2026-11-23T09:27:16.737Z", "2026-11-23T09:27:18.000Z"))
+        call = view.calls[0]
+        self.assertEqual((call.start_time, call.end_time), ("2026-11-23T09:27:16.738Z", "2026-11-23T09:27:17.000Z"))
+        self.assertEqual([m.time for m in view.markers], ["2026-11-23T09:27:16.737Z", "2026-11-23T09:27:18.000Z"])
+        # * Rien de reecrit : texte stocke, identifiants et ordre inchanges.
+        self.assertEqual(events[0]["received_time"], "2026-11-23T09:27:16.736Z")
+        self.assertEqual([e["event_id"] for e in events], stored_ids)
+        self.assertEqual(call.event_ids, stored_ids[1:3])
+        # * Sans heure en nanosecondes : le texte stocke, comme avant.
+        bare = ev(S.PHASE_SESSION_START, 0, "2026-11-23T09:27:16.736Z")
+        bare["received_time_ns"] = None
+        self.assertEqual(build_session([bare], {}).markers[0].time, "2026-11-23T09:27:16.736Z")
+
 
 class CodexSilenceTests(unittest.TestCase):
     """Sante de la collecte Codex sur un dossier de rollouts copie puis lu jusqu'au bout : pas de panne annoncee."""
