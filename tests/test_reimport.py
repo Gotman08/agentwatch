@@ -699,7 +699,8 @@ class CodexSafetyTests(_CodexOld):
         self.assertEqual(R.import_changed_rollouts(self.store, self.cfg)["files_read"], 0)
         self.assertEqual({sid: self.snapshot(sid) for sid in (ROOT, PAGE)}, before)
 
-    def test_undo_cut_after_its_first_step_ends_even_if_the_file_comes_back(self) -> None:
+    def cut_undo_then_file_back(self) -> tuple[list[str], dict[str, Any]]:
+        """Annulation coupee apres sa 1re etape (relecture partielle mise de cote), puis le fichier revient."""
         paths = self.old_store()
         before = self.snapshot()
         self.mark()
@@ -713,6 +714,16 @@ class CodexSafetyTests(_CodexOld):
         _forget_caches()
         direct = R.import_rollouts(self.store, self.cfg, paths, max_bytes=0)
         self.assertEqual((direct["files"], direct["events"]), (0, 0), "relecture directe : rien lu avant la fin de l'annulation")
+        return paths, before
+
+    def test_undo_cut_after_its_first_step_is_ended_by_the_collector_even_if_the_file_comes_back(self) -> None:
+        _paths, before = self.cut_undo_then_file_back()
+        R.import_changed_rollouts(self.store, self.cfg)
+        self.assertEqual(self.snapshot(), before, "annulation terminee, rien compte deux fois")
+        self.assertNotIn("reimport", R.load_state(str(self.home)))
+
+    def test_undo_cut_after_its_first_step_is_ended_by_reimport_even_if_the_file_comes_back(self) -> None:
+        _paths, before = self.cut_undo_then_file_back()
         code, out, err = self.main("reimport")
         self.assertEqual(code, 0, out + err)
         self.assertIn("relecture annulee", out)
@@ -932,6 +943,26 @@ class ClaudeSafetyTests(_Requests, _ClaudeHome):
         self.assertEqual({sid: self.snapshot(sid) for sid in (SID, SID2)}, before, "annulation terminee, rien perdu")
         index = T.load_index(str(self.home))
         self.assertFalse(any(isinstance(s.get("reimport"), dict) for s in index["sessions"].values()))
+
+    def test_refused_undo_step_reads_nothing_of_the_group(self) -> None:
+        before = self.old_resume()
+        self.mark()
+        T.import_changed(str(self.home), self.cfg, only={SID2})
+        os.unlink(self.slug / f"{SID}.jsonl")
+        _forget_caches()
+        with mock.patch.object(RI, "move_back", return_value="PermissionError: refus", create=True):
+            out = T.import_changed(str(self.home), self.cfg)      # * 1re etape faite, la 2e refusee
+        self.assertTrue(any("non remis" in e for e in out["errors"]), out["errors"])
+        with open(self.slug / f"{SID2}.jsonl", "ab") as fh:
+            fh.write(b"\n")                                     # * la copie change entre-temps
+        _forget_caches()
+        with mock.patch.object(RI, "move_back", return_value="PermissionError: refus", create=True):
+            out = T.import_changed(str(self.home), self.cfg)
+        self.assertEqual(out["files_read"], 0, "rien relu tant que l'annulation n'est pas finie")
+        _forget_caches()
+        T.import_changed(str(self.home), self.cfg)
+        _forget_caches()
+        self.assertEqual({sid: self.snapshot(sid) for sid in (SID, SID2)}, before, "rien compte deux fois")
 
     def test_session_of_this_reader_stopped_before_the_index_is_saved_is_not_old(self) -> None:
         self.resume()
