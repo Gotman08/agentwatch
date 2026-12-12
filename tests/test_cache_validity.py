@@ -23,6 +23,7 @@ from unittest import mock
 from agentwatch import cli
 from agentwatch.collector import rollout_io as RIO
 from agentwatch.collector import rollouts as R
+from agentwatch.collector import session_index as SI
 from agentwatch.collector.store import EventStore, ReadFailure, read_failed
 from agentwatch.config import load_config
 from agentwatch.core import session as CS
@@ -272,6 +273,60 @@ class SessionRowsTests(_Store):
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(cli.main(argv), 0)
         self.assertIn(("claude-code", "p2s1"), seen)          # * avant : ecartee d'apres la ligne perimee
+
+
+# ---------------------------------------------------------------------------------------------- index par client
+class IndexVersionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.cfg = load_config(self.home)
+        for client, sid in (("claude-code", "cl1"), ("codex", "cx1")):
+            s = Synth(self.home, client=client, session_id=sid)
+            s.session_start(); s.user_prompt(); s.bash("ls", "a"); s.stop()
+            store = EventStore(self.home, self.cfg)
+            store.compact_session(client, store.session_dir(client, sid).name)
+        self.dirs = {c: next((self.home / "segments" / c).iterdir()) for c in ("claude-code", "codex")}
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_version_1_index_stays_valid_outside_codex(self) -> None:
+        for d in self.dirs.values():
+            SI._KNOWN.clear()
+            SI.segments_summary(str(d))
+            doc = json.loads((d / SI.INDEX_NAME).read_text(encoding="utf-8"))
+            doc["v"] = 1
+            (d / SI.INDEX_NAME).write_text(json.dumps(doc), encoding="utf-8")
+        SI._KNOWN.clear()
+        reads: list[str] = []
+        real = SI._read_segment
+
+        def spy(path: str) -> Any:
+            reads.append(Path(path).parent.parent.name)
+            return real(path)
+        with mock.patch.object(SI, "_read_segment", spy):
+            for d in self.dirs.values():
+                SI.segments_summary(str(d))
+        self.assertEqual(reads, ["codex"])                       # * heures Codex recalculees, index Claude garde
+        self.assertEqual(json.loads((self.dirs["codex"] / SI.INDEX_NAME).read_text(encoding="utf-8"))["v"], 2)
+        # * Changement de version suivant : l'index 1 n'est plus valable nulle part, sauf a mettre le tableau a jour.
+        self.assertTrue(SI._load_index(str(self.dirs["claude-code"])))
+        with mock.patch.object(SI, "INDEX_VERSION", 3):
+            self.assertEqual(SI._load_index(str(self.dirs["claude-code"])), {})
+
+    def test_version_1_store_cache_keeps_claude_entries_only(self) -> None:
+        SI._KNOWN.clear()
+        SI.store_summaries(str(self.home))
+        path = self.home / "index" / "sessions.json"
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(len(doc["sessions"]), 2)
+        doc["v"] = 1
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        self.assertEqual([k.split("/")[0] for k in SI._load_cache(str(path))], ["claude-code"])
+        doc["v"] = 0
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        self.assertEqual(SI._load_cache(str(path)), {})
 
 
 if __name__ == "__main__":

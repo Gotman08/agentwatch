@@ -29,6 +29,7 @@ import os
 import time
 from typing import Any, Iterable
 
+from agentwatch import CLIENT_CODEX
 from agentwatch.collector.store import (ORIGIN_IMPORT, SEGMENTS_DIRNAME, SPOOL_DIRNAME, atomic_write_json,
                                         event_origin, longpath, spool_name_info)
 from agentwatch.core.schema import dates_activity
@@ -36,6 +37,13 @@ from agentwatch.core.schema import dates_activity
 INDEX_NAME = "_index.json"
 # * 2 : reglages de fil appliques apres coup et totaux de fil Codex ne datent plus la session (heures recalculees).
 INDEX_VERSION = 2
+# * {version anterieure: version courante} : entrees (index et cache) encore valables hors Codex tant que la version
+#   courante est celle-ci ; un nouveau changement de version les rejette toutes, sauf a mettre ce tableau a jour. 1 -> 2 :
+#   seul le lecteur des rollouts Codex ecrit les evenements que `dates_activity` ecarte (marqueur `settings`, total de
+#   fil `codex:rollout`), les heures d'une session Claude sont les memes. Sans cela, la premiere commande apres la mise a
+#   jour relisait aussi tous les segments Claude (564 Mo sur 977 dans un store reel : 56 s au lieu de 28). Toute
+#   ecriture est en version courante.
+_STILL_VALID_OUTSIDE_CODEX = {1: 2}
 # * Entrees d'index deja vues par CE processus (la console et son collecteur integre partagent un processus) : un index
 #   tout juste ecrit n'est pas relu sur disque. Sous Windows, l'antivirus examine chaque fichier neuf a sa premiere
 #   ouverture (13 a 37 ms mesures par index reecrit). Toujours controlees par la liste des segments du dossier.
@@ -96,13 +104,21 @@ def merge(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------- index des segments
+def _version_ok(version: Any, current: int, client: str) -> bool:
+    """Entree ecrite en version `version` valable pour une session du client `client` (_STILL_VALID_OUTSIDE_CODEX) ?"""
+    if version == current:
+        return True
+    return client != CLIENT_CODEX and type(version) is int and _STILL_VALID_OUTSIDE_CODEX.get(version) == current
+
+
 def _load_index(seg_dir: str) -> dict[str, Any]:
     try:
         with open(longpath(os.path.join(seg_dir, INDEX_NAME)), "rb") as fh:
             obj = json.loads(fh.read())
     except (OSError, ValueError):
         return {}
-    segs = obj.get("segments") if isinstance(obj, dict) and obj.get("v") == INDEX_VERSION else None
+    client = os.path.basename(os.path.dirname(os.path.normpath(seg_dir)))   # * <home>/segments/<client>/<session>
+    segs = obj.get("segments") if isinstance(obj, dict) and _version_ok(obj.get("v"), INDEX_VERSION, client) else None
     return segs if isinstance(segs, dict) else {}
 
 
@@ -292,8 +308,13 @@ def _load_cache(path: str) -> dict[str, Any]:
             obj = json.loads(fh.read())
     except (OSError, ValueError):
         return {}
-    sessions = obj.get("sessions") if isinstance(obj, dict) and obj.get("v") == CACHE_VERSION else None
-    return sessions if isinstance(sessions, dict) else {}
+    sessions = obj.get("sessions") if isinstance(obj, dict) else None
+    if not isinstance(sessions, dict):
+        return {}
+    version = obj.get("v")
+    if version == CACHE_VERSION:
+        return sessions
+    return {k: v for k, v in sessions.items() if _version_ok(version, CACHE_VERSION, str(k).partition("/")[0])}
 
 
 def store_summaries(home: str, write: bool = True) -> dict[tuple[str, str], dict[str, Any]]:
