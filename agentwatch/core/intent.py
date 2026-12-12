@@ -57,6 +57,12 @@ _MCP_WRITE_WORDS = {"deploy", "save", "update", "create", "delete", "submit", "r
                     "add", "clear", "execute", "exec", "approve", "reject", "archive", "trigger", "schedule", "assign",
                     "invite", "revoke", "grant", "enable", "disable", "register", "toggle", "upsert", "purge", "prune",
                     "spawn", "terminate", "abort", "restore"}
+# ! Constate le 2026-12-12 : romeo `mcp_update_check` (readOnlyHint true sur ses 79 fins Codex) et `mcp_update_status`
+#   devenaient des actions dans les sessions Claude Code (sans readOnlyHint) : `update` y est le nom d'une mise a jour,
+#   pas un verbe. Noms composes de lecture, en fin de nom : `update_check` ; `update_status` seulement apres un
+#   qualificatif (`mcp_update_status`), un `update_status` seul (verbe + objet) reste une action comme
+#   `update_job_status`.
+_MCP_READ_COMPOUNDS = {("update", "check"): False, ("update", "status"): True}     # * -> qualificatif exige
 _CAMEL_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 RUN_LIKE_OPS = {OP_RUN_TESTS, OP_BUILD, OP_RUN_SCRIPT}
 
@@ -1011,7 +1017,8 @@ def _compound(parts: list[Intent]) -> Intent | None:
 def mcp_is_read(call: Call) -> bool:
     """Outil MCP range parmi les lectures. readOnlyHint false (rollout Codex) : jamais. Sinon un verbe de lecture dans le nom
     (`_MCP_READ_VERBS`), et, sans readOnlyHint, aucun verbe qui modifie avant le premier verbe de lecture du dernier segment
-    du nom : `deploy_private_site_version` est une action, `get_run_status` et `job_efficiency` des lectures.
+    du nom : `deploy_private_site_version` est une action, `get_run_status` et `job_efficiency` des lectures. Sauf un nom
+    compose de lecture en fin de nom (`_MCP_READ_COMPOUNDS`) : `mcp_update_check` est une lecture.
 
     # ? readOnlyHint true ne suffit pas : il dit l'absence d'effet, pas un etat relisible (REPL `js`, `wait_for_job`).
     """
@@ -1023,10 +1030,11 @@ def mcp_is_read(call: Call) -> bool:
         return False
     if hint is True:
         return True
-    for word in re.split(r"[^A-Za-z0-9]+", _CAMEL_RE.sub(" ", tool.rsplit(".", 1)[-1])):
-        word = word.lower()
+    words = [w.lower() for w in re.split(r"[^A-Za-z0-9]+", _CAMEL_RE.sub(" ", tool.rsplit(".", 1)[-1])) if w]
+    for i, word in enumerate(words):
         if word in _MCP_WRITE_WORDS:
-            return False
+            needs_qualifier = _MCP_READ_COMPOUNDS.get(tuple(words[i:]))      # * nom compose de lecture en fin de nom ?
+            return needs_qualifier is not None and (i > 0 or not needs_qualifier)
         if word in _MCP_READ_WORDS:
             return True
     return True
