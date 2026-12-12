@@ -39,6 +39,13 @@ from agentwatch.core import schema as S
 SOURCE = "codex:rollout"
 STATE_DIRNAME = "import"
 STATE_FILENAME = "codex-rollouts.json"
+# * Version du lecteur, gardee dans l'etat de chaque fichier lu depuis son debut (`reader`). Un fichier lu par une
+#   version anterieure (etat sans `reader`) garde ses anciens evenements : le dedoublonnage garde le PREMIER evenement
+#   d'un identifiant, une relecture sur place ne corrige rien. `agentwatch reimport` met ses segments de cote et le
+#   relit (collector/reimport.py). A augmenter quand une correction change les evenements de lignes deja lues.
+#   2 : pages d'un long fil, echecs d'exec, ancien format (`shell`, `apply_patch`), origine du fil, messages JSON,
+#   liens des sous-agents.
+READER_VERSION = 2
 TOOL_ITEMS = ("CommandExecution", "McpToolCall", "FileChange", "ImageView", "Extension", "WebSearch", "FunctionCallOutput")
 MESSAGE_ARGS = ("message", "task", "prompt", "instructions")
 _PARAGRAPH_MIN_CHARS = 40
@@ -602,10 +609,34 @@ def _page_seed(files: dict[str, Any], path: str) -> tuple[bool, dict[str, Any] |
         if t != tid or (p or t) != base or not isinstance(st, dict) or phantom_of(k, st):
             continue
         if st.get("sig"):
+            window = _as_int(st.get("window"))
             return True, {"index_base": _as_int(st.get("responses")) + _as_int(st.get("index_base")),
-                          "window": _as_int(st.get("window"))}
+                          "window": window, "window_base": window}
         return RIO.existing(k) is None, None    # * base encore lisible et lue en partie : attendre sa fin
     return True, None     # ? base jamais lue (hors fenetre) : la page numerote depuis 0, comme avant
+
+
+def _needs_seed(st: dict[str, Any] | None) -> bool:
+    """Page sans rang de depart et sans reponse lue : jamais lue, relue depuis le debut (`reimport`), ou vue avant que
+    son session_meta soit ecrit (fichier cree vide : sa base etait alors inconnue)."""
+    return st is None or (isinstance(st, dict) and "index_base" not in st and not _as_int(st.get("responses")))
+
+
+def _with_seed(st: dict[str, Any] | None, seed: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Etat de depart d'une page : sa numerotation (`_page_seed`) tant qu'aucune reponse n'est lue."""
+    if not seed or not _needs_seed(st):
+        return st
+    return {**(st or {}), **seed}
+
+
+def _restart_state(st: dict[str, Any]) -> dict[str, Any]:
+    """Etat d'un fichier relu depuis le debut parce qu'il a ete tronque ou remplace : seuls restent le rang de depart
+    d'une page (`index_base`, fenetre `window_base`) et la version du lecteur qui a ecrit ses premiers evenements (le
+    premier evenement d'un identifiant gagne : une relecture sur place ne les remplace pas)."""
+    out = {k: st[k] for k in ("index_base", "window_base", "reader") if k in st}
+    if "window_base" in out:
+        out["window"] = out["window_base"]
+    return out
 
 
 def _bases_first(paths: list[str]) -> list[str]:
@@ -650,10 +681,10 @@ _ROLLOUT_SEGMENT_RE = re.compile(r"\Asegment-[0-9]+-[0-9]+-rollout\.jsonl\Z")
 
 
 def retire_phantom_session(store: EventStore, session_id: str) -> tuple[str, str | None]:
-    """Retire du store la session fantome d'une page, une fois la page relue en entier sous son fil : son dossier de
+    """Retire du store la session fantome d'une page, juste avant que la page soit relue sous son fil : son dossier de
     segments est DEPLACE (jamais supprime) sous `<home>/import/retired-sessions/codex/`. Rend (issue, chemin) : `moved`,
     `absent` (rien a deplacer), `kept` (le dossier contient autre chose que des segments d'import de rollout : laisse en
-    place), `failed` (deplacement impossible pour l'instant : retente au prochain import)."""
+    place), `failed` (deplacement impossible pour l'instant : la page attend, retente au prochain import)."""
     skey = session_key(session_id)
     seg = os.path.join(store.segments_s, CLIENT_CODEX, skey)
     spool = os.path.join(store.spool_s, CLIENT_CODEX, skey)
@@ -2121,6 +2152,8 @@ def keep_state(home: str, state: dict[str, Any]) -> None:
 def save_state(home: str, state: dict[str, Any]) -> None:
     os.makedirs(longpath(os.path.join(home, STATE_DIRNAME)), exist_ok=True)
     atomic_write_json(state_path(home), state)
+    from agentwatch.collector import reimport as RI
+    RI.note(home, CLIENT_CODEX, RI.codex_readers(state))     # * sessions lues par un lecteur anterieur (`sessions`)
 
 
 def import_rollout(store: EventStore, cfg: dict[str, Any], key: bytes, path: str, prev: dict[str, Any] | None,
@@ -2135,6 +2168,7 @@ def import_rollout(store: EventStore, cfg: dict[str, Any], key: bytes, path: str
         summary["error"] = f"{type(exc).__name__}: {exc}"
         return prev or {}, [], summary
     state = dict(prev or {})
+    state.pop("reimport", None)          # * marque de relecture (`reimport`) : l'etat repart de l'octet 0
     complete = True
     if state.get("sig") and list(state["sig"]) == sig:
         reader = RolloutReader(path, store, cfg, key, state)
@@ -2193,7 +2227,9 @@ def _read_new_lines(store: EventStore, cfg: dict[str, Any], key: bytes, path: st
     start = int(state.get("offset", 0) or 0)
     fh, begin = _open_from(path, start, sig, summary)
     if begin != start:
-        state, start = {}, begin
+        state, start = _restart_state(state), begin
+    elif not start:
+        state = {**state, "reader": READER_VERSION}     # * lu depuis son debut par ce lecteur
     pos, complete, partial, damaged = start, True, False, None
     try:
         reader = RolloutReader(path, store, cfg, key, state)
@@ -2536,8 +2572,14 @@ def import_changed_rollouts(store: EventStore, cfg: dict[str, Any], days: float 
     else:
         out = {"files": 0, "lines": 0, "events": 0, "bytes": 0, "sessions": {}, "errors": [], "skipped_zstd": 0,
                "deferred": 0, "more": 0, "read_paths": []}
-        if stats["seen_changed"] or stats["moved"]:
+        # * Session fantome d'une page deja relue, dont le deplacement a echoue (ou laissee en attente par une version
+        #   precedente) : retentee meme si aucun rollout n'a change. Sans attente, rien n'est ouvert ni reecrit.
+        retired = _retire_pending(store, state, out) if state.get("phantom_pages") else False
+        if stats["seen_changed"] or stats["moved"] or retired:
             save_state(home, state)
+        else:
+            from agentwatch.collector import reimport as RI
+            RI.note_once(home, CLIENT_CODEX, lambda: RI.codex_readers(state))    # * store d'une version anterieure
     stats.pop("seen_changed")
     out.update(stats, skipped_zstd=stats["skipped_zstd"] + out.get("skipped_zstd", 0), files_read=out["files"],
                duration_ms=round((time.perf_counter() - t0) * 1000, 1))
@@ -2546,30 +2588,86 @@ def import_changed_rollouts(store: EventStore, cfg: dict[str, Any], days: float 
     return out
 
 
-def _retire_pending(store: EventStore, state: dict[str, Any], out: dict[str, Any]) -> None:
-    """Sessions fantomes des pages relues : retirees (`retire_phantom_session`) des que leur page est lue jusqu'au bout
-    sans dommage ; sinon gardees en attente (lecture par tranches, fichier endommage, deplacement refuse)."""
-    files = state.get("files") or {}
-    pending = state["phantom_pages"]
-    for norm, phantom in list(pending.items()):
-        st = files.get(norm)
-        if not isinstance(st, dict) or not st.get("sig") or st.get("damaged") or phantom_of(norm, st):
-            continue
-        if phantom == (st.get("meta") or {}).get("root_id"):
-            pending.pop(norm)          # ? jamais vu : la page porte l'identifiant de sa propre session
-            continue
-        outcome, where = retire_phantom_session(store, phantom)
-        if outcome == "failed":
-            continue
-        pending.pop(norm)
-        out.setdefault("retired_sessions", []).append(phantom)
-        store.write_diagnostic("rollout_page_session_retired", {
-            "client": CLIENT_CODEX, "source": SOURCE, "session": phantom, "outcome": outcome,
-            "file": RIO.logical_name(os.path.basename(norm)), "moved_to": where,
-            "note": ("page d'un fil lue par une version anterieure comme une session a part ; relue sous son fil"
-                     + (" ; dossier laisse en place : il contient d'autres evenements" if outcome == "kept" else ""))})
+def _retire(store: EventStore, state: dict[str, Any], norm: str, out: dict[str, Any], root: str | None = None) -> bool:
+    """Retire la session fantome en attente de la page `norm` (`state["phantom_pages"]`) : False si le deplacement est
+    refuse pour l'instant (la page attend), True sinon (deplacee, rien a deplacer, ou dossier garde en place parce
+    qu'il contient d'autres evenements). `root` : session de la page lue dans son session_meta."""
+    pending = state.get("phantom_pages") or {}
+    phantom = pending.get(norm)
+    if phantom is None:
+        return True
+    if phantom == root:
+        pending.pop(norm)          # ? jamais vu : la page porte l'identifiant de sa propre session, rien a retirer
+        if not pending:
+            state.pop("phantom_pages", None)
+        return True
+    outcome, where = retire_phantom_session(store, phantom)
+    if outcome == "failed":
+        return False
+    pending.pop(norm)
     if not pending:
         state.pop("phantom_pages", None)
+    out.setdefault("retired_sessions", []).append(phantom)
+    store.write_diagnostic("rollout_page_session_retired", {
+        "client": CLIENT_CODEX, "source": SOURCE, "session": phantom, "outcome": outcome,
+        "file": RIO.logical_name(os.path.basename(norm)), "moved_to": where,
+        "note": ("page d'un fil lue par une version anterieure comme une session a part ; relue sous son fil"
+                 + (" ; dossier laisse en place : il contient d'autres evenements" if outcome == "kept" else ""))})
+    return True
+
+
+def _retire_pending(store: EventStore, state: dict[str, Any], out: dict[str, Any]) -> bool:
+    """Sessions fantomes en attente dont la page est deja relue sous son fil (son etat n'est plus celui d'une version
+    anterieure) : retirees maintenant. Une page encore a relire retire la sienne juste avant sa relecture
+    (`import_rollouts`). True si l'attente a change (etat a enregistrer)."""
+    files = state.get("files") or {}
+    before = dict(state.get("phantom_pages") or {})
+    for norm in list(before):
+        st = files.get(norm)
+        if isinstance(st, dict) and not phantom_of(norm, st):
+            _retire(store, state, norm, out, (st.get("meta") or {}).get("root_id"))
+    if not state.get("phantom_pages"):
+        state.pop("phantom_pages", None)
+    return before != (state.get("phantom_pages") or {})
+
+
+def _set_aside_for(store: EventStore, state: dict[str, Any], sid: str, out: dict[str, Any]) -> bool:
+    """Session marquee pour relecture (`reimport`) : ses segments d'import de rollout sont mis de cote (deplaces, jamais
+    supprimes) UNE fois, avant la lecture de son premier fichier marque, et l'etat est enregistre aussitot : les segments
+    ecrits ensuite sont ceux de la relecture, jamais deplaces a leur tour. False : deplacement refuse pour l'instant
+    (le fichier attend, rien n'est relu)."""
+    job = state.setdefault("reimport", {}).setdefault(sid, {})
+    if job.get("moved"):
+        return True
+    from agentwatch.collector import reimport as RI
+    outcome, dest = RI.set_aside(store, CLIENT_CODEX, sid, "-rollout")
+    if outcome == "failed":
+        out["errors"].append(f"session {sid} : anciens segments non deplaces ({dest}) ; relue au prochain passage")
+        return False
+    job.update(moved=True, moved_to=dest, time=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+    out.setdefault("reimported_sessions", []).append(sid)
+    try:
+        save_state(store.home_s, state)
+    except OSError as exc:
+        # * Etat non enregistre : le fichier attend. Un nouveau processus deplacerait au plus les segments de cette
+        #   relecture, et relirait le fichier de zero (marque gardee) : rien de compte deux fois, rien de perdu.
+        out["errors"].append(f"etat des rollouts non enregistre ({exc}) ; session {sid} relue au prochain passage")
+        return False
+    return True
+
+
+def _end_reimports(state: dict[str, Any]) -> bool:
+    """Relectures dont plus aucun fichier ne porte la marque (tous relus au moins en partie) : retirees de l'etat."""
+    jobs = state.get("reimport")
+    if not jobs:
+        return False
+    marked = {str(st.get("reimport")) for st in (state.get("files") or {}).values() if isinstance(st, dict) and st.get("reimport")}
+    gone = [sid for sid in jobs if sid not in marked]
+    for sid in gone:
+        jobs.pop(sid)
+    if not jobs:
+        state.pop("reimport", None)
+    return bool(gone)
 
 
 def import_rollouts(store: EventStore, cfg: dict[str, Any], paths: list[str], sink: Any = None,
@@ -2609,22 +2707,34 @@ def import_rollouts(store: EventStore, cfg: dict[str, Any], paths: list[str], si
         norm = state_key(path)
         done = {"lines": 0, "events": 0, "bytes": 0}
         summ: dict[str, Any] = {}
-        phantom = phantom_of(path, files.get(norm))
-        if phantom:
-            # * Page lue par une version anterieure comme un fil a part (session fantome) : relue en entier sous son fil
-            #   (identifiants d'evenement propres a la page : aucun doublon) ; la session fantome est retiree du store
-            #   une fois la page relue jusqu'au bout (`_retire_pending`).
-            state.setdefault("phantom_pages", {})[norm] = phantom
-            files.pop(norm, None)
+        st = files.get(norm)
+        phantom = phantom_of(path, st)
         seed = None
-        if norm not in files and rollout_ids(path)[1]:
+        if rollout_ids(path)[1] and (phantom or _needs_seed(st)):
+            # * Page sans rang de depart (jamais lue, fantome, relue, ou vue vide) : sa base donne sa numerotation.
             ready, seed = _page_seed(files, path)
             if not ready:
                 out["deferred"] += 1      # * page dont la base est lue par tranches : au passage suivant
                 continue
+        if phantom:
+            # * Page lue par une version anterieure comme un fil a part (session fantome) : relue en entier sous son fil
+            #   (identifiants d'evenement propres a la page : aucun doublon). La session fantome est retiree (deplacee)
+            #   AVANT la relecture : un passage borne ne compte jamais les memes appels deux fois. Deplacement refuse
+            #   (fichier ouvert sous Windows) : la page garde son ancien etat et attend le passage suivant.
+            state.setdefault("phantom_pages", {})[norm] = phantom
+        if norm in (state.get("phantom_pages") or {}):
+            if not _retire(store, state, norm, out, _root_of(path)):
+                out["deferred"] += 1
+                continue
+            if phantom:
+                files[norm] = st = {}     # * etat vide (pas d'etat : la fenetre `days` pourrait l'ecarter) : relu de zero
+        mark = st.get("reimport") if isinstance(st, dict) else None
+        if mark and not _set_aside_for(store, state, str(mark), out):
+            out["deferred"] += 1          # * segments de la session pas encore mis de cote : rien n'est relu
+            continue
         while True:
             try:
-                new_state, events, summ = import_rollout(store, cfg, key, path, files.get(norm) or seed, step)
+                new_state, events, summ = import_rollout(store, cfg, key, path, _with_seed(files.get(norm), seed), step)
             except Exception as exc:  # noqa: BLE001 - un rollout illisible ne bloque pas les autres
                 out["errors"].append(f"{os.path.basename(path)} : {type(exc).__name__}: {exc}")
                 break                 # * tranches deja ecrites : comptees ci-dessous
@@ -2661,16 +2771,13 @@ def import_rollouts(store: EventStore, cfg: dict[str, Any], paths: list[str], si
             sess = out["sessions"].setdefault(summ.get("session_id") or "?", {"threads": 0, "events": 0})
             sess["threads"] += 1
             sess["events"] += done["events"]
-    phantoms_changed = False
-    if state.get("phantom_pages"):
-        pending_before = dict(state["phantom_pages"])
-        _retire_pending(store, state, out)
-        phantoms_changed = pending_before != (state.get("phantom_pages") or {})
+    phantoms_changed = _retire_pending(store, state, out) if state.get("phantom_pages") else False
+    phantoms_changed = _end_reimports(state) or phantoms_changed
     # * Trace du passage, pour verifier apres coup la derniere collecte et ses erreurs (`doctor`). Les erreurs des
     #   passages precedents sont gardees (20 au plus) avec leur date : une erreur passee ne disparait pas en silence.
     #   Deja enregistree avec la derniere tranche si rien n'a change depuis : un seul enregistrement par passage.
     trace = _run_trace(len(paths), out)
-    if out["errors"] or trace != saved or phantoms_changed:   # * sessions fantomes retirees : etat a enregistrer
+    if out["errors"] or trace != saved or phantoms_changed:   # * fantomes retires, relecture finie : a enregistrer
         now = _stamp_run(state, trace)
         if out["errors"]:
             state["errors"] = ([{"time": now, "error": e[:300]} for e in out["errors"]] + list(state.get("errors") or []))[:20]

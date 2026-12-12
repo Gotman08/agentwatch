@@ -62,7 +62,10 @@ agentwatch doctor
 - stockage (sessions, fichiers) et incidents supprimes par rotation (`max_diagnostics_files`) ;
 - rollouts Codex `.jsonl.zst` : lisibles ou ILLISIBLES, avec la raison et le remede ;
 - etat du collecteur (tableau ci-dessous) ;
-- incidents de collecte recents par type ;
+- incidents de collecte recents par type (pertes comptees), et a part les sessions fantomes retirees (rien de
+  perdu) ;
+- sessions importees par une version precedente des lecteurs, a relire avec `agentwatch reimport` (une ligne, absente
+  sinon ; `sessions` l'ecrit aussi), et sessions gardees telles quelles par `reimport` ;
 - par client : version, hooks par portee (complets, partiels, d'une version precedente, absents), hooks en
   arriere-plan, groupes de hooks etrangers preserves ;
 - sante de la collecte par client (voir plus bas).
@@ -182,6 +185,34 @@ agentwatch prune --days 90           # supprime
 Attention : sur un vrai historique, une retention de 30 jours supprime la plupart des sessions. Lancez toujours
 `--dry-run` d'abord et augmentez `retention_days` (ou `--days`) si besoin.
 
+## Mise a jour d'un store (`reimport`)
+
+Une mise a jour d'AgentWatch peut corriger la lecture des rollouts Codex et des transcripts Claude Code. La lecture
+incrementale ne relit pas un fichier deja lu : ses anciens evenements gardent leurs identifiants et restent faux
+(echecs d'exec Codex absents, reprises Claude comptees dans la mauvaise session, liens de sous-agents, champs de
+signalement). L'etat de chaque fichier porte la version du lecteur qui l'a lu ; un store qui contient des fichiers
+d'une version precedente est signale par une ligne dans `sessions` et `doctor`.
+
+```bash
+agentwatch stop                      # le collecteur ne doit pas tourner
+agentwatch reimport --dry-run        # liste ce qui serait relu, ne change rien
+agentwatch reimport                  # relit tout ce qui est a relire
+agentwatch reimport --client codex --session 019a0b05   # une partie seulement
+```
+
+- Ne sont deplaces que les segments d'IMPORT de chaque session (`-rollout`, `-transcript`), sous
+  `<home>/import/retired-sessions/reimport/<client>/<session>-<ns>/`. Rien n'est supprime. Les segments des hooks
+  restent en place. L'etat des fichiers de la session est remis a zero et ses fichiers sont relus depuis le debut.
+- Une session n'est relue que si tous ses fichiers sources existent et sont lisibles ; sinon ses donnees actuelles
+  sont gardees et elle est comptee (`garde(e)s telle(s) quelle(s)`, et dans `doctor`). Les groupes de reprises
+  Claude Code sont relus ensemble.
+- Interruption (Ctrl+C, arret) : relancer `reimport`, ou le collecteur, termine la relecture. Le deplacement est fait
+  une fois par session et enregistre aussitot : les segments de la relecture ne sont jamais deplaces a leur tour.
+- Duree : celle d'un premier import (environ 15 min pour 1 Go de store sur un Raspberry Pi). Espace : les anciens
+  segments gardes doublent a peu pres la place des segments d'import, jusqu'a ce que vous supprimiez
+  `import/retired-sessions` vous-meme.
+- La console relit les sessions relues (marqueur `_reimport.json` dans leur dossier de segments).
+
 ## Dossier de donnees
 
 Par defaut `~/.agentwatch` (`C:\Users\<vous>\.agentwatch` sous Windows), ou `AGENTWATCH_HOME`, ou `--home`. Le chemin
@@ -201,9 +232,16 @@ bureau empaquetee (MSIX) y redirige ses ecritures (`doctor` le signale).
   index/session-rows.json        cache des lignes de `agentwatch sessions` (supprimable, reconstruit)
   index/derived/<client>/<session>.json
                                  resultats gardes par session pour proposals, mcp et trends (supprimable, reconstruit)
-  import/codex-rollouts.json     etat de lecture des rollouts (positions, compteurs, fichiers endommages)
+  segments/<client>/<session>/_reimport.json
+                                 session relue par `reimport` (segments deplaces, date) ; lu par la console
+  import/codex-rollouts.json     etat de lecture des rollouts (positions, compteurs, version du lecteur, fichiers
+                                 endommages)
   import/claude-transcripts.json et import/claude-transcripts/<sha>.json
                                  etat de lecture des transcripts
+  import/readers.json            sessions lues par une version precedente des lecteurs, par client (supprimable,
+                                 recalcule)
+  import/retired-sessions/       segments mis de cote, jamais supprimes : codex/<session> (sessions fantomes des
+                                 pages), reimport/<client>/<session>-<ns> (anciens segments d'import)
   import/collector.json          battement du collecteur (porte aussi les cles de l'ancien follow.json)
   import/follow.lock             verrou du collecteur (un seul a la fois)
   import/follow.holder.json      qui tient le verrou : pid, collecteur / suivi Codex / import ponctuel, depuis quand
@@ -366,6 +404,7 @@ plancher 1 s). Voir [detectors.md](detectors.md).
 | `import-rollouts [--days N \| --all] [--thread T]` | Rollouts Codex, incremental. |
 | `import-rollouts --stop-follow [--reason TEXTE]` | Demander au collecteur (ou a l'ancien suivi) de s'arreter ; attend qu'il ait rendu le verrou (code 4 s'il tourne encore apres 90 s). |
 | `import-rollouts --follow [--interval S]` | Ancien suivi des seuls rollouts Codex. Preferer `start` ou `collect`. |
+| `reimport [--client X] [--session ID] [--dry-run]` | Relire les sessions lues par une version precedente des lecteurs (voir plus haut). |
 | `prune [--days N] [--dry-run]` | Retention, toujours manuelle. |
 | `feedback --finding ID --mark relevant\|false-positive\|clear [--note]` | Marquer un signalement. |
 | `compact [--session ID]` | Fusionner le spool en segments. |

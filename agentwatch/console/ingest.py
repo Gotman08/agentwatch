@@ -9,6 +9,8 @@
 #   dedoublonnee par (client, event_id) avant toute compression ; un fichier supprime perd seulement son curseur.
 # * Les dossiers modifies le plus recemment passent d'abord : une session vivante est lue pendant le rattrapage.
 # * Une session dont plus aucun dossier n'existe (prune, purge manuelle) est retiree de la base de la console.
+# * Session relue par `agentwatch reimport` (marqueur `_reimport.json` nouveau ou change dans son dossier de segments) :
+#   ses anciens evenements gagneraient le dedoublonnage ; elle est retiree de la base puis relue en entier.
 # ! Aucune ecriture dans le store ni dans un dossier de projet ; aucune compaction declenchee ici.
 """
 from __future__ import annotations
@@ -35,6 +37,7 @@ SETTLE_NS = 2_000_000_000
 STALE_TAIL_NS = 30_000_000_000
 # * Fichiers par transaction : curseurs, observations et compteurs de session avancent ensemble.
 BATCH_FILES = 256
+REIMPORT_MARKER = "_reimport.json"     # * voir collector/reimport.py
 
 
 class SessionDir(NamedTuple):
@@ -218,6 +221,8 @@ class Reader:
                            and e.is_file(follow_symlinks=False))
         cursors = {r["path"]: r for r in conn.execute("SELECT path,size,mtime_ns,offset,complete FROM sources "
                                                       "WHERE dir=?", (d.rel,))}
+        if d.extension == ".jsonl" and self._reimported(conn, d, cursors.pop(f"{d.rel}/{REIMPORT_MARKER}", None)):
+            cursors = {}
         names = {f"{d.rel}/{name}" for name, _ in files}
         gone = [(p,) for p in cursors if p not in names]
         if gone:
@@ -252,6 +257,24 @@ class Reader:
                 delta, pending = SessionDelta(d.client, d.skey), 0
         self._commit(conn, sid, delta, budget.counts)
         return complete
+
+    def _reimported(self, conn: sqlite3.Connection, d: SessionDir, cursor: Any) -> bool:
+        """Session relue par `agentwatch reimport` depuis la derniere lecture (marqueur nouveau ou change) : retiree de la
+        base, curseurs de ses dossiers (segments et spool) oublies ; ses fichiers sont relus depuis le debut. Dans la
+        transaction du dossier : un lot annule garde l'ancien etat et recommence au passage suivant."""
+        try:
+            st = os.stat(os.path.join(d.path, REIMPORT_MARKER))
+        except OSError:
+            return False
+        if cursor is not None and cursor["size"] == st.st_size and cursor["mtime_ns"] == st.st_mtime_ns:
+            return False
+        drop_sessions(conn, [session_key(d.client, d.skey)])
+        spool = f"spool/{d.client}/{d.skey}"
+        conn.executemany("DELETE FROM sources WHERE dir=?", [(d.rel,), (spool,)])
+        conn.execute("DELETE FROM dirs WHERE path=?", (spool,))
+        conn.execute("INSERT OR REPLACE INTO sources VALUES(?,?,?,?,?,?)",
+                     (f"{d.rel}/{REIMPORT_MARKER}", d.rel, st.st_size, st.st_mtime_ns, 0, 1))
+        return True
 
     def _commit(self, conn: sqlite3.Connection, sid: str, delta: SessionDelta, counts: dict[str, int]) -> None:
         if delta.count:

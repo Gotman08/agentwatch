@@ -2,7 +2,7 @@
 
 `agentwatch` seul (ou `agentwatch start`) lance le collecteur continu et la console ; `agentwatch stop` les arrete. Autres commandes : collect,
 doctor, sessions, report, trends, mcp, proposals, compare, inspect, claude-context, import-transcripts,
-import-rollouts, prune, configure, uninstall, feedback, compact, self-test, bench, replay, ingest, import-usage,
+import-rollouts, reimport, prune, configure, uninstall, feedback, compact, self-test, bench, replay, ingest, import-usage,
 agenttrail. Les messages utilisateur sont en francais.
 """
 
@@ -279,6 +279,17 @@ def _catch_up(home: Path, cfg: dict[str, Any], store: Any, client: str | None = 
         lock.release()
 
 
+def _reader_notice(home: Path, client: str | None = None, counts: dict[str, Any] | None = None) -> str | None:
+    """Ligne a afficher si des sessions ont ete importees par une version precedente des lecteurs (a relire avec
+    `reimport`) ; None sinon. Compte garde par l'import (`import/readers.json`). Jamais d'exception."""
+    from agentwatch.collector import reimport as RI
+    try:
+        counts = RI.stored_counts(home) if counts is None else counts
+        return RI.notice({c: n for c, n in counts.items() if client in (None, c)})
+    except Exception:  # noqa: BLE001 - une ligne d'information ne doit pas empecher une commande
+        return None
+
+
 def _auto_import_rollouts(home: Path, cfg: dict[str, Any], store: Any) -> None:
     """Rattrapage des seuls rollouts Codex (inspect --client codex)."""
     _catch_up(home, cfg, store, CLIENT_CODEX)
@@ -418,6 +429,9 @@ def cmd_sessions(args: argparse.Namespace) -> int:
     limit = None if args.all else args.limit if args.limit is not None else (None if args.json else 30)
     rows = list_sessions(store, cfg, client=args.client, limit=limit)
     _print_health(_health(home, cfg, store))
+    stale = _reader_notice(home, args.client)
+    if stale:
+        _err(f"! {stale}")
     if args.json:
         _out(json.dumps(rows, indent=2, ensure_ascii=False))
         return 0
@@ -1217,6 +1231,106 @@ def cmd_import_rollouts(args: argparse.Namespace) -> int:
         lock.release()
 
 
+def cmd_reimport(args: argparse.Namespace) -> int:
+    """Relire les sessions importees par une version precedente des lecteurs : leurs segments d'import sont deplaces
+    (jamais supprimes) puis leurs fichiers relus depuis le debut (voir collector/reimport.py)."""
+    from agentwatch.collector import reimport as RI
+    from agentwatch.collector.store import EventStore
+    home = home_dir(args.home)
+    cfg = load_config(home)
+    store = EventStore(home, cfg)
+    clients = [args.client] if args.client else [CLIENT_CODEX, CLIENT_CLAUDE_CODE]
+    from agentwatch.collector import follow as F
+    lock = F.FollowLock(str(home))
+    if not args.dry_run and not lock.acquire():
+        _err("le collecteur AgentWatch tourne (verrou tenu) : rien n'est relu ; "
+             f"`{command('stop')}`, puis relancer cette commande")
+        return 3
+    try:
+        plans: dict[str, dict[str, Any]] = {}
+        if CLIENT_CODEX in clients:
+            plans[CLIENT_CODEX] = RI.plan_codex(home, cfg, args.session)
+        if CLIENT_CLAUDE_CODE in clients:
+            plans[CLIENT_CLAUDE_CODE] = RI.plan_claude(home, cfg, args.session)
+        todo = 0
+        for client, plan in plans.items():
+            units = plan["units"]
+            n = sum(len(u["sessions"]) for u in units)
+            todo += n
+            groups = sum(1 for u in units if len(u["sessions"]) > 1)
+            busy = sum(1 for u in units if u["pending"])
+            _out(f"{client} : {n} session(s) a relire, {sum(len(u['paths']) for u in units)} fichier(s)"
+                 + (f", dont {groups} groupe(s) de reprises relu(s) ensemble" if groups else "")
+                 + (f", dont {busy} relecture(s) a terminer" if busy else ""))
+            for k in plan["kept"]:
+                _out(f"  garde(e)s telle(s) quelle(s) ({k['reason']}) : " + ", ".join(k["sessions"])
+                     + (f" [{', '.join(k['files'])}]" if k["files"] else ""))
+            if args.dry_run:
+                for u in units:
+                    _out(f"  {', '.join(u['sessions'])} : {len(u['paths'])} fichier(s)"
+                         + (" (relecture commencee)" if u["pending"] else ""))
+        if args.dry_run:
+            _out("rien n'a ete change (--dry-run)")
+            return 0
+        if not todo:
+            for client, plan in plans.items():
+                if plan["kept"]:
+                    (RI.mark_codex if client == CLIENT_CODEX else RI.mark_claude)(home, plan)    # * gardees : comptees
+            _out("aucune session a relire")
+            return 0
+        failures = 0
+        last = [0.0]
+
+        def tick(msg: str) -> None:
+            if time.monotonic() - last[0] >= 2:
+                last[0] = time.monotonic()
+                _err(f"  {msg}")
+
+        if CLIENT_CODEX in plans:
+            plan = plans[CLIENT_CODEX]
+            RI.mark_codex(home, plan)
+            seen = {"files": 0, "events": 0}
+
+            def sink(_summ: dict[str, Any], events: list[Any]) -> None:
+                seen["files"] += 1
+                seen["events"] += len(events)
+                tick(f"codex : {seen['events']} evenement(s) ecrit(s)")
+
+            if plan["units"]:
+                out = RI.run_codex(store, cfg, plan, sink)
+                _out(f"codex : {len(plan['units'])} session(s) relue(s), {out['files']} fichier(s) lu(s), "
+                     f"{out['events']} evenement(s) ; anciens segments gardes dans {RI.retired_root(home, CLIENT_CODEX)}")
+                for e in out["errors"][:5]:
+                    _err(f"  ! {e}")
+                failures += bool(out["errors"])
+        if CLIENT_CLAUDE_CODE in plans:
+            plan = plans[CLIENT_CLAUDE_CODE]
+            RI.mark_claude(home, plan)
+
+            def progress(st: dict[str, Any]) -> None:
+                tick(f"claude-code : {st['sessions_done']}/{st['sessions_total']} session(s), "
+                     f"{st['events_written']} evenement(s)")
+
+            if plan["units"]:
+                res = RI.run_claude(store, cfg, plan, progress)
+                _out(f"claude-code : {sum(len(u['sessions']) for u in plan['units'])} session(s) relue(s), "
+                     f"{res['files_read']} fichier(s) lu(s), {res['events_written']} evenement(s) ; anciens segments "
+                     f"gardes dans {RI.retired_root(home, CLIENT_CLAUDE_CODE)}")
+                for e in res["errors"][:5]:
+                    _err(f"  ! {e}")
+                failures += bool(res["errors"])
+    except KeyboardInterrupt:
+        _err(f"relecture interrompue : relancer `{command('reimport')}` (ou le collecteur) la termine ; les anciens "
+             "segments deja deplaces restent sous import/retired-sessions")
+        return 130
+    finally:
+        if not args.dry_run:
+            lock.release()
+    left = _reader_notice(home, args.client, RI.counts_from_states(home, tuple(clients)))
+    _out(f"reste : {left}" if left else "plus aucune session a relire")
+    return 0 if not failures else 1
+
+
 def _warn_zstd(out: dict[str, Any]) -> None:
     if out.get("skipped_zstd"):
         from agentwatch.collector import rollout_io as RIO
@@ -1492,6 +1606,10 @@ def cmd_bench(args: argparse.Namespace) -> int:
     return 0
 
 
+_INFO_DIAGNOSTICS = {"rollout_page_session_retired": "Sessions fantomes retirees (pages de fil Codex relues sous leur fil, "
+                                                     "dossiers deplaces sous import/retired-sessions, rien de perdu)"}
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     from agentwatch.collector import privacy as P
     from agentwatch.collector.store import EventStore
@@ -1554,14 +1672,24 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     except OSError as exc:
         _out(f"- Collecteur continu : etat illisible ({exc})")
     diags = store.read_diagnostics()
-    if diags:
+    # * Nettoyage attendu, pas une perte : une page de fil Codex lue par une version anterieure comme une session a part
+    #   est relue sous son fil et sa session fantome deplacee (jamais supprimee).
+    info = {d.get("kind"): 0 for d in diags if d.get("kind") in _INFO_DIAGNOSTICS}
+    for d in diags:
+        if d.get("kind") in info:
+            info[d["kind"]] += 1
+    losses = [d for d in diags if d.get("kind") not in info]
+    if losses:
         kinds: dict[str, int] = {}
-        for d in diags:
+        for d in losses:
             kinds[d.get("kind", "?")] = kinds.get(d.get("kind", "?"), 0) + 1
-        _out(f"- Incidents de collecte (pertes comptees, {len(diags)} plus recents) : {kinds}")
+        _out(f"- Incidents de collecte (pertes comptees, {len(losses)} plus recents) : {kinds}")
     else:
         _out("- Incidents de collecte : aucun")
+    for kind, n in info.items():
+        _out(f"- {_INFO_DIAGNOSTICS[kind]} : {n}")
     trust_alerts: list[dict[str, Any]] = []
+    rstate: dict[str, Any] | None = None
     for client in SUPPORTED_CLIENTS:
         version, exe = _client_version(client, cfg)
         _out(f"- {client} : " + (f"version {version or 'inconnue'} ({exe})" if exe else "executable introuvable"))
@@ -1691,6 +1819,16 @@ def cmd_doctor(args: argparse.Namespace) -> int:
          + f" ; dossier {T.claude_projects_dir(cfg)} ; {len(tindex.get('files') or {})} fichier(s) suivi(s)"
          + (f" ; derniere lecture {tlr.get('time')} ({tlr.get('files_read')} lu(s), {tlr.get('events')} evenement(s), "
             f"{tlr.get('errors')} erreur(s))" if tlr else ""))
+    from agentwatch.collector import reimport as RI
+    from agentwatch.collector import rollouts as R
+    readers = {CLIENT_CODEX: RI.codex_readers(rstate if rstate is not None else R.load_state(str(home))),
+               CLIENT_CLAUDE_CODE: RI.claude_readers(tindex)}
+    stale = _reader_notice(home, counts={c: RI._counts(r) for c, r in readers.items()})
+    if stale:
+        _out(f"- Sessions a relire : {stale}")
+    kept = sum(len(r["kept"]) for r in readers.values())
+    if kept:
+        _out(f"- Sessions gardees telles quelles par reimport (fichier source disparu ou illisible) : {kept}")
     probe_on = bool(getattr(args, "codex_trust", False)) or (isinstance(cfg.get("health"), dict)
                                                            and cfg["health"].get("codex_trust_probe") is True)
     _out("Rappel : la collecte lit passivement les transcripts Claude Code et les rollouts Codex (hooks optionnels) et ne "
@@ -1951,6 +2089,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help="demander au suivi continu de s'arreter apres son cycle (arret consigne, verrou rendu) ; ne lit rien")
     s.add_argument("--reason", help="motif de l'arret demande, ecrit dans l'etat et le journal")
     s.set_defaults(func=cmd_import_rollouts)
+
+    s = sub.add_parser("reimport", help="relire les sessions importees par une version precedente des lecteurs (anciens "
+                                        "segments deplaces sous import/retired-sessions, jamais supprimes)")
+    s.add_argument("--client", choices=SUPPORTED_CLIENTS)
+    s.add_argument("--session", help="cette session seulement (identifiant ou prefixe ; Claude Code : avec ses reprises)")
+    s.add_argument("--dry-run", action="store_true", help="lister ce qui serait relu, sans rien changer")
+    s.set_defaults(func=cmd_reimport)
 
     s = sub.add_parser("console", help="ancien nom de start (collecteur + console)")
     console_flags(s)

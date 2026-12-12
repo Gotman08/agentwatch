@@ -49,6 +49,12 @@ METHOD = ("part de l'entree non mise en cache de la requete qui a consomme le re
           "contexte au meme moment")
 STATE_DIRNAME, STATE_FILENAME, STATES_DIRNAME = "import", "claude-transcripts.json", "claude-transcripts"
 INDEX_VERSION = 1
+# * Version du lecteur, gardee dans l'entree d'index de chaque fichier (`reader`) : celle qui a ecrit ses premiers
+#   evenements. Un fichier lu par une version anterieure garde ses anciens evenements (le premier evenement d'un
+#   identifiant gagne) : `agentwatch reimport` met ses segments de cote et relit sa session (collector/reimport.py).
+#   A augmenter quand une correction change les evenements de lignes deja lues. 2 : sens d'une reprise lu dans les
+#   requetes, etat d'echec d'une reponse MCP, liens des sous-agents de workflow et des fils lances, messages JSON.
+READER_VERSION = 2
 SEGMENT_SUFFIX = "-transcript"
 MODEL_CALLS_DIRNAME = "model-calls"        # * `<session>/subagents/model-calls/*.record` : requetes hors conversation
 FLUSH_EVENTS = 20_000                      # * evenements gardes en memoire (encodes) avant d'ecrire un segment
@@ -512,6 +518,8 @@ def load_index(home: str) -> dict[str, Any]:
 def save_index(home: str, index: dict[str, Any]) -> None:
     os.makedirs(longpath(os.path.join(home, STATE_DIRNAME)), exist_ok=True)
     atomic_write_json(state_path(home), index)
+    from agentwatch.collector import reimport as RI
+    RI.note(home, CLIENT_CLAUDE_CODE, RI.claude_readers(index))     # * sessions lues par un lecteur anterieur
 
 
 def _index_sig(home: str) -> tuple[int, int] | None:
@@ -570,15 +578,47 @@ def flush_index(home: str | None = None) -> None:
         _INDEX_CACHE[h] = (_index_sig(h), hit[1])
 
 
-def mark_reimported(home: str, session_id: str) -> None:
+def mark_reimported(home: str, session_id: str, current: bool = False) -> None:
     """Session relue entierement hors du suivi incremental (`import_session`) : ses prochaines lectures incrementales
-    ecartent les identifiants deja ecrits, jusqu'a avoir lu chacun de ses fichiers jusqu'au bout. Sous le verrou du
+    ecartent les identifiants deja ecrits, jusqu'a avoir lu chacun de ses fichiers jusqu'au bout. `current` : la session
+    n'avait aucun evenement de transcript avant cette lecture (tous viennent de ce lecteur). Sous le verrou du
     collecteur (aucun autre processus ne reecrit l'index en meme temps)."""
     index = load_index(home)
-    index["sessions"].setdefault(session_id, {})["dedupe"] = True
+    sess = index["sessions"].setdefault(session_id, {})
+    sess["dedupe"] = True
+    if current:
+        sess["reader"] = READER_VERSION
     save_index(home, index)
     _DIRTY.discard(home)
     _INDEX_CACHE[home] = (_index_sig(home), index)
+
+
+def mark_for_reimport(home: str, session_ids: set[str], kept: set[str] = frozenset()) -> int:
+    """Marque pour relecture (`agentwatch reimport`) les sessions `session_ids` : l'entree d'index de chacun de leurs
+    fichiers est remplacee par une marque (relu depuis son debut au prochain passage, quelle que soit la fenetre) et la
+    session attend que ses anciens segments soient mis de cote (`_set_aside`). Une session deja en cours de relecture
+    n'est pas marquee a nouveau (ses fichiers deja relus le restent). `kept` : sessions gardees telles quelles (fichier
+    source absent ou illisible), plus annoncees. Rend le nombre de fichiers marques. Sous le verrou du collecteur."""
+    index = load_index(home)
+    files, sessions = index["files"], index["sessions"]
+    fresh = {sid for sid in session_ids if not isinstance((sessions.get(sid) or {}).get("reimport"), dict)}
+    marked = 0
+    for k, e in list(files.items()):
+        sid = e.get("session_id")
+        if sid in fresh and not e.get("reimport"):
+            files[k] = {"reimport": True, "session_id": sid, "agent_id": e.get("agent_id"), "kind": e.get("kind")}
+            marked += 1
+    for sid in fresh:
+        sess = sessions.setdefault(sid, {})
+        for name in ("dedupe", "stale_lost", "reimport_kept"):
+            sess.pop(name, None)
+        sess["reimport"] = {"moved": False}
+    for sid in kept:
+        sessions.setdefault(sid, {})["reimport_kept"] = True
+    save_index(home, index)
+    _DIRTY.discard(home)
+    _INDEX_CACHE[home] = (_index_sig(home), index)
+    return marked
 
 
 def _state_file(home: str, key: str) -> str:
@@ -1047,6 +1087,16 @@ class _Writer:
         self._reset()
 
 
+def _transcript_segments(store: EventStore, session_id: str) -> list[str]:
+    """Segments d'import de transcript d'une session (noms)."""
+    seg_dir = os.path.join(store.segments_s, CLIENT_CLAUDE_CODE, session_key(session_id))
+    try:
+        with os.scandir(longpath(seg_dir)) as it:
+            return [e.name for e in it if e.name.startswith("segment-") and e.name.endswith(SEGMENT_SUFFIX + ".jsonl")]
+    except OSError:
+        return []
+
+
 def _imported_ids(store: EventStore, session_id: str) -> set[str] | None:
     """Identifiants deja ecrits depuis les transcripts d'une session que l'index incremental ne connait pas encore
     (`import-transcripts --session`, version precedente, arret avant l'enregistrement de l'index). None : aucun segment.
@@ -1094,6 +1144,60 @@ def _usage_due(sess: dict[str, Any], entries: list[dict[str, Any]], now_ns: int,
     return now_ns - int(sess.get("usage_ns") or 0) >= int(_setting(cfg, "session_usage_s", SESSION_USAGE_S) * 1e9)
 
 
+def _entry_reader(prev: dict[str, Any] | None, state: dict[str, Any] | None, earlier: bool,
+                  sess: dict[str, Any]) -> int | None:
+    """Version du lecteur qui a ecrit les premiers evenements d'un fichier lu dans ce passage (None : inconnue, a relire).
+
+    # * Fichier repris a son octet : celle de son entree (le debut a ete lu avant). Fichier marque pour relecture, ou lu
+    #   depuis son debut sans evenement anterieur de la session : ce lecteur. Lu depuis son debut alors que la session a
+    #   deja des evenements que l'index ne rattache a aucun fichier (`import-transcripts --session`, version anterieure) :
+    #   ces evenements gagnent (le premier d'un identifiant), sauf s'ils viennent de ce lecteur (`sess["reader"]`)."""
+    prev = prev or {}
+    if prev.get("reimport"):
+        return READER_VERSION
+    if state and int(state.get("offset") or 0) > 0:
+        return prev.get("reader")
+    if not earlier or sess.get("reader") == READER_VERSION:
+        return READER_VERSION
+    return None
+
+
+def _set_aside(store: EventStore, index: dict[str, Any], session_id: str, out: dict[str, Any]) -> bool:
+    """Session marquee pour relecture (`reimport`) : avant de lire un de ses fichiers, l'etat de lecture de ses fichiers
+    marques est retire puis ses segments d'import de transcript sont deplaces (jamais supprimes, voir
+    `reimport.set_aside`) ; l'index est enregistre aussitot (deplacement fait une seule fois : les segments ecrits
+    ensuite sont ceux de la relecture). Hooks et spool restent en place. False : rien n'est relu ce passage-ci."""
+    from agentwatch.collector import reimport as RI
+    home, files = store.home_s, index["files"]
+    for k, e in files.items():
+        if e.get("session_id") == session_id and e.get("reimport"):
+            try:
+                os.unlink(longpath(_state_file(home, k)))
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                out["errors"].append(f"{k} : etat de lecture non retire ({type(exc).__name__}) ; relu au prochain passage")
+                return False
+    outcome, dest = RI.set_aside(store, CLIENT_CLAUDE_CODE, session_id, SEGMENT_SUFFIX)
+    if outcome == "failed":
+        out["errors"].append(f"session {session_id} : anciens segments non deplaces ({dest}) ; relue au prochain passage")
+        return False
+    sess = index["sessions"].setdefault(session_id, {})
+    for name in ("usage_eids", "usage_eid", "usage_ns"):
+        sess.pop(name, None)          # * total de session (C3) a reecrire : l'ancien est parti avec les segments
+    sess.update(reimport={"moved": True, "moved_to": dest, "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())},
+                dedupe=True, reader=READER_VERSION)
+    try:
+        save_index(home, index)
+    except OSError as exc:
+        out["errors"].append(f"session {session_id} : index non enregistre ({type(exc).__name__}) ; relue au prochain passage")
+        return False
+    _DIRTY.discard(home)
+    _SAVED_AT[home] = time.monotonic()
+    _INDEX_CACHE[home] = (_index_sig(home), index)
+    return True
+
+
 def _session_pass(store: EventStore, cfg: dict[str, Any], key: bytes, index: dict[str, Any], session_id: str,
                   rows: list[dict[str, Any]], todo: set[str], now_ns: int, out: dict[str, Any],
                   budget: dict[str, Any] | None = None, siblings: dict[str, list[dict[str, Any]]] | None = None) -> None:
@@ -1110,8 +1214,12 @@ def _session_pass(store: EventStore, cfg: dict[str, Any], key: bytes, index: dic
     #   reecrit. Le filtre reste actif (`dedupe`) tant qu'un de ses fichiers n'est pas lu jusqu'au bout (tranches,
     #   fichiers reportes a un passage suivant).
     sess = index["sessions"].setdefault(session_id, {})
+    job = sess.get("reimport")
+    if isinstance(job, dict) and not job.get("moved") and not _set_aside(store, index, session_id, out):
+        return                    # * anciens segments pas encore mis de cote : rien n'est relu (passage suivant)
     known = any(r["key"] in files for r in rows)
     existing = _imported_ids(store, session_id) if not known or sess.get("dedupe") else None
+    earlier = bool(existing)      # * evenements deja ecrits que l'index ne rattache a aucun fichier (`_entry_reader`)
     writer = _Writer(store, session_id, existing)
     updates: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
     pending = sorted((r for r in rows if r["key"] in todo), key=lambda r: (r["kind"] != "main", r["key"]))
@@ -1143,10 +1251,14 @@ def _session_pass(store: EventStore, cfg: dict[str, Any], key: bytes, index: dic
         # * Signature gardee meme si la derniere ligne est incomplete : relu quand le fichier change, ou pour clore sa
         #   requete une fois inactif (`_plan`), pas a chaque passage. Seule une lecture bornee (`more`) reste a finir.
         sig = None if got["more"] else [row["size"], row["mtime_ns"]]
-        updates[k] = (reader.st, {"sig": sig, "session_id": session_id, "agent_id": row["agent_id"], "kind": row["kind"],
-                                  "offset": reader.st["offset"], "open": reader.is_open(), "last_ns": reader.st["last_ns"],
-                                  "held_ns": reader.held_since(), "first_rid": reader.st["first_rid"],
-                                  "meta": metas.get(k, {}), "summary": reader.summary()})
+        entry = {"sig": sig, "session_id": session_id, "agent_id": row["agent_id"], "kind": row["kind"],
+                 "offset": reader.st["offset"], "open": reader.is_open(), "last_ns": reader.st["last_ns"],
+                 "held_ns": reader.held_since(), "first_rid": reader.st["first_rid"],
+                 "meta": metas.get(k, {}), "summary": reader.summary()}
+        version = _entry_reader(files.get(k), state, earlier, sess)
+        if version is not None:
+            entry["reader"] = version
+        updates[k] = (reader.st, entry)
     entries = [updates[r["key"]][1] if r["key"] in updates else files.get(r["key"], {}) for r in rows]
     summaries = [(r, metas.get(r["key"], {}), e.get("summary")) for r, e in zip(rows, entries)]
     old_ids = list(sess.get("usage_eids") or ([sess["usage_eid"]] if sess.get("usage_eid") else []))
@@ -1172,6 +1284,8 @@ def _session_pass(store: EventStore, cfg: dict[str, Any], key: bytes, index: dic
         sess["usage_ns"] = now_ns
         sess.pop("usage_eid", None)
         out["usage_written"] = True      # * index a enregistrer sans delai : sinon un redemarrage reecrirait ce total
+    if isinstance(sess.get("reimport"), dict) and not any((files.get(r["key"]) or {}).get("reimport") for r in rows):
+        sess.pop("reimport", None)       # * relecture : chaque fichier marque est relu (au moins en partie)
     if existing is not None:
         # * Filtre garde tant qu'un fichier de la session n'est pas lu jusqu'a sa fin ACTUELLE (tranche, fichier
         #   reporte, fichier qui a grandi depuis sa derniere lecture) ou garde des evenements en attente des hooks :
@@ -1203,7 +1317,7 @@ def _plan(found: dict[str, dict[str, Any]], index: dict[str, Any], now_ns: int, 
     todo: dict[str, set[str]] = {}
     stats = {"skipped_unchanged": 0, "outside_window": 0}
     for sid, rows in by_session.items():
-        known = any(r["key"] in files for r in rows)
+        known = any(r["key"] in files for r in rows) or bool((index["sessions"].get(sid) or {}).get("reimport"))
         if not known and cutoff is not None and max(r["mtime_ns"] for r in rows) < cutoff:
             stats["outside_window"] += len(rows)
             continue
@@ -1235,7 +1349,11 @@ def _forget_missing(home: str, index: dict[str, Any], found: dict[str, dict[str,
         except OSError:
             pass
     for k in gone:
-        del index["files"][k]
+        e = index["files"].pop(k)
+        if e.get("reimport") or ("offset" in e and e.get("reader") != READER_VERSION):
+            # * Fichier lu par un lecteur anterieur et disparu : sa session ne peut plus etre relue en entier (`reimport`
+            #   la garde telle quelle).
+            index["sessions"].setdefault(str(e.get("session_id")), {})["stale_lost"] = True
         try:
             os.unlink(longpath(_state_file(home, k)))
         except OSError:
@@ -1262,7 +1380,7 @@ def live_first(todo: dict[str, set[str]], by_session: dict[str, list[dict[str, A
 
 def import_changed(home: str, cfg: dict[str, Any], days: float | None = None, progress: Any = None,
                    store: EventStore | None = None, deadline: float | None = None,
-                   max_bytes: int = 0) -> dict[str, Any]:
+                   max_bytes: int = 0, only: set[str] | None = None) -> dict[str, Any]:
     """Passage incremental sur tous les transcripts decouverts : seuls les fichiers nouveaux ou modifies sont ouverts,
     dans l'ordre `live_first`. Un passage sans changement ne lit que l'index et la liste des dossiers, et ne reecrit rien.
 
@@ -1273,7 +1391,7 @@ def import_changed(home: str, cfg: dict[str, Any], days: float | None = None, pr
     Resultat : files_checked, files_opened, files_read (fichiers ou une ligne nouvelle a ete lue), skipped_unchanged,
     outside_window, sessions, lines, bytes, events_written, reduced_events, dropped_events, open_files, forgotten,
     deferred, more, bad_lines (lignes au format inattendu, sautees), read_paths, errors, duration_ms. Ne leve pas pour
-    un fichier illisible."""
+    un fichier illisible. `only` : ces sessions seulement (`reimport`)."""
     t0 = time.perf_counter()
     store = store or EventStore(home, cfg)
     home = store.home_s
@@ -1284,6 +1402,8 @@ def import_changed(home: str, cfg: dict[str, Any], days: float | None = None, pr
     idle_ns = int(_setting(cfg, "request_idle_s", CR.REQUEST_IDLE_NS / 1e9) * 1e9)
     hold_ns = int(_setting(cfg, "hook_grace_s", CR.HOOK_GRACE_NS / 1e9) * 1e9)
     by_session, todo, plan_stats = _plan(found, index, now_ns, idle_ns, days, hold_ns)
+    if only is not None:
+        todo = {sid: keys for sid, keys in todo.items() if sid in only}
     out: dict[str, Any] = {"files_checked": len(found), "files_opened": 0, "files_read": 0, **plan_stats,
                            "sessions": len(todo), "lines": 0, "bytes": 0, "events_written": 0, "reduced_events": 0,
                            "dropped_events": 0, "open_files": 0,
@@ -1388,6 +1508,7 @@ def import_session(store: EventStore, cfg: dict[str, Any], client: str, skey: st
     hooks = hook_calls(store, view.session_id)
     metas = {r["key"]: _read_sidecar(r["meta_path"]) for r in rows if r["kind"] == "sub"}
     spawned = {m["tool_use_id"]: r["agent_id"] for r in rows if (m := metas.get(r["key"])) and m.get("tool_use_id")}
+    first = not _transcript_segments(store, view.session_id)    # * aucun evenement d'un lecteur anterieur
     writer = _Writer(store, view.session_id, existing_ids)
     summaries = []
     now_ns = time.time_ns()
@@ -1417,7 +1538,7 @@ def import_session(store: EventStore, cfg: dict[str, Any], client: str, skey: st
         writer.flush()
         if writer.stats["written"]:
             # * Le suivi incremental reprendra a ses propres positions : il doit ecarter ce qui vient d'etre ecrit.
-            mark_reimported(store.home_s, view.session_id)
+            mark_reimported(store.home_s, view.session_id, current=first)
     except OSError as exc:
         summary["warnings"].append(f"ecriture impossible ({type(exc).__name__}: {exc})")
     summary.update({"transcript": main["path"], "subagent_transcripts": sum(1 for r in rows if r["kind"] == "sub"),
