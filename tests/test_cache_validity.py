@@ -35,6 +35,8 @@ from agentwatch.selftest import Synth
 from tests.test_derived_cache import _Store
 from tests.test_rollouts import ROOT, RolloutBuilder
 
+_POSIX_RIGHTS = os.name != "nt" and not (hasattr(os, "geteuid") and os.geteuid() == 0)
+
 
 # ---------------------------------------------------------------------------------------------- emplacements relus
 class SourceLocationTests(unittest.TestCase):
@@ -327,6 +329,86 @@ class IndexVersionTests(unittest.TestCase):
         doc["v"] = 0
         path.write_text(json.dumps(doc), encoding="utf-8")
         self.assertEqual(SI._load_cache(str(path)), {})
+
+
+# ---------------------------------------------------------------------------------------------- inspect --out
+class WriteReplacingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        for p in self.root.rglob("*"):
+            if not p.is_symlink():
+                p.chmod(0o700)
+        self.tmp.cleanup()
+
+    def leftovers(self, d: Path) -> list[str]:
+        return sorted(p.name for p in d.iterdir() if p.name.endswith(".tmp"))
+
+    @unittest.skipUnless(_POSIX_RIGHTS, "droits POSIX non appliques")
+    def test_write_protected_file_is_refused_and_kept(self) -> None:
+        out = self.root / "export.md"
+        out.write_text("ancien\n", encoding="utf-8")
+        out.chmod(0o444)
+        calls: list[int] = []
+        with self.assertRaises(PermissionError):
+            cli._write_replacing(out, lambda fh: calls.append(fh.write("nouveau\n")))
+        self.assertEqual(calls, [])                              # * refuse avant tout travail
+        self.assertEqual(out.read_text(encoding="utf-8"), "ancien\n")
+        self.assertEqual(self.leftovers(self.root), [])
+
+    def test_symlink_is_written_through(self) -> None:
+        target_dir = self.root / "ailleurs"
+        target_dir.mkdir()
+        target = target_dir / "cible.md"
+        target.write_text("ancien\n", encoding="utf-8")
+        link = self.root / "lien.md"
+        try:
+            link.symlink_to(target)
+        except (OSError, NotImplementedError):
+            self.skipTest("liens symboliques indisponibles")
+        self.assertEqual(cli._write_replacing(link, lambda fh: fh.write("nouveau\n")), len("nouveau\n"))
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(target.read_text(encoding="utf-8"), "nouveau\n")
+        self.assertEqual(self.leftovers(self.root) + self.leftovers(target_dir), [])
+
+    @unittest.skipUnless(_POSIX_RIGHTS, "droits POSIX non appliques")
+    def test_writable_file_in_a_read_only_folder_is_written_in_place(self) -> None:
+        folder = self.root / "lecture-seule"
+        folder.mkdir()
+        out = folder / "export.md"
+        out.write_text("ancien\n", encoding="utf-8")
+        folder.chmod(0o500)
+
+        def broken(fh: Any) -> None:
+            fh.write("debut\n")
+            raise ValueError("journal illisible")
+        with self.assertRaises(ValueError):
+            cli._write_replacing(out, broken)
+        self.assertEqual(out.read_text(encoding="utf-8"), "ancien\n")
+        cli._write_replacing(out, lambda fh: fh.write("nouveau\n"))
+        self.assertEqual(out.read_text(encoding="utf-8"), "nouveau\n")
+
+    @unittest.skipUnless(_POSIX_RIGHTS, "droits POSIX non appliques")
+    def test_read_only_temporary_file_is_removed_after_a_failure(self) -> None:
+        # * Sous Windows : copymode rend le temporaire lecture seule, os.replace echoue, et un fichier lecture seule ne
+        #   se supprime pas. Simule ici : suppression refusee tant que le fichier n'est pas inscriptible.
+        out = self.root / "export.md"
+        out.write_text("ancien\n", encoding="utf-8")
+        real_unlink = os.unlink
+
+        def windows_unlink(path: Any, *a: Any, **kw: Any) -> None:
+            if not os.access(path, os.W_OK):
+                raise PermissionError(13, "acces refuse")
+            real_unlink(path, *a, **kw)
+        with mock.patch.object(cli.shutil, "copymode", side_effect=lambda src, dst: os.chmod(dst, 0o444)), \
+                mock.patch.object(os, "replace", side_effect=PermissionError(13, "acces refuse")), \
+                mock.patch.object(os, "unlink", windows_unlink):
+            with self.assertRaises(PermissionError):
+                cli._write_replacing(out, lambda fh: fh.write("nouveau\n"))
+        self.assertEqual(out.read_text(encoding="utf-8"), "ancien\n")
+        self.assertEqual(self.leftovers(self.root), [])
 
 
 if __name__ == "__main__":

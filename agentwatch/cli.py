@@ -901,22 +901,46 @@ def _inspect_source(home: Path, cfg: dict[str, Any], session: str, client: str |
 def _write_replacing(out_path: Path, write: Any) -> Any:
     """Ecrit dans un fichier temporaire voisin, renomme sur `out_path` seulement en cas de succes : un echec ne laisse
     ni fichier vide ni fichier existant tronque (constate le 2026-12-11 : --out sur un fichier existant et une session
-    mal tapee vidaient ce fichier)."""
+    mal tapee vidaient ce fichier).
+
+    # * Comme l'ecriture directe d'avant (`open(out_path, "w")`) : un lien symbolique est suivi (sa cible est
+    #   remplacee, le lien reste) ; un fichier protege en ecriture (droits, attribut lecture seule sous Windows) est
+    #   refuse avant tout travail, par la meme PermissionError, au lieu d'etre remplace ; dans un dossier ou rien ne
+    #   peut etre cree, un fichier inscriptible recoit le contenu prepare en memoire, ecrit seulement en cas de succes.
+    """
+    import errno
+    import io
     import tempfile
+    target = Path(os.path.realpath(out_path)) if out_path.is_symlink() else out_path
+    if target.exists() and not os.access(target, os.W_OK):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(out_path))
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=f".{out_path.name}.", suffix=".tmp", dir=str(out_path.parent))
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    except PermissionError:
+        if not target.is_file():
+            raise
+        buf = io.StringIO(newline="\n")
+        result = write(buf)
+        with open(target, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(buf.getvalue())
+        return result
     try:
         with open(fd, "w", encoding="utf-8", newline="\n") as fh:
             result = write(fh)
         # * Memes droits qu'une ecriture directe : ceux du fichier remplace, sinon ceux d'un nouveau fichier.
-        if out_path.exists():
-            shutil.copymode(out_path, tmp)
+        if target.exists():
+            shutil.copymode(target, tmp)
         else:
             mask = os.umask(0)
             os.umask(mask)
             os.chmod(tmp, 0o666 & ~mask)
-        os.replace(tmp, out_path)
+        os.replace(tmp, target)
     except BaseException:
+        try:
+            os.chmod(tmp, 0o600)        # * rendu lecture seule (copymode) : sinon Windows refuse de le supprimer
+        except OSError:
+            pass
         try:
             os.unlink(tmp)
         except OSError:
