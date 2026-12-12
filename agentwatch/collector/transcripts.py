@@ -16,7 +16,8 @@
 #   hooks n'ont pas ecrits (`CR.HookSeen`). Hooks lances en arriere-plan : un debut ou une fin d'appel qu'ils n'ont pas
 #   encore ecrit est retenu `transcripts.hook_grace_s` (30 s) puis ecrit seulement s'ils ne l'ont toujours pas.
 # * Reprise ou bifurcation : l'historique recopie au debut du transcript est marque `inherited_from_parent` et hors des
-#   totaux (contrat C7, `_lineage`) ; le sens de la copie se lit dans les requetes, pas dans les dates des fichiers.
+#   totaux (contrat C7, `_lineage`) ; le sens de la copie se lit dans le contenu (requetes, puis lignes), pas dans les
+#   dates des fichiers.
 # * `parse_transcript`, `attribute_calls`, `totals` : lecture historique de l'usage par requete (inspection,
 #   claude_context, exemples), inchangee.
 # ! Seuls des nombres, des identifiants et des empreintes sont extraits : jamais le texte des invites, des reponses ni
@@ -816,7 +817,7 @@ def _birth_ns(path: str) -> int | None:
 
 def _profile(path: str) -> dict[str, Any] | None:
     """Requetes d'un transcript dans l'ordre du fichier : {"rids", "set", "ts" (heure de leur premiere ligne),
-    "last_ns"} ; None s'il est illisible. En cache tant qu'il ne change pas (taille, date)."""
+    "last_ns", "path"} ; None s'il est illisible. En cache tant qu'il ne change pas (taille, date)."""
     try:
         st = os.stat(longpath(path))
     except OSError:
@@ -848,10 +849,51 @@ def _profile(path: str) -> dict[str, Any] | None:
     except OSError:
         return None
     known = [t for t in times if t is not None]
-    out = {"rids": rids, "set": seen, "ts": times, "last_ns": max(known) if known else None}
+    out = {"rids": rids, "set": seen, "ts": times, "last_ns": max(known) if known else None, "path": path}
     if len(_PROFILE_CACHE) >= 16:
         _PROFILE_CACHE.clear()
     _PROFILE_CACHE[sig] = out
+    return out
+
+
+_LINES_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
+
+
+def _line_profile(path: str) -> dict[str, Any] | None:
+    """Lignes d'un transcript qui portent un uuid, dans l'ordre du fichier : {"rids" (leurs uuid), "set", "ts" (heure
+    de chacune), "last_ns"}, meme forme que `_profile` ; None s'il est illisible. En cache tant qu'il ne change pas.
+    # * Lu seulement quand les requetes ne tranchent pas (`_by_lines`) : deux transcripts encore jamais lus dont l'un
+    #   contient toutes les requetes de l'autre."""
+    try:
+        st = os.stat(longpath(path))
+    except OSError:
+        return None
+    sig = (path, int(st.st_size), int(st.st_mtime_ns))
+    hit = _LINES_CACHE.get(sig)
+    if hit is not None:
+        return hit
+    uuids: list[str] = []
+    times: list[int | None] = []
+    try:
+        with open(longpath(path), "rb") as fh:
+            for line in iter(lambda: fh.readline(CR.MAX_LINE_BYTES + 1), b""):
+                if b'"uuid"' not in line:
+                    continue
+                try:
+                    o = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                uid = CR._str(o.get("uuid")) if isinstance(o, dict) else None
+                if uid:
+                    uuids.append(uid)
+                    times.append(iso_to_ns(o.get("timestamp")))
+    except OSError:
+        return None
+    known = [t for t in times if t is not None]
+    out = {"rids": uuids, "set": set(uuids), "ts": times, "last_ns": max(known) if known else None}
+    if len(_LINES_CACHE) >= 8:
+        _LINES_CACHE.clear()
+    _LINES_CACHE[sig] = out
     return out
 
 
@@ -859,36 +901,85 @@ _NO_EXTRA = object()
 
 
 def _first_extra(p: dict[str, Any], other: dict[str, Any]) -> Any:
-    """Heure de la premiere requete de `p` absente de `other` (None si non datee) ; `_NO_EXTRA` s'il n'y en a pas."""
+    """Heure de la premiere requete (ou ligne, `_line_profile`) de `p` absente de `other` (None si non datee) ;
+    `_NO_EXTRA` s'il n'y en a pas."""
     theirs = other["set"]
     return next((t for r, t in zip(p["rids"], p["ts"]) if r not in theirs), _NO_EXTRA)
 
 
+def _by_lines(a: dict[str, Any], b: dict[str, Any]) -> bool | None:
+    """Sens de la copie d'apres les lignes (uuid) des deux transcripts, quand leurs requetes ne le donnent pas : True si
+    `b` recopie `a`, False si `a` recopie `b`, None si les lignes ne tranchent pas (memes lignes, heures absentes).
+
+    # * Chacun a des lignes propres (invite de la reprise, lignes de l'origine non recopiees : resume de fin de tour,
+    #   branche abandonnee) : l'origine est celui dont la premiere ligne propre est la plus ancienne, la reprise n'ecrit
+    #   les siennes qu'au moment de la copie.
+    # * L'un contient toutes les lignes de l'autre : si le plus grand a une ligne propre anterieure a la derniere du plus
+    #   petit, c'est l'origine (branche sautee, puis lignes recopiees). Sinon rien ne tranche (None) : le plus grand a
+    #   continue le plus petit, ou le plus petit est une reprise encore sans ligne propre qui a laisse la fin de son
+    #   origine."""
+    la, lb = _line_profile(a["path"]), _line_profile(b["path"])
+    if la is None or lb is None:
+        return None
+    fa, fb = _first_extra(la, lb), _first_extra(lb, la)
+    if fa is None or fb is None:
+        return None
+    if fa is not _NO_EXTRA and fb is not _NO_EXTRA:
+        return None if fa == fb else bool(fa < fb)
+    if fa is not _NO_EXTRA:                              # * b est contenu dans a
+        return True if lb["last_ns"] is not None and fa < lb["last_ns"] else None
+    if fb is not _NO_EXTRA:                              # * a est contenu dans b
+        return False if la["last_ns"] is not None and fb < la["last_ns"] else None
+    return None
+
+
+def _larger_is_origin(big: dict[str, Any], small: dict[str, Any], extra: int | None) -> bool | None:
+    """`big` a toutes les requetes de `small` et d'autres (la premiere datee `extra`) : True si `big` est l'origine
+    (`small` le recopie), False si `big` a continue `small`, None si rien ne tranche.
+
+    # * Requete propre de `big` au milieu de l'historique commun (anterieure a la derniere de `small`) : `big` est
+    #   l'origine, dont `small` a saute une branche (89af983b).
+    # * Sinon les requetes ne tranchent pas, les lignes oui (`_by_lines`) : une reprise lue avant sa premiere reponse
+    #   n'a encore que des requetes recopiees, et son origine peut en avoir apres la derniere recopiee. Constate le
+    #   2026-12-12 : la 70e requete de 75db8032 n'est pas dans sa reprise 36e019a5 ; lue avant sa premiere reponse, la
+    #   reprise passait pour l'origine et comptait tout l'historique, pour toujours (sa part n'est plus revue une fois
+    #   une requete lue).
+    # ! Sans ligne qui tranche, le plus grand a continue le plus petit, jamais un repli sur les dates des fichiers : sur
+    #   un dossier recopie elles sont celles de la copie (2cd0fb76 et 17cbec2b lus a l'envers)."""
+    if extra is not None and small["last_ns"] is not None and extra < small["last_ns"]:
+        return True
+    v = _by_lines(big, small)
+    if v is not None:
+        return v
+    if extra is None or small["last_ns"] is None:
+        return None
+    return False
+
+
 def _copy_direction(a: dict[str, Any], b: dict[str, Any]) -> bool | None:
-    """Sens de la copie entre deux transcripts qui commencent par la meme requete, d'apres leurs requetes : True si `b`
-    recopie `a`, False si `a` recopie `b`, None si le contenu ne tranche pas (memes requetes, heures absentes).
+    """Sens de la copie entre deux transcripts qui commencent par la meme requete, d'apres leur contenu : True si `b`
+    recopie `a`, False si `a` recopie `b`, None si le contenu ne tranche pas (memes lignes, heures absentes).
 
     # * La copie reprend les requetes de l'origine (sauf une branche abandonnee : constate, la 28e requete de 89af983b
     #   n'est dans aucune de ses deux reprises) puis ajoute les siennes, toutes posterieures au moment de la copie.
-    #   - L'un contient toutes les requetes de l'autre : si le plus grand a, en plus, une requete AU MILIEU de
-    #     l'historique commun (anterieure a la derniere du plus petit), c'est l'origine, dont le plus petit a saute une
-    #     branche ; sinon le plus petit est l'origine et le plus grand l'a continuee (reprise).
     #   - Chacun a des requetes propres : l'origine est celui dont la premiere requete propre est la plus ancienne (la
-    #     copie n'ajoute les siennes qu'apres le moment de la copie)."""
+    #     copie n'ajoute les siennes qu'apres le moment de la copie).
+    #   - L'un contient toutes les requetes de l'autre : `_larger_is_origin` (requetes, puis lignes).
+    #   - Memes requetes (reprise lue avant sa premiere reponse, origine sans requete apres la derniere recopiee) : les
+    #     lignes (`_by_lines`) ; si elles ne tranchent pas, la date de creation des fichiers departage (`_lineage`).
+    # * Meme regle dans les deux sens : `_copy_direction(b, a)` est l'inverse, le resultat ne depend pas de l'ordre de
+    #   lecture."""
     ea, eb = _first_extra(a, b), _first_extra(b, a)
     if ea is _NO_EXTRA and eb is _NO_EXTRA:
-        return None
+        return _by_lines(a, b)
     if ea is not _NO_EXTRA and eb is not _NO_EXTRA:
         if ea is None or eb is None or ea == eb:
             return None
         return bool(ea < eb)
     if eb is not _NO_EXTRA:                              # * a est contenu dans b
-        if eb is None or a["last_ns"] is None:
-            return None
-        return bool(eb >= a["last_ns"])
-    if ea is None or b["last_ns"] is None:               # * b est contenu dans a
-        return None
-    return bool(ea < b["last_ns"])
+        v = _larger_is_origin(b, a, eb)
+        return None if v is None else not v
+    return _larger_is_origin(a, b, ea)                   # * b est contenu dans a
 
 
 def _uuid_set(paths: list[str]) -> set[str]:
