@@ -73,7 +73,9 @@ BRIEF_VALUE_BYTES = 16_384
 #   D (suites par tour, motif et plage choisis), E (rattachement par nom), A et G (outils MCP qui modifient) et formes
 #   de session (consignes d'orchestrateur, messages JSON ecartes) recalcules.
 # * 8 : appels hors fenetre d'une analyse bornee comptes par agent et call_id (copie d'un appel termine rejouee par un
-#   sous-agent fourche : appel ouvert, comme dans l'analyse complete).
+#   sous-agent fourche : appel ouvert, comme dans l'analyse complete) ; demandes de compaction hors du parcours des
+#   fenetres du cache ; heures tirees des nanosecondes ; issue des exec Codex en echec sur l'appel ; cause d'erreur
+#   relue dans le transcript Claude Code ; mcp_update_check et mcp_update_status lus comme des lectures.
 WORKER_VERSION = 8
 # * Boucle d'analyse sans session en attente : seul un reveil apporte du travail ; ce tour n'est qu'un filet (au repos,
 #   chaque tour coute une requete et une connexion, quatre fois par seconde avec deux boucles a 0,5 s).
