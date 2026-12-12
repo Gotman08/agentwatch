@@ -27,8 +27,8 @@
 # * Chaque entree garde aussi la base du tri des sessions (vide ?, derniere heure, dossier du projet) : une session
 #   ecartee par la fenetre ou par `--project` ne se recharge plus, avec le meme motif compte qu'apres chargement.
 # * Filtre `--project` avant tout chargement : dossier du projet lu dans la base ci-dessus, sinon dans la ligne de
-#   `index/session-rows.json` (`agentwatch sessions`) ecrite dans le meme environnement (`rows_key`) si son resume est
-#   celui du moment (meme regle que list_sessions),
+#   `index/session-rows.json` (`agentwatch sessions`) ecrite dans le meme environnement (`rows_key`) si sa signature
+#   (`row_sig` : resume et fichiers de la session) est celle du moment (meme regle que list_sessions),
 #   seulement quand le motif compte ne peut pas changer (voir `_row_excludes`). Sinon la session est chargee et jugee
 #   sur sa vue, comme avant.
 # ! Fige ce que la lecture d'une session va chercher hors du store (statut de sortie relu dans le rollout Codex ou le
@@ -141,7 +141,7 @@ def _listing(path: str, match: Callable[[str], bool]) -> list[list[Any]] | None:
     """[[nom, taille, date ns]] des fichiers retenus d'un dossier ; [] s'il n'existe pas, None si le dossier ou l'un
     de ces fichiers est illisible (lecture incomplete : rien n'est garde, comme les lignes de list_sessions).
     `os.access` n'est qu'un pre-controle POSIX (sous Windows, il ne voit ni verrou ni droit refuse) : une lecture
-    empechee pendant le chargement est vue par `_load` (store.ReadFailure)."""
+    empechee pendant le chargement est vue par `load_signed` (store.ReadFailure)."""
     out: list[list[Any]] = []
     try:
         with os.scandir(longpath(path)) as it:
@@ -174,6 +174,26 @@ def session_sig(home: str, client: str, skey: str) -> list[Any] | None:
     if seg is None or spool is None:
         return None
     return [seg, spool]
+
+
+def row_sig(summary: Any, files: list[Any] | None) -> list[Any] | None:
+    """Signature d'une ligne de `index/session-rows.json`, la meme pour `list_sessions` et `cached_rows` : resume de la
+    session (nombre d'evenements, premiere et derniere heure, heure d'import) et empreinte de ses fichiers
+    (`session_sig`). None si un fichier est illisible : aucune ligne n'est gardee ni servie.
+
+    # ! Le resume seul ne suffisait pas : `reimport` qui corrige un statut (meme evenement, meme nombre, memes heures)
+    #   laissait la ligne valable, et `sessions` gardait l'ancien compte d'erreurs pour de bon (trends et report a jour).
+    #   Les segments relus portent un autre nom ou une autre date : la signature change."""
+    if files is None or not isinstance(summary, dict):
+        return None
+    data = json.dumps(files, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+    return [summary.get("count"), summary.get("first_ns"), summary.get("last_ns"), summary.get("import_last_ns"),
+            hashlib.sha256(data).hexdigest()]
+
+
+def current_row_sig(home: str, client: str, skey: str, summary: Any) -> list[Any] | None:
+    """Signature d'une ligne pour la session telle qu'elle est sur disque maintenant (`row_sig`)."""
+    return row_sig(summary, session_sig(home, client, skey))
 
 
 # ---------------------------------------------------------------------------------------------- valeurs
@@ -336,8 +356,8 @@ class DerivedCache:
 def cached_rows(home: str, summaries: dict[tuple[str, str], dict[str, Any]],
                 cfg: dict[str, Any]) -> dict[tuple[str, str], dict[str, Any]]:
     """Lignes de `index/session-rows.json` encore valables, la regle de `list_sessions` : meme version, meme code et
-    meme configuration (`rows_key`), et resume de la session (nombre d'evenements, premiere et derniere heure, heure
-    d'import) egal a celui du moment."""
+    meme configuration (`rows_key`), et signature de la session (`row_sig` : resume et fichiers) egale a celle du
+    moment."""
     from agentwatch.core.session import read_rows
     out: dict[tuple[str, str], dict[str, Any]] = {}
     for name, hit in read_rows(home, rows_key(cfg)).items():
@@ -345,7 +365,8 @@ def cached_rows(home: str, summaries: dict[tuple[str, str], dict[str, Any]],
         summ = summaries.get((client, skey))
         if not sep or not isinstance(hit, dict) or not isinstance(hit.get("row"), dict) or not isinstance(summ, dict):
             continue
-        if hit.get("sig") == [summ.get("count"), summ.get("first_ns"), summ.get("last_ns"), summ.get("import_last_ns")]:
+        sig = hit.get("sig")
+        if sig is not None and sig == current_row_sig(home, client, skey, summ):
             out[(client, skey)] = hit["row"]
     return out
 
@@ -385,27 +406,35 @@ def _skip_reason(base: dict[str, Any], project: str | None, since_ns: int | None
 
 
 # ---------------------------------------------------------------------------------------------- parcours
-def _load(store: Any, cfg: dict[str, Any], client: str, skey: str, dc: DerivedCache | None) -> tuple[Any, list[Any] | None]:
-    """(vue, signature a garder ou None). Compaction d'abord (comme load_session) : la signature prise ensuite est celle
-    des fichiers que la lecture verra ; gardee seulement si elle n'a pas change pendant la lecture."""
+def load_signed(store: Any, cfg: dict[str, Any], client: str, skey: str) -> tuple[Any, list[Any] | None]:
+    """(vue, signature des fichiers lus a garder ou None), pour les resultats gardes et les lignes de `list_sessions`.
+    Compaction d'abord (comme load_session) : la signature prise ensuite est celle des fichiers que la lecture verra ;
+    gardee seulement si elle n'a pas change pendant la lecture."""
     # * Lecture empechee (OSError, avertissement `ReadFailure`) : rien n'est garde. Sous Windows, `os.access` (voir
     #   `_listing`) ne voit ni verrou ni droit refuse : un segment tenu par l'antivirus pendant la lecture donnait une
     #   vue tronquee gardee pour de bon (session terminee : ses fichiers ne changent plus).
     from agentwatch.core.session import load_session
-    if dc is None:
-        return load_session(store, client, skey, cfg), None
     threshold = int(cfg.get("auto_compact_threshold", 0) or 0)
     if threshold > 0:
         try:
             store.maybe_compact(client, skey, threshold)
         except OSError:
             pass    # ? la lecture reste possible sans compaction
-    before = session_sig(dc.home, client, skey)
+    home = store.home_s
+    before = session_sig(home, client, skey)
     view = load_session(store, client, skey, cfg)
-    after = session_sig(dc.home, client, skey)
+    after = session_sig(home, client, skey)
     if read_failed(view.warnings):
         return view, None
     return view, (before if before is not None and before == after else None)
+
+
+def _load(store: Any, cfg: dict[str, Any], client: str, skey: str, dc: DerivedCache | None) -> tuple[Any, list[Any] | None]:
+    """(vue, signature a garder ou None) ; sans resultats gardes (`dc` None), simple chargement."""
+    if dc is None:
+        from agentwatch.core.session import load_session
+        return load_session(store, client, skey, cfg), None
+    return load_signed(store, cfg, client, skey)
 
 
 def collect(store: Any, cfg: dict[str, Any], parts: tuple[str, ...], build: Build, *, client: str | None = None,
