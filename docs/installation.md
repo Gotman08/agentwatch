@@ -227,6 +227,9 @@ agentwatch reimport --client codex --session 019a0b05   # une partie seulement
   reprend la ou elle s'est arretee. Le deplacement est fait une fois par session, dans son dossier fixe, et
   enregistre aussitot : les segments de la relecture ne sont jamais deplaces a leur tour, et un deplacement coupe se
   termine dans le meme dossier. Une annulation coupee reprend a son etape.
+- Le plan (`--dry-run` compris) lit une fois les segments d'import Claude Code des sessions a relire (sources des
+  evenements, pour reperer un fichier oublie) et garde ce qu'il y a trouve par segment dans
+  `import/reimport-sources.json` (simple cache, supprimable) : `reimport` apres `--dry-run` ne les relit pas.
 - Duree : celle d'un premier import (environ 15 min pour 1 Go de store sur un Raspberry Pi). Espace : les anciens
   segments gardes doublent a peu pres la place des segments d'import, jusqu'a ce que vous supprimiez
   `import/retired-sessions` vous-meme.
@@ -265,6 +268,8 @@ bureau empaquetee (MSIX) y redirige ses ecritures (`doctor` le signale).
   import/claude-transcripts.json et import/claude-transcripts/<sha>.json
                                  etat de lecture des transcripts
   import/readers.json            sessions lues par une version precedente des lecteurs, par client (supprimable,
+                                 recalcule)
+  import/reimport-sources.json   sources des evenements des segments lus par le plan de `reimport` (supprimable,
                                  recalcule)
   import/retired-sessions/       segments mis de cote, jamais supprimes : codex/<session> (sessions fantomes des
                                  pages), reimport/<client>/<session>-<ns> (anciens segments d'import)

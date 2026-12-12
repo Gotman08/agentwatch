@@ -1187,6 +1187,56 @@ class ClaudeSafetyTests(_Requests, _ClaudeHome):
         self.assertNotIn("precedente", self.main("sessions", "--all")[2])
 
 
+class PlanScanTests(_Requests, _ClaudeHome):
+    """Plan de `reimport` : sources des evenements deja importes d'un groupe a relire (fichiers oublies par une version
+    qui n'en gardait pas trace), lues une fois par segment puis gardees tant que le segment ne change pas."""
+
+    def test_each_segment_is_read_once_until_it_changes(self) -> None:
+        self.old_resume()
+        seen: list[str] = []
+        real = RI._scan_segment
+
+        def counting(path: str) -> Any:
+            seen.append(os.path.basename(path))
+            return real(path)
+
+        def listed(plan: dict[str, Any]) -> Any:
+            return [(u["sessions"], u["pending"]) for u in plan["units"]], [(k["sessions"], k["files"]) for k in plan["kept"]]
+
+        with mock.patch.object(RI, "_scan_segment", counting):
+            first = listed(RI.plan_claude(self.home, self.cfg))
+            n = len(seen)
+            self.assertGreater(n, 0)
+            self.assertEqual(listed(RI.plan_claude(self.home, self.cfg)), first)
+            self.assertEqual(len(seen), n, "segments inchanges : lus une seule fois (`--dry-run` puis `reimport`)")
+            seg = self.home / "segments" / "claude-code" / session_key(SID2)
+            name = sorted(n for n in os.listdir(seg) if n.endswith("-transcript.jsonl"))[0]
+            with open(seg / name, "ab") as fh:     # * segment change (evenement d'un sous-agent efface et oublie)
+                fh.write(b'{"agent_id":"zz","evidence":{"source":{"file":"agent-zz.jsonl","line":1}}}\n')
+            third = listed(RI.plan_claude(self.home, self.cfg))
+        self.assertEqual(seen[n:], [name], "seul le segment change est relu")
+        self.assertEqual(third, ([], [([SID, SID2], ["agent-zz.jsonl"])]))
+
+    def test_scan_reads_every_form_of_line(self) -> None:
+        def line(ev: dict[str, Any]) -> str:
+            return json.dumps(ev, separators=(",", ":"))
+
+        rows = [line({"agent_id": None, "evidence": {"source": {"file": "main.jsonl", "line": 1}}}),
+                line({"agent_id": "a1", "evidence": {"source": {"line": 2, "file": "agent-a1.jsonl"}}}),   # * autre ordre
+                line({"agent_id": "a2", "phase": "subagent_start", "evidence": {}}),          # * sans source : son agent
+                line({"agent_id": None, "phase": "usage", "evidence": {}}),
+                json.dumps({"agent_id": "a3", "evidence": {"source": {"file": "agent-é.jsonl"}}}),  # * nom echappe
+                line({"agent_id": "a4", "usage": {"agent_id": "a5", "source": "claude"}}),     # * agent de l'evenement
+                "pas du json", "",
+                line({"agent_id": "a6", "evidence": {"source": {"file": "dernier.jsonl"}}})]    # * sans fin de ligne
+        path = Path(self.tmp.name) / "segment-1-1-transcript.jsonl"
+        path.write_text("\n".join(rows), encoding="utf-8")
+        want = ({"main.jsonl", "agent-a1.jsonl", "agent-é.jsonl", "dernier.jsonl"}, {"a2", "a4"})
+        self.assertEqual(RI._scan_segment(str(path)), want)
+        with mock.patch.object(RI, "_SCAN_BLOCK", 7):      # * lignes a cheval sur deux blocs
+            self.assertEqual(RI._scan_segment(str(path)), want)
+
+
 # ---------------------------------------------------------------------------------------------- doctor
 class DoctorDiagnosticsTests(_CodexHome):
     def test_retired_phantom_is_not_a_collection_loss(self) -> None:

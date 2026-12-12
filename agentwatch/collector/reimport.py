@@ -412,58 +412,155 @@ def plan_codex(home: Any, cfg: dict[str, Any], session: str | None = None) -> di
 
 
 # * Sources des evenements d'un segment d'import de transcript : `evidence.source.file` (nom du transcript), sinon
-#   l'agent (debut de session, totaux d'usage, debut de sous-agent n'ont pas de ligne source). Lecture par motif,
-#   6 fois plus rapide que json.loads (constate le 2026-12-12 : 77 Mo en 0,6 s au lieu de 3,3 s sur le Raspberry Pi) ;
-#   une ligne d'une autre forme est relue en JSON.
-_SOURCE_FILE_RE = re.compile(rb'"source":\{"file":"([^"\\]*)"')
-_AGENT_ID_RE = re.compile(rb'"agent_id":(?:null|"([^"\\]*)")')
+#   l'agent (debut de session, totaux d'usage, debut de sous-agent n'ont pas de ligne source).
+# * Cout (constate le 2026-12-12 sur le Raspberry Pi, 564 Mo de segments Claude, 136 sessions a relire) : lu ligne a
+#   ligne avec une expression reguliere, le plan prenait 15 s (39 s a froid) au lieu de 1,6 s. Chaque segment est donc
+#   lu par blocs, et la source de chaque ligne cherchee depuis sa fin, ou elle se trouve (590 Mo du store reel : 1,3 s
+#   au lieu de 4,5 s a chaud, memes sources pour chacun des 239 segments) ; une ligne d'une autre forme est relue en
+#   JSON. Puis les sources de chaque segment sont gardees (`import/reimport-sources.json`, simple cache recalculable)
+#   sous son nom, sa taille et sa date : un segment n'est jamais reecrit, un second plan (`--dry-run` puis `reimport`,
+#   plan refait par `mark_claude`) ne relit que les segments nouveaux ou changes.
+_SOURCE_MARK = b'"source":{'
+_FILE_KEY = b'"file":"'
+_MARK_LEN, _FILE_AT = len(_SOURCE_MARK), len(_SOURCE_MARK) + len(_FILE_KEY)
+_AGENT_ID_RE = re.compile(rb'"agent_id":(?:null|"([^"\\\n]*)")')
+_SCAN_BLOCK = 8 * 1024 * 1024
+SOURCES_NAME = "reimport-sources.json"
+SOURCES_VERSION = 1
 
 
-def _segment_sources(store: EventStore, session_id: str) -> tuple[set[str], set[str]]:
-    """(fichiers sources, agents sans fichier source) des evenements des segments d'import de transcript d'une session."""
+def sources_path(home: Any) -> str:
+    return os.path.join(_home_s(home), "import", SOURCES_NAME)
+
+
+def _load_sources(home: Any) -> dict[str, Any]:
+    try:
+        with open(longpath(sources_path(home)), "rb") as fh:
+            obj = json.loads(fh.read())
+    except (OSError, ValueError):
+        return {}
+    segs = obj.get("segments") if isinstance(obj, dict) and obj.get("v") == SOURCES_VERSION else None
+    return segs if isinstance(segs, dict) else {}
+
+
+def _save_sources(home: Any, old: dict[str, Any], new: dict[str, Any]) -> None:
+    if new == old:
+        return
+    try:
+        if new:
+            atomic_write_json(sources_path(home), {"v": SOURCES_VERSION, "segments": new}, fsync=False)
+        else:
+            os.unlink(longpath(sources_path(home)))
+    except OSError:
+        pass          # ? simple cache : les segments seront relus au prochain plan
+
+
+def _json_source(line: bytes, files: set[str], agents: set[str]) -> None:
+    """Ligne d'une autre forme, relue en JSON : son fichier source, sinon son agent."""
+    try:
+        ev = json.loads(line)
+    except ValueError:
+        return
+    if not isinstance(ev, dict):
+        return
+    src = (ev.get("evidence") or {}).get("source") if isinstance(ev.get("evidence"), dict) else None
+    if isinstance(src, dict) and isinstance(src.get("file"), str):
+        files.add(src["file"])
+    elif isinstance(ev.get("agent_id"), str):
+        agents.add(ev["agent_id"])
+
+
+def _scan_lines(data: bytes, files: set[str], agents: set[str]) -> None:
+    """Sources d'un bloc de lignes entieres, meme resultat qu'une lecture ligne a ligne. La source est la derniere cle
+    d'un evenement : cherchee depuis la fin de chaque ligne (quelques dizaines d'octets lus), sans expression
+    reguliere ; une ligne sans source donne son agent ; une source d'une autre forme est relue en JSON."""
+    find, rfind, size = data.find, data.rfind, len(data)
+    names: set[bytes] = set()
+    start = 0
+    while start < size:
+        end = find(b"\n", start)
+        if end == -1:
+            end = size
+        if end > start:
+            p = rfind(_SOURCE_MARK, start, end)
+            if p == -1:
+                a = _AGENT_ID_RE.search(data, start, end)
+                if a is None:
+                    _json_source(data[start:end], files, agents)
+                elif a.group(1):
+                    agents.add(a.group(1).decode("utf-8", "replace"))
+            else:
+                q = p + _FILE_AT
+                e = find(b'"', q, end) if data.startswith(_FILE_KEY, p + _MARK_LEN) else -1
+                if e != -1 and find(b"\\", q, e) == -1:
+                    names.add(data[q:e])
+                else:
+                    _json_source(data[start:end], files, agents)
+        start = end + 1
+    files.update(n.decode("utf-8", "replace") for n in names)
+
+
+def _scan_segment(path: str) -> tuple[set[str], set[str]]:
+    """(fichiers sources, agents sans fichier source) des evenements d'un segment, lu par blocs de lignes entieres."""
+    files: set[str] = set()
+    agents: set[str] = set()
+    rest = b""
+    with open(longpath(path), "rb") as fh:
+        while True:
+            block = fh.read(_SCAN_BLOCK)
+            data = rest + block if rest else block
+            if not block:
+                if data:
+                    _scan_lines(data, files, agents)      # * derniere ligne sans fin de ligne
+                return files, agents
+            cut = data.rfind(b"\n") + 1
+            if not cut:
+                rest = data               # * ligne plus longue qu'un bloc
+                continue
+            rest = data[cut:]
+            _scan_lines(data[:cut] if rest else data, files, agents)
+
+
+def _segment_sources(store: EventStore, session_id: str, cache: dict[str, Any] | None = None,
+                     keep: dict[str, Any] | None = None) -> tuple[set[str], set[str]]:
+    """(fichiers sources, agents sans fichier source) des evenements des segments d'import de transcript d'une session.
+    `cache` : sources deja lues par segment (`<session>/<segment>` : [taille, date ns, fichiers, agents]) ; `keep` :
+    recoit l'entree de chaque segment lu ou retrouve (cache a enregistrer)."""
     from agentwatch.collector import transcripts as T
-    seg = os.path.join(store.segments_s, CLIENT_CLAUDE_CODE, session_key(session_id))
+    skey = session_key(session_id)
+    seg = os.path.join(store.segments_s, CLIENT_CLAUDE_CODE, skey)
     files: set[str] = set()
     agents: set[str] = set()
     for name in T._transcript_segments(store, session_id):
+        path = os.path.join(seg, name)
         try:
-            fh = open(longpath(os.path.join(seg, name)), "rb")
+            st = os.stat(longpath(path))
         except OSError:
             continue
-        with fh:
-            for line in fh:
-                m = _SOURCE_FILE_RE.search(line)
-                if m is not None:
-                    files.add(m.group(1).decode("utf-8", "replace"))
-                    continue
-                if b'"source":{' not in line:
-                    a = _AGENT_ID_RE.search(line)
-                    if a is not None:
-                        if a.group(1):
-                            agents.add(a.group(1).decode("utf-8", "replace"))
-                        continue
-                try:
-                    ev = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(ev, dict):
-                    continue
-                src = (ev.get("evidence") or {}).get("source") if isinstance(ev.get("evidence"), dict) else None
-                if isinstance(src, dict) and isinstance(src.get("file"), str):
-                    files.add(src["file"])
-                elif isinstance(ev.get("agent_id"), str):
-                    agents.add(ev["agent_id"])
+        key = f"{skey}/{name}"
+        entry = (cache or {}).get(key)
+        if not (isinstance(entry, list) and len(entry) == 4 and entry[:2] == [st.st_size, st.st_mtime_ns]):
+            try:
+                found, seen = _scan_segment(path)
+            except OSError:
+                continue
+            entry = [st.st_size, st.st_mtime_ns, sorted(found), sorted(seen)]
+        files.update(entry[2])
+        agents.update(entry[3])
+        if keep is not None:
+            keep[key] = entry
     return files, agents
 
 
-def _unread_sources(store: EventStore, group: list[str], rows: dict[str, list[dict[str, Any]]]) -> list[str]:
+def _unread_sources(store: EventStore, group: list[str], rows: dict[str, list[dict[str, Any]]],
+                    cache: dict[str, Any] | None = None, keep: dict[str, Any] | None = None) -> list[str]:
     """Sources d'evenements deja importes d'un groupe qu'aucun transcript present ne relirait (fichier efface et oublie
     par une version qui n'en gardait pas trace) : la relecture les perdrait. Lit les segments (plan seulement)."""
     out: list[str] = []
     for m in group:
         names = {os.path.basename(r["path"]) for r in rows.get(m, [])}
         agents = {str(r["agent_id"]) for r in rows.get(m, []) if r.get("agent_id")}
-        files, seen_agents = _segment_sources(store, m)
+        files, seen_agents = _segment_sources(store, m, cache, keep)
         out += sorted((files - names) | {f"agent-{a}.jsonl" for a in seen_agents - agents})
     return out
 
@@ -482,6 +579,8 @@ def plan_claude(home: Any, cfg: dict[str, Any], session: str | None = None) -> d
     store = EventStore(_home_s(home), cfg)
     projects = os.path.abspath(str(T.claude_projects_dir(cfg)))
     present = os.path.isdir(longpath(projects))      # ! voir `plan_codex` : dossier absent, rien n'a disparu
+    cache = _load_sources(home)
+    keep: dict[str, Any] = {}
     rows: dict[str, list[dict[str, Any]]] = {}
     for r in found.values():
         rows.setdefault(str(r["session_id"]), []).append(r)
@@ -569,12 +668,14 @@ def plan_claude(home: Any, cfg: dict[str, Any], session: str | None = None) -> d
                          "files": ([os.path.basename(k) for k in gone] or [m[:8] for m in lost + absent]
                                    or [os.path.basename(p) for p in bad])[:5]})
             continue
-        unread = _unread_sources(store, group, rows)
+        unread = _unread_sources(store, group, rows, cache, keep)
         if unread:
             kept.append({"sessions": group, "reason": "transcript disparu (evenements deja importes d'un fichier absent)",
                          "files": unread[:5]})
             continue
         units.append({"sessions": group, "paths": paths, "pending": False})
+    # * cache des sources : celles des segments lus par ce plan (plan d'une seule session : les autres gardees)
+    _save_sources(home, cache, {**cache, **keep} if session else keep)
     # * Session dont tous les transcripts ont disparu apres une lecture anterieure : rien a relire, comptee.
     listed = {m for unit in units + kept for m in unit["sessions"]} | set(waiting)
     for sid, s in sessions.items():
