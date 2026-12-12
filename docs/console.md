@@ -116,6 +116,8 @@ de portee : periode (aujourd'hui, 7 j, 30 j, tout ; 30 j par defaut dans l'inter
 - Badges de collecte : ok "Collecte a jour", stale "En retard", partial "Partielle", off "Desactivee".
 - Avancement du rattrapage de l'historique au premier lancement.
 - Reglages `console.*` invalides : remplaces par leur valeur par defaut et signales ici.
+- Analyse : la derniere erreur affichee est une erreur en cours ; resolue (tour suivant sans erreur, session analysee
+  ou retiree), elle disparait et reste lisible dans `/api/health` (`analysis.past_error`, avec son heure).
 
 **Chat**
 
@@ -150,7 +152,9 @@ Un commentaire de battement part toutes les 15 s. Au plus 16 flux ouverts a la f
 
 Rythme des mises a jour :
 
-- Une session est "en direct" si elle a recu un evenement depuis moins de 600 s (`console.live_window_s`).
+- Une session est "en direct" si elle a recu un evenement depuis moins de 600 s (`console.live_window_s`). Comme
+  pour `sessions`, des reglages de fil appliques apres coup, un total de fil Codex ou un import date du moment de
+  l'import ne datent pas la session (ordre de la liste, periode, en direct).
 - Une session vivante est reanalysee au plus toutes les 2 s sous 2 000 appels, 10 s de 2 000 a 10 000, 30 s au-dela
   (`console.intervals_s`, `console.size_thresholds`). Une session inactive est analysee une fois, quand sa lecture
   n'a pas bouge depuis 2 s (`console.settle_s`).
