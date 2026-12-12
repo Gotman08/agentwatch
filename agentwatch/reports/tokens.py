@@ -200,10 +200,15 @@ def _records(view: SessionView) -> dict[str, list[dict[str, Any]]]:
         if parts is None:
             continue
         agent = str(m.agent_id or u.get("agent_id") or "main")
-        ident = u.get("response_id") or (u.get("index") if isinstance(u.get("index"), int) else m.ns)
+        index = u.get("index") if isinstance(u.get("index"), int) else None
+        ident = u.get("response_id") or (index if index is not None else m.ns)
+        # * Ni rang ni fenetre (demande de compaction ou model_call de Claude Code) : la requete n'appartient a aucune
+        #   fenetre de la conversation, fenetre None (jamais la fenetre 0). Un releve plus ancien sans fenetre mais
+        #   avec un rang reste dans la fenetre 0, comme avant.
+        window = None if index is None and u.get("window") is None else as_count(u.get("window"))
         per[agent][(str(u.get("thread_id")), str(ident))] = {
-            **parts, "agent": agent, "index": u.get("index") if isinstance(u.get("index"), int) else None,
-            "window": as_count(u.get("window")), "ns": m.ns, "time": m.time, "model": m.model,
+            **parts, "agent": agent, "index": index,
+            "window": window, "ns": m.ns, "time": m.time, "model": m.model,
             "latency_ms": _int(u.get("latency_ms")), "source": u.get("source"), "input_tokens": _int(u.get("input_tokens"))}
     out = {}
     for agent, d in per.items():
@@ -586,6 +591,12 @@ def _cache(records: dict[str, list[dict[str, Any]]], totals: dict[str, Any], mod
         seen_windows: set[int] = set()
         prev = None
         for r in L:
+            if r["window"] is None:
+                # ! Requete hors fenetre (demande de compaction, model_call) : comptee dans le taux de lecture, les
+                #   requetes, les totaux et les couts, mais ni premiere requete d'une fenetre ni requete precedente.
+                #   Constate le 2026-12-12 (3cf06b60, 064311fe) : classee avant la requete 0, elle prenait la place de
+                #   premiere de la fenetre 0 et l'ecriture initiale du cache devenait une reconstruction (0,41 $ a 0,82 $).
+                continue
             first = r["window"] not in seen_windows
             seen_windows.add(r["window"])
             hit = _rebuild_of(r, prev, first, writes_reported)

@@ -433,6 +433,39 @@ class CacheRebuildTests(unittest.TestCase):
         main = next(r for r in tb["by_agent"] if r["agent_id"] == "main")
         self.assertEqual(main["cost_usd_low"], main["cost_usd_high"])
 
+    def test_compaction_request_takes_no_window_slot(self) -> None:
+        # * Scenario des sessions 3cf06b60 et 064311fe : les demandes de compaction (model_call de Claude Code, ni rang
+        #   ni fenetre) etaient classees avant la requete 0 dans la fenetre 0 ; l'ecriture initiale du cache de la
+        #   requete 0 (52 924 sur 104 236) devenait une reconstruction de 0,41 $, pause 0 s.
+        m = "claude-opus-5-5"
+
+        def model_call(rid: str, ns: int, inp: int, cached: int, write: int) -> dict[str, Any]:
+            return _ev(S.PHASE_USAGE, ns, model=m, hook_event_name="transcript_model_call_usage",
+                       usage={"scope": "response", "source": SRC, "thread_id": "s1", "agent_id": None,
+                              "format": "claude_message", "index": None, "response_id": rid, "window": None,
+                              "model_call_source": "compact", "compaction": True, "input_tokens": inp,
+                              "cached_input_tokens": cached, "cache_write_input_tokens": write, "output_tokens": 9000,
+                              "reasoning_output_tokens": 0, "cache_write_5m": write, "cache_write_1h": 0})
+
+        events = [_ev(S.PHASE_SESSION_START, T0, session_meta={"model": m}),
+                  _resp(None, 0, T0 + SEC, 104236, 0, 52924, 100, m, cache_write_5m=52924, cache_write_1h=0),
+                  _resp(None, 1, T0 + 5 * SEC, 106000, 104000, 2000, 100, m, cache_write_5m=2000, cache_write_1h=0),
+                  # * demande de compaction : grosse ecriture, juste avant une vraie reconstruction apres une pause
+                  model_call("req_c1", T0 + 3000 * SEC, 120000, 1000, 119000),
+                  _resp(None, 2, T0 + 3010 * SEC, 110000, 4000, 106000, 100, m, cache_write_5m=106000, cache_write_1h=0)]
+        tb = TK.token_breakdown(build_session(events, {}))
+        cache = tb["cache"]
+        # * Seule la requete 2 reconstruit ; sa pause se mesure depuis la requete 1, pas depuis la compaction.
+        self.assertEqual([(r["index"], r["window"]) for r in cache["rebuilds"]], [(2, 0)])
+        self.assertEqual(cache["rebuilds"][0]["idle_gap_ms"], 3005_000)
+        # * La compaction compte toujours dans le taux de lecture, les requetes, les totaux et les couts.
+        self.assertEqual(cache["requests"], 4)
+        self.assertAlmostEqual(cache["hit_ratio"], (104000 + 1000 + 4000) / (104236 + 106000 + 120000 + 110000), places=4)
+        self.assertEqual(tb["totals"]["requests"], 4)
+        self.assertEqual(tb["totals"]["cache_write"], 52924 + 2000 + 119000 + 106000)
+        without = TK.token_breakdown(build_session(events[:3] + events[4:], {}))["totals"]
+        self.assertGreater(tb["totals"]["cost_usd_est"], without["cost_usd_est"])
+
 
 class AllocationPartsTests(unittest.TestCase):
     def test_input_share_is_summed_without_the_output_share(self) -> None:
