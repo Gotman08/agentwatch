@@ -31,7 +31,8 @@
 #   perdu un fichier n'est jamais marque.
 # ! Dossier source absent en entier (disque non monte, HOME errone, store d'une autre machine) : rien n'a disparu, rien
 #   n'est relu ni garde ; les sessions restent a relire (et annoncees) jusqu'au retour du dossier.
-# * `sessions` et `doctor` disent en une ligne combien de sessions restent a relire ; le compte est garde dans
+# * `doctor` et les commandes d'analyse (sessions, report, trends, mcp, proposals, compare) disent en une ligne
+#   combien de sessions restent a relire ; le compte est garde dans
 #   `<home>/import/readers.json`, reecrit par l'import seulement quand il change (`note`).
 """
 
@@ -726,6 +727,22 @@ def mark_codex(home: Any, plan: dict[str, Any]) -> int:
     R._end_reimports(state)
     R.save_state(_home_s(home), state)
     return marked
+
+
+def kept_after_run(home: Any, client: str, plan: dict[str, Any]) -> list[str]:
+    """Sessions du plan gardees telles quelles pendant la relecture (fichier disparu ou illisible au moment de la mise de
+    cote : relecture annulee, anciens segments remis). Ni relues ni a relire : comptees a part dans la sortie."""
+    planned = {s for unit in plan["units"] for s in unit["sessions"]}
+    if not planned:
+        return []
+    if client == "codex":
+        from agentwatch.collector import rollouts as R
+        kept = {str(s) for s in (R.load_state(_home_s(home)).get("reimport_kept") or [])}
+    else:
+        from agentwatch.collector import transcripts as T
+        sessions = T.load_index(_home_s(home)).get("sessions") or {}
+        kept = {sid for sid, sess in sessions.items() if isinstance(sess, dict) and sess.get("reimport_kept")}
+    return sorted(planned & kept)
 
 
 def run_codex(store: EventStore, cfg: dict[str, Any], plan: dict[str, Any], sink: Any = None) -> dict[str, Any]:

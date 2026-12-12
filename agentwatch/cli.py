@@ -478,17 +478,18 @@ def cmd_sessions(args: argparse.Namespace) -> int:
     _catch_up(home, cfg, store, args.client)
     if args.limit is not None and args.limit < 1:
         raise SystemExit("--limit doit valoir au moins 1")
-    # * Avis avant de construire les lignes (minutes sur un store complet a relire) ; lignes des sessions a relire
-    #   montrees mais jamais gardees dans session-rows.json : `reimport` va changer leurs chiffres. En JSON (une liste),
-    #   ces lignes portent `"stale": true`.
-    unsaved = _stale_keys(home, _stale_notice(home, args.client))
+    # * Avis avant de construire les lignes (minutes sur un store complet a relire). Les lignes des sessions a relire
+    #   sont gardees comme les autres : `reimport` change leurs segments, donc leur signature, et elles sont alors
+    #   recalculees ; les garder evite de tout recalculer a chaque `sessions` d'ici la. En JSON (une liste), ces lignes
+    #   portent `"stale": true`.
+    stale = _stale_keys(home, _stale_notice(home, args.client))
     # * Texte : les 30 plus recentes par defaut (lisible, rapide) ; JSON : toutes, sauf --limit.
     limit = None if args.all else args.limit if args.limit is not None else (None if args.json else 30)
-    rows = list_sessions(store, cfg, client=args.client, limit=limit, unsaved=unsaved)
+    rows = list_sessions(store, cfg, client=args.client, limit=limit)
     _print_health(_health(home, cfg, store))
     if args.json:
-        if unsaved:
-            rows = [{**r, "stale": True} if (r["client"], r["session_key"]) in unsaved else r for r in rows]
+        if stale:
+            rows = [{**r, "stale": True} if (r["client"], r["session_key"]) in stale else r for r in rows]
         _out(json.dumps(rows, indent=2, ensure_ascii=False))
         return 0
     if not rows:
@@ -1408,8 +1409,10 @@ def cmd_reimport(args: argparse.Namespace) -> int:
 
             if plan["units"]:
                 out = RI.run_codex(store, cfg, plan, sink)
-                _out(f"codex : {len(plan['units'])} session(s) relue(s), {out['files']} fichier(s) lu(s), "
+                late = RI.kept_after_run(home, CLIENT_CODEX, plan)
+                _out(f"codex : {len(plan['units']) - len(late)} session(s) relue(s), {out['files']} fichier(s) lu(s), "
                      f"{out['events']} evenement(s) ; anciens segments gardes dans {RI.retired_root(home, CLIENT_CODEX)}")
+                _late_kept_line(late)
                 for e in out["errors"][:5]:
                     _err(f"  ! {e}")
                 failures += bool(out["errors"])
@@ -1427,9 +1430,11 @@ def cmd_reimport(args: argparse.Namespace) -> int:
 
             if plan["units"]:
                 res = RI.run_claude(store, cfg, plan, progress)
-                _out(f"claude-code : {sum(len(u['sessions']) for u in plan['units'])} session(s) relue(s), "
+                late = RI.kept_after_run(home, CLIENT_CLAUDE_CODE, plan)
+                _out(f"claude-code : {sum(len(u['sessions']) for u in plan['units']) - len(late)} session(s) relue(s), "
                      f"{res['files_read']} fichier(s) lu(s), {res['events_written']} evenement(s) ; anciens segments "
                      f"gardes dans {RI.retired_root(home, CLIENT_CLAUDE_CODE)}")
+                _late_kept_line(late)
                 for e in res["errors"][:5]:
                     _err(f"  ! {e}")
                 failures += bool(res["errors"])
@@ -1450,6 +1455,14 @@ def _kept_lines(kept: Any) -> None:
     for k in kept:
         _out(f"  garde(e)s telle(s) quelle(s) ({k['reason']}) : " + ", ".join(k["sessions"])
              + (f" [{', '.join(k['files'])}]" if k["files"] else ""))
+
+
+def _late_kept_line(late: list[str]) -> None:
+    """Sessions prevues dont la relecture a ete annulee en route (fichier disparu ou illisible) : anciennes donnees
+    remises, gardees telles quelles ; l'erreur de lecture eventuelle suit sur la sortie d'erreur."""
+    if late:
+        _out("  garde(e)s telle(s) quelle(s) (fichier source disparu ou illisible pendant la relecture) : "
+             + ", ".join(late))
 
 
 def _warn_zstd(out: dict[str, Any]) -> None:

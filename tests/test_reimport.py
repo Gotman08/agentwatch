@@ -668,6 +668,24 @@ class CodexSafetyTests(_CodexOld):
         self.assertEqual(state["reimport_kept"], [ROOT])
         self.assertEqual(self.retired(), [])
 
+    def test_file_deleted_during_the_reimport_is_reported_as_kept_not_reread(self) -> None:
+        paths = self.old_store()
+        before = self.snapshot()
+        real = RI.run_codex
+
+        def run(store: Any, cfg: Any, plan: Any, sink: Any = None) -> Any:
+            os.unlink(paths[1])                  # * apres la marque, avant la mise de cote
+            return real(store, cfg, plan, sink)
+
+        with mock.patch.object(RI, "run_codex", run):
+            code, out, err = self.main("reimport")
+        self.assertIn("codex : 0 session(s) relue(s)", out)
+        self.assertIn(f"garde(e)s telle(s) quelle(s) (fichier source disparu ou illisible pendant la relecture) : {ROOT}",
+                      out)
+        self.assertIn("FileNotFoundError", err)
+        _forget_caches()
+        self.assertEqual(self.snapshot(), before)
+
     def test_interrupted_set_aside_resumes_in_the_same_folder(self) -> None:
         paths = self.old_store()
         self.mark()
@@ -1143,6 +1161,22 @@ class ClaudeSafetyTests(_Requests, _ClaudeHome):
         self.assertEqual({sid: self.snapshot(sid) for sid in (SID, SID2)}, before, "evenements de l'origine effacee gardes")
         self.assertEqual(self.counted(self.home, self.cfg, SID2)[0], ["r3"])
         self.assertEqual(self.main("reimport")[1].splitlines()[-1], "aucune session a relire")
+
+    def test_group_undone_at_the_set_aside_is_reported_as_kept_not_reread(self) -> None:
+        before = self.old_resume()
+        real = RI.mark_codex
+
+        def codex_phase(home: Any, plan: Any) -> int:
+            n = real(home, plan)
+            os.unlink(self.slug / f"{SID}.jsonl")  # * apres le plan Claude : vu a la mise de cote, groupe remis
+            return n
+
+        with mock.patch.object(RI, "mark_codex", codex_phase):
+            code, out, err = self.main("reimport")
+        self.assertIn("claude-code : 0 session(s) relue(s)", out)
+        self.assertIn(f"pendant la relecture) : {SID}, {SID2}", out)
+        _forget_caches()
+        self.assertEqual({sid: self.snapshot(sid) for sid in (SID, SID2)}, before)
 
     def test_transcript_forgotten_before_the_mark_of_another_group_keeps_its_group(self) -> None:
         self.put_lines(SID3, _lines(_own(BASE + timedelta(hours=3), 5000, "Z", "r9", 7), SID3))

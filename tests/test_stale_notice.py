@@ -134,14 +134,16 @@ class CodexStaleNoticeTests(_CodexOld):
             with self.subTest(argv=argv, apres="reimport"):
                 self.assertNotIn("stale_sessions", obj, "store a jour : sortie inchangee")
 
-    def test_sessions_shows_but_never_keeps_rows_of_sessions_to_reread(self) -> None:
+    def test_sessions_marks_rows_of_sessions_to_reread_and_reimport_renews_them(self) -> None:
         self.old_store()
         name = f"codex/{session_key(ROOT)}"
         code, out, err, _ = self.run_cli("sessions", "--json")
         self.assertEqual(code, 0, err)
         rows = {r["session_key"]: r for r in json.loads(out)}
         self.assertIs(rows[session_key(ROOT)].get("stale"), True)
-        self.assertNotIn(name, _rows_cache(self.home), "ligne a recalculer apres reimport")
+        # * Ligne gardee comme les autres (sinon chaque `sessions` la recalcule d'ici le reimport), sans la marque.
+        before = _rows_cache(self.home)[name]
+        self.assertNotIn("stale", before["row"])
         self.assertIn(session_key(ROOT), self.run_cli("sessions")[1], "ligne montree en texte")
         self.assertEqual(self.run_cli("reimport")[0], 0)
         _forget_caches()
@@ -149,7 +151,9 @@ class CodexStaleNoticeTests(_CodexOld):
         self.assertEqual(code, 0, err)
         row = {r["session_key"]: r for r in json.loads(out)}[session_key(ROOT)]
         self.assertNotIn("stale", row)
-        self.assertEqual(_rows_cache(self.home)[name]["row"], row, "ligne relue gardee")
+        after = _rows_cache(self.home)[name]
+        self.assertEqual(after["row"], row, "ligne relue gardee")
+        self.assertNotEqual(after["sig"], before["sig"], "segments relus : ligne recalculee, pas resservie")
 
 
 class PhantomPageNoticeTests(_CodexHome):
@@ -172,7 +176,7 @@ class PhantomPageNoticeTests(_CodexHome):
         rows = json.loads(out)
         self.assertEqual({r["session_key"]: r.get("stale") for r in rows},
                          {session_key(ROOT): True, session_key(PAGE): True})
-        self.assertEqual(_rows_cache(self.home), {})
+        self.assertTrue(all("stale" not in v["row"] for v in _rows_cache(self.home).values()), "marque hors cache")
 
 
 class ClaudeStaleNoticeTests(_ClaudeHome):
@@ -190,7 +194,7 @@ class ClaudeStaleNoticeTests(_ClaudeHome):
         self.assertEqual(code, 0, err)
         self.assertEqual({r["session_key"]: r.get("stale") for r in json.loads(out)},
                          {session_key(SID): True, session_key(SID2): True})
-        self.assertEqual(_rows_cache(self.home), {})
+        self.assertTrue(all("stale" not in v["row"] for v in _rows_cache(self.home).values()), "marque hors cache")
 
 
 if __name__ == "__main__":
