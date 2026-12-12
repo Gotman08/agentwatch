@@ -734,6 +734,49 @@ class CodexSafetyTests(_CodexOld):
             self.assertEqual(code, 0, out + err)
             self.assertTrue(out.splitlines()[-1].startswith("reste : 1 session(s)"), out)
 
+    def test_undo_cut_right_after_moving_the_partial_reread_is_finished_even_if_the_file_comes_back(self) -> None:
+        paths = self.old_store()
+        ids = {e["event_id"] for e in self.events()}
+        self.mark()
+        R.import_rollouts(self.store, self.cfg, paths[:1], max_bytes=0)     # * mise de cote faite, fil principal relu
+        saved = Path(paths[1]).read_bytes()
+        os.unlink(paths[1])
+        _forget_caches()
+        real = RI.move_new_aside
+
+        def cut(*a: Any, **k: Any) -> Any:
+            real(*a, **k)
+            raise KeyboardInterrupt      # * coupure juste apres le premier deplacement de l'annulation
+
+        with mock.patch.object(RI, "move_new_aside", cut), self.assertRaises(KeyboardInterrupt):
+            R.import_changed_rollouts(self.store, self.cfg)
+        self.assertEqual(R.load_state(str(self.home))["reimport"][ROOT].get("undo"), "aside", "intention enregistree")
+        Path(paths[1]).write_bytes(saved)    # * le fichier revient
+        _forget_caches()
+        R.import_changed_rollouts(self.store, self.cfg)
+        _forget_caches()
+        self.assertEqual({e["event_id"] for e in self.events()}, ids, "annulation finie : anciens evenements remis")
+        self.assertNotIn("reimport", R.load_state(str(self.home)))
+        self.assertEqual(self.main("reimport")[0], 0)
+        _forget_caches()
+        self.assertEqual({k: v for k, v in self.calls().items() if k != "hook-call"}, self.fresh_calls(paths), "relu")
+
+    @unittest.skipIf(os.name == "nt" or getattr(os, "geteuid", lambda: 0)() == 0, "droits POSIX, hors root")
+    def test_marked_file_no_longer_listed_cancels_the_reimport(self) -> None:
+        paths = self.old_store()
+        before = self.snapshot()
+        self.mark()
+        folder = os.path.dirname(paths[1])
+        os.chmod(folder, 0o311)         # * traversable, pas listable : le fichier existe mais n'est plus trouve
+        try:
+            code, out, err = self.main("reimport", "--client", "codex")
+            self.assertIn("(fichier source illisible pendant la relecture : relecture annulee)", out)
+            _forget_caches()
+            self.assertEqual(self.snapshot(), before, "anciens evenements remis")
+            self.assertNotIn("reimport", R.load_state(str(self.home)))
+        finally:
+            os.chmod(folder, 0o755)
+
     def test_interrupted_set_aside_resumes_in_the_same_folder(self) -> None:
         paths = self.old_store()
         self.mark()
@@ -1009,6 +1052,13 @@ class SubagentPhantomPageTests(_CodexOld):
         self.main("reimport")
         _forget_caches()
         self.assertEqual(self.all_calls(), calls, "rien perdu ensuite")
+
+    def test_phantom_page_of_a_subagent_counts_under_its_session(self) -> None:
+        paths = self.build()
+        self.assertEqual(RI.codex_readers(R.load_state(str(self.home)))["stale"], {ROOT})
+        os.unlink(paths[2])
+        state = R.load_state(str(self.home))
+        self.assertEqual(R._root_of(paths[2], state), ROOT, "page illisible : session de son fil")
 
     def test_vanished_page_keeps_its_phantom_session(self) -> None:
         self.check(os.unlink)
@@ -1389,6 +1439,33 @@ class ClaudeSafetyTests(_Requests, _ClaudeHome):
         _forget_caches()
         sessions = T.load_index(str(self.home))["sessions"]
         self.assertFalse([s for s in (SID, SID2) if isinstance(sessions[s].get("reimport"), dict)], "travaux finis")
+        self.assertEqual(self.counted(self.home, self.cfg, SID)[0], ["r1", "r2"])
+        self.assertEqual(self.counted(self.home, self.cfg, SID2)[0], ["r3"])
+
+    def test_group_undo_cut_right_after_its_first_move_is_finished_even_if_the_transcript_comes_back(self) -> None:
+        before = self.old_resume()
+        self.mark()
+        T.import_changed(str(self.home), self.cfg, only={SID2})       # * groupe mis de cote, la reprise relue
+        origin = self.slug / f"{SID}.jsonl"
+        saved = origin.read_bytes()
+        os.unlink(origin)
+        _forget_caches()
+        real = RI.move_new_aside
+
+        def cut(*a: Any, **k: Any) -> Any:
+            real(*a, **k)
+            raise KeyboardInterrupt
+
+        with mock.patch.object(RI, "move_new_aside", cut), self.assertRaises(KeyboardInterrupt):
+            T.import_changed(str(self.home), self.cfg)
+        origin.write_bytes(saved)
+        _forget_caches()
+        T.import_changed(str(self.home), self.cfg)
+        _forget_caches()
+        self.assertEqual({sid: self.snapshot(sid) for sid in (SID, SID2)}, before, "annulation finie, groupe remis")
+        code, out, err = self.main("reimport", "--client", "claude-code")
+        self.assertEqual(code, 0, out + err)
+        _forget_caches()
         self.assertEqual(self.counted(self.home, self.cfg, SID)[0], ["r1", "r2"])
         self.assertEqual(self.counted(self.home, self.cfg, SID2)[0], ["r3"])
 

@@ -70,23 +70,25 @@ def codex_readers(state: dict[str, Any]) -> dict[str, set[str]]:
     from agentwatch.collector import rollouts as R
     stale: set[str] = set()
     pending: set[str] = {str(s) for s in (state.get("reimport") or {})}
+    roots = R._thread_roots(state.get("files") or {})
     for k, st in (state.get("files") or {}).items():
         if not isinstance(st, dict):
             continue
         if st.get("reimport"):
             pending.add(str(st["reimport"]))
         elif "offset" in st and st.get("reader") != R.READER_VERSION:
-            stale.add(_codex_root(k, st))
+            stale.add(_codex_root(k, st, roots))
     kept = stale & {str(s) for s in (state.get("reimport_kept") or [])}
     return {"stale": stale - kept - pending, "pending": pending, "kept": kept}
 
 
-def _codex_root(key: str, st: dict[str, Any]) -> str:
-    """Session d'un rollout d'apres son etat (sans rien lire) ; page lue comme un fil a part : son fil."""
+def _codex_root(key: str, st: dict[str, Any], roots: dict[str, str] | None = None) -> str:
+    """Session d'un rollout d'apres son etat (sans rien lire) ; page lue comme un fil a part : la session de son fil
+    (`roots`, voir `rollouts._thread_roots` : celle d'un sous-agent est celle de son parent), a defaut son fil."""
     from agentwatch.collector import rollouts as R
     tid = R.rollout_ids(key)[0]
     if R.phantom_of(key, st):
-        return str(tid)
+        return str((roots or {}).get(str(tid), tid))
     return str((st.get("meta") or {}).get("root_id") or tid)
 
 
@@ -350,6 +352,7 @@ def plan_codex(home: Any, cfg: dict[str, Any], session: str | None = None) -> di
     found = R.discover_rollouts(cfg)
     R.adopt_moved(files, found)
     by_key = {R.state_key(p): p for p in found}
+    roots = R._thread_roots(files)
     groups: dict[str, dict[str, Any]] = {}
     for k, st in files.items():
         if not isinstance(st, dict):
@@ -358,7 +361,7 @@ def plan_codex(home: Any, cfg: dict[str, Any], session: str | None = None) -> di
             sid = str(st["reimport"])
         else:
             path = by_key.get(k)
-            sid = str(R._root_of(path, state) if path else _codex_root(k, st))
+            sid = str(R._root_of(path, state) if path else _codex_root(k, st, roots))
         g = groups.setdefault(sid, {"keys": [], "stale": False, "pending": False})
         g["keys"].append(k)
         if st.get("reimport"):
@@ -394,6 +397,9 @@ def plan_codex(home: Any, cfg: dict[str, Any], session: str | None = None) -> di
             #   ici) : jamais relu, il ferait attendre la relecture pour toujours, ses anciens segments mis de cote
             bad = [by_key[k] for k in g["keys"] if (files.get(k) or {}).get("reimport") and k in by_key
                    and not _readable(by_key[k])]
+            # * present mais plus liste (dossier qu'on traverse sans pouvoir le lister) : jamais relu non plus
+            bad += [k for k in g["keys"] if present and (files.get(k) or {}).get("reimport") and k not in by_key
+                    and RIO.existing(k) is not None]
             if missing or bad or job.get("undo"):
                 kept.append({"sessions": [sid], "reason": ("fichier source illisible pendant la relecture : relecture "
                                                            "annulee" if bad and not missing else "fichier source disparu "
@@ -661,7 +667,7 @@ def plan_claude(home: Any, cfg: dict[str, Any], session: str | None = None) -> d
             #   `plan_codex`). Annuler ne perd rien : le groupe reste a relire au prochain `reimport`.
             bad = [k for m in group for k in entries.get(m, [])
                    if present and (files.get(k) or {}).get("reimport") and k not in vanished
-                   and not _readable(found[k]["path"] if k in found else os.path.join(projects, *k.split("/")))]
+                   and (k not in found or not _readable(found[k]["path"]))]     # * plus liste : jamais relu
             if vanished or bad or undoing:     # * annulation commencee : terminee meme si le fichier est revenu depuis
                 kept.append({"sessions": group, "reason": ("transcript illisible pendant la relecture : relecture "
                                                            "annulee" if bad and not vanished else "transcript disparu "

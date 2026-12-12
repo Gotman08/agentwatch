@@ -819,7 +819,22 @@ def _root_of(path: str, state: dict[str, Any] | None = None) -> str | None:
     if root:
         return str(root)
     meta = read_thread_meta(path) or {}
-    return meta.get("root_id") or _thread_id_from_path(path)
+    if meta.get("root_id"):
+        return meta["root_id"]
+    tid = _thread_id_from_path(path)
+    # * page illisible (fantome : son etat ne dit rien) : session du fil d'apres un autre fichier du meme fil
+    return _thread_roots((state or {}).get("files") or {}).get(str(tid), tid) if tid else tid
+
+
+def _thread_roots(files: dict[str, Any]) -> dict[str, str]:
+    """{fil: session} d'apres les etats de lecture qui ne sont pas ceux d'une page fantome (meta.root_id)."""
+    out: dict[str, str] = {}
+    for k, st in files.items():
+        if isinstance(st, dict) and not phantom_of(k, st):
+            root = (st.get("meta") or {}).get("root_id")
+            if root:
+                out.setdefault(str(rollout_ids(k)[0]), str(root))
+    return out
 
 
 def read_thread_meta(path: str, max_lines: int = 40) -> dict[str, Any] | None:
@@ -2746,7 +2761,19 @@ def undo_reimport(store: EventStore, state: dict[str, Any], sid: str, out: dict[
         return True
     home = store.home_s
     dest = RI.job_dest(home, CLIENT_CODEX, sid, job["id"]) if job.get("id") else job.get("moved_to")
-    if job.get("moved") and not job.get("undo"):
+    if job.get("moved") and job.get("undo") is not True:
+        if not job.get("undo"):
+            # ! Intention enregistree AVANT le premier deplacement : coupee juste apres (Ctrl-C, coupure de courant),
+            #   l'annulation est finie au passage suivant meme si le fichier est revenu, au lieu d'une relecture
+            #   terminee sans les segments deja mis de cote.
+            job["undo"] = "aside"
+            try:
+                save_state(home, state)
+            except OSError as exc:
+                job.pop("undo", None)
+                out["errors"].append(f"etat des rollouts non enregistre ({exc}) ; annulation de {sid} reprise au "
+                                     "prochain passage")
+                return False
         err = RI.move_new_aside(store, CLIENT_CODEX, sid, "-rollout",
                                 dest or RI.job_dest(home, CLIENT_CODEX, sid, f"annule-{time.time_ns()}"))
         if err:
@@ -2909,7 +2936,8 @@ def import_rollouts(store: EventStore, cfg: dict[str, Any], paths: list[str], si
         if mark or (isinstance(job, dict) and not job.get("moved")):
             # ! AVANT la lecture de tout fichier de la session, marque ou non (sous-agent ne depuis la marque, base
             #   d'une page, fil jamais lu) : ses segments ecrits plus tot seraient deplaces avec les anciens et perdus.
-            keys = set(_marked(files, str(root))) | set(((job or {}).get("prev") or {}) if isinstance(job, dict) else ())
+            keys = (set() if isinstance(job, dict) and job.get("moved")       # * deja mise de cote : jamais annulee ici
+                    else set(_marked(files, str(root))) | set(((job or {}).get("prev") or {}) if isinstance(job, dict) else ()))
             if not _set_aside_for(store, state, str(root), out, cfg):
                 out["deferred"] += 1      # * segments de la session pas encore mis de cote, ou relecture annulee
                 if str(root) not in (state.get("reimport") or {}):
@@ -2931,8 +2959,9 @@ def import_rollouts(store: EventStore, cfg: dict[str, Any], paths: list[str], si
             #   (fichier ouvert sous Windows) : la page garde son ancien etat et attend le passage suivant.
             state.setdefault("phantom_pages", {})[norm] = phantom
         if norm in (state.get("phantom_pages") or {}):
+            from agentwatch.collector import reimport as RI
             src = RIO.existing(path)
-            if src is None or (RIO.is_compressed(src) and not zst_ok):
+            if src is None or not RI._readable(src):
                 # ! Page absente ou illisible ici : sa session fantome n'est jamais retiree sans relecture de la page
                 #   (ses evenements ne seraient plus que dans le dossier des sessions retirees).
                 out["deferred"] += 1

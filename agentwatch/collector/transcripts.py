@@ -1472,7 +1472,17 @@ def _undo_group(store: EventStore, index: dict[str, Any], group: list[str], erro
     from agentwatch.collector import reimport as RI
     home, files, sessions = store.home_s, index["files"], index["sessions"]
     group = [m for m in group if isinstance((sessions.get(m) or {}).get("reimport"), dict)]
-    started = [m for m in group if sessions[m]["reimport"].get("moved") and not sessions[m]["reimport"].get("undo")]
+    started = [m for m in group if sessions[m]["reimport"].get("moved") and sessions[m]["reimport"].get("undo") is not True]
+    fresh = [m for m in started if not sessions[m]["reimport"].get("undo")]
+    if fresh:
+        # ! Intention enregistree AVANT le premier deplacement (voir `rollouts.undo_reimport`) : coupee ensuite,
+        #   l'annulation est finie au passage suivant meme si le transcript est revenu.
+        for m in fresh:
+            sessions[m]["reimport"]["undo"] = "aside"
+        if not _save_now(home, index, errors):
+            for m in fresh:
+                sessions[m]["reimport"].pop("undo", None)
+            return False
     for m in started:
         job = sessions[m]["reimport"]
         dest = _job_dir(home, m, job) or RI.job_dest(home, CLIENT_CLAUDE_CODE, m, f"annule-{time.time_ns()}")
