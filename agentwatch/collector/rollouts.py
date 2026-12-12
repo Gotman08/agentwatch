@@ -2868,6 +2868,7 @@ def import_rollouts(store: EventStore, cfg: dict[str, Any], paths: list[str], si
     #   session de CHAQUE fichier est cherchee (sinon aucune lecture d'en-tete : un passage sans travail en attente
     #   reste sans cout).
     waiting = _waiting_jobs(state)
+    undone: set[str] = set()
     for i, path in enumerate(paths):
         if deadline is not None and i and time.monotonic() >= deadline:
             out["deferred"] += len(paths) - i
@@ -2888,7 +2889,10 @@ def import_rollouts(store: EventStore, cfg: dict[str, Any], paths: list[str], si
                 out["deferred"] += 1      # * page dont la base est lue par tranches : au passage suivant
                 continue
         mark = st.get("reimport") if isinstance(st, dict) else None
-        root = str(mark) if mark else (_root_of(path, state) if waiting else None)
+        root = str(mark) if mark else (_root_of(path, state) if waiting or undone else None)
+        if root and str(root) in undone:
+            out["deferred"] += 1          # * relecture annulee dans ce passage : fichier lu au suivant s'il existe
+            continue
         job = (state.get("reimport") or {}).get(str(root)) if root else None
         if isinstance(job, dict) and job.get("undo"):
             out["deferred"] += 1          # * annulation commencee, etape refusee : rien n'est relu avant sa fin
@@ -2898,6 +2902,10 @@ def import_rollouts(store: EventStore, cfg: dict[str, Any], paths: list[str], si
             #   d'une page, fil jamais lu) : ses segments ecrits plus tot seraient deplaces avec les anciens et perdus.
             if not _set_aside_for(store, state, str(root), out, cfg):
                 out["deferred"] += 1      # * segments de la session pas encore mis de cote, ou relecture annulee
+                if str(root) not in (state.get("reimport") or {}):
+                    # * annulee (fichier marque disparu ou illisible) : etats d'avant la marque remis ; ses autres
+                    #   fichiers ne sont pas lus dans ce passage (celui qui a disparu ferait une erreur de collecte)
+                    undone.add(str(root))
                 continue
             waiting = _waiting_jobs(state)
             if mark:

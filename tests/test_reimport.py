@@ -682,9 +682,27 @@ class CodexSafetyTests(_CodexOld):
         self.assertIn("codex : 0 session(s) relue(s)", out)
         self.assertIn(f"garde(e)s telle(s) quelle(s) (fichier source disparu ou illisible pendant la relecture) : {ROOT}",
                       out)
-        self.assertIn("FileNotFoundError", err)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("FileNotFoundError", err, "fichier de la session annulee pas lu : aucune erreur de collecte")
+        self.assertFalse(R.load_state(str(self.home)).get("errors"))
         _forget_caches()
         self.assertEqual(self.snapshot(), before)
+
+    def test_refused_set_aside_is_reported_as_not_finished_not_reread(self) -> None:
+        self.old_store()
+        before = self.snapshot()
+        with mock.patch.object(RI, "set_aside", return_value=("failed", "PermissionError: refus")):
+            code, out, err = self.main("reimport")
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("codex : 0 session(s) relue(s)", out)
+        self.assertIn(f"relecture pas terminee, reprise par le prochain", out)
+        self.assertIn(ROOT, out.split("relecture pas terminee", 1)[1])
+        self.assertIn("anciens segments non deplaces", err)
+        _forget_caches()
+        self.assertEqual(self.snapshot(), before, "rien deplace, rien relu")
+        code, out, err = self.main("reimport")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("codex : 1 session(s) relue(s)", out)
 
     def test_interrupted_set_aside_resumes_in_the_same_folder(self) -> None:
         paths = self.old_store()
@@ -1177,6 +1195,30 @@ class ClaudeSafetyTests(_Requests, _ClaudeHome):
         self.assertIn(f"pendant la relecture) : {SID}, {SID2}", out)
         _forget_caches()
         self.assertEqual({sid: self.snapshot(sid) for sid in (SID, SID2)}, before)
+
+    @unittest.skipIf(os.name == "nt" or getattr(os, "geteuid", lambda: 0)() == 0, "droits POSIX, hors root")
+    def test_transcript_unreadable_after_the_set_aside_undoes_the_group_at_the_next_reimport(self) -> None:
+        before = self.old_resume()
+        origin = self.slug / f"{SID}.jsonl"
+        real = RI.run_claude
+
+        def run(store: Any, cfg: Any, plan: Any, progress: Any = None) -> Any:
+            os.chmod(origin, 0)                  # * apres la marque : la mise de cote ne voit qu'un fichier present
+            return real(store, cfg, plan, progress)
+
+        try:
+            with mock.patch.object(RI, "run_claude", run):
+                code, out, err = self.main("reimport")
+            self.assertIn("claude-code : 0 session(s) relue(s)", out)
+            self.assertIn("relecture pas terminee", out)
+            _forget_caches()
+            code, out, err = self.main("reimport")
+            self.assertIn(f"(transcript illisible pendant la relecture : relecture annulee) : {SID}, {SID2}", out)
+            self.assertNotIn("relue(s)", out)
+            _forget_caches()
+            self.assertEqual({sid: self.snapshot(sid) for sid in (SID, SID2)}, before, "groupe remis tel qu'avant")
+        finally:
+            os.chmod(origin, 0o644)
 
     def test_transcript_forgotten_before_the_mark_of_another_group_keeps_its_group(self) -> None:
         self.put_lines(SID3, _lines(_own(BASE + timedelta(hours=3), 5000, "Z", "r9", 7), SID3))

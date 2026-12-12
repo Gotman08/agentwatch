@@ -1,10 +1,11 @@
 """Sessions a relire par `reimport` : avis dans chaque commande d'analyse, AVANT tout calcul long, champ
-`stale_sessions` des sorties JSON, lignes de `sessions` jamais gardees tant qu'elles vont changer.
+`stale_sessions` des sorties JSON, lignes de `sessions --json` marquees `"stale": true` (gardees en cache sans la
+marque, recalculees apres `reimport`).
 
 # * Constate le 2026-12-12 sur un store de la version 1.0.0 mis a jour : seuls `sessions` et `doctor` le disaient ;
 #   trends, report, proposals et mcp montraient des chiffres perimes sans rien dire (Codex 39 867 appels / 1 500
 #   erreurs au lieu de 40 090 / 1 727). `sessions` ne le disait qu'apres avoir construit toutes ses lignes (307 s sur le
-#   store complet), et gardait ces lignes que `reimport` allait changer.
+#   store complet).
 """
 
 from __future__ import annotations

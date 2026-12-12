@@ -656,9 +656,15 @@ def plan_claude(home: Any, cfg: dict[str, Any], session: str | None = None) -> d
         paths = [r["path"] for m in group for r in rows.get(m, [])]
         if busy:
             vanished = T._missing_files(index, [m for m in group if m in pending], projects)     # * absence constatee
-            if vanished or undoing:     # * annulation commencee : terminee meme si le fichier est revenu depuis
-                kept.append({"sessions": group, "reason": "transcript disparu pendant la relecture : relecture annulee",
-                             "files": [os.path.basename(k) for k in vanished][:5], "undo": True})
+            # * transcript marque devenu illisible depuis la marque (droits) : jamais relu, le groupe attendrait pour
+            #   toujours, ses anciens segments mis de cote (comme `plan_codex`)
+            bad = [found[k]["path"] for m in group for k in entries.get(m, [])
+                   if (files.get(k) or {}).get("reimport") and k in found and not _readable(found[k]["path"])]
+            if vanished or bad or undoing:     # * annulation commencee : terminee meme si le fichier est revenu depuis
+                kept.append({"sessions": group, "reason": ("transcript illisible pendant la relecture : relecture "
+                                                           "annulee" if bad and not vanished else "transcript disparu "
+                                                           "pendant la relecture : relecture annulee"),
+                             "files": [os.path.basename(k) for k in vanished + bad][:5], "undo": True})
                 continue
             units.append({"sessions": group, "paths": paths, "pending": True})
             continue
@@ -729,20 +735,26 @@ def mark_codex(home: Any, plan: dict[str, Any]) -> int:
     return marked
 
 
-def kept_after_run(home: Any, client: str, plan: dict[str, Any]) -> list[str]:
-    """Sessions du plan gardees telles quelles pendant la relecture (fichier disparu ou illisible au moment de la mise de
-    cote : relecture annulee, anciens segments remis). Ni relues ni a relire : comptees a part dans la sortie."""
+def after_run(home: Any, client: str, plan: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """Sessions du plan qui ne sont PAS relues a la fin du passage, d'apres l'etat enregistre : (gardees, en cours).
+    Gardees : relecture annulee en route (fichier disparu ou illisible a la mise de cote : anciens segments remis).
+    En cours : mise de cote refusee, ou fichier disparu ou illisible apres elle ; finie ou annulee par le prochain
+    `reimport` (ou le collecteur). Les autres sessions du plan sont relues."""
     planned = {s for unit in plan["units"] for s in unit["sessions"]}
     if not planned:
-        return []
+        return [], []
     if client == "codex":
         from agentwatch.collector import rollouts as R
-        kept = {str(s) for s in (R.load_state(_home_s(home)).get("reimport_kept") or [])}
+        state = R.load_state(_home_s(home))
+        kept = {str(s) for s in (state.get("reimport_kept") or [])}
+        pending = codex_readers(state)["pending"]
     else:
         from agentwatch.collector import transcripts as T
-        sessions = T.load_index(_home_s(home)).get("sessions") or {}
-        kept = {sid for sid, sess in sessions.items() if isinstance(sess, dict) and sess.get("reimport_kept")}
-    return sorted(planned & kept)
+        index = T.load_index(_home_s(home))
+        kept = {sid for sid, sess in (index.get("sessions") or {}).items()
+                if isinstance(sess, dict) and sess.get("reimport_kept")}
+        pending = claude_readers(index)["pending"]
+    return sorted(planned & kept), sorted((planned & pending) - kept)
 
 
 def run_codex(store: EventStore, cfg: dict[str, Any], plan: dict[str, Any], sink: Any = None) -> dict[str, Any]:

@@ -1409,10 +1409,11 @@ def cmd_reimport(args: argparse.Namespace) -> int:
 
             if plan["units"]:
                 out = RI.run_codex(store, cfg, plan, sink)
-                late = RI.kept_after_run(home, CLIENT_CODEX, plan)
-                _out(f"codex : {len(plan['units']) - len(late)} session(s) relue(s), {out['files']} fichier(s) lu(s), "
-                     f"{out['events']} evenement(s) ; anciens segments gardes dans {RI.retired_root(home, CLIENT_CODEX)}")
-                _late_kept_line(late)
+                late, left = RI.after_run(home, CLIENT_CODEX, plan)
+                _out(f"codex : {len(plan['units']) - len(late) - len(left)} session(s) relue(s), {out['files']} "
+                     f"fichier(s) lu(s), {out['events']} evenement(s) ; anciens segments gardes dans "
+                     f"{RI.retired_root(home, CLIENT_CODEX)}")
+                _not_reread_lines(late, left)
                 for e in out["errors"][:5]:
                     _err(f"  ! {e}")
                 failures += bool(out["errors"])
@@ -1430,11 +1431,11 @@ def cmd_reimport(args: argparse.Namespace) -> int:
 
             if plan["units"]:
                 res = RI.run_claude(store, cfg, plan, progress)
-                late = RI.kept_after_run(home, CLIENT_CLAUDE_CODE, plan)
-                _out(f"claude-code : {sum(len(u['sessions']) for u in plan['units']) - len(late)} session(s) relue(s), "
-                     f"{res['files_read']} fichier(s) lu(s), {res['events_written']} evenement(s) ; anciens segments "
-                     f"gardes dans {RI.retired_root(home, CLIENT_CLAUDE_CODE)}")
-                _late_kept_line(late)
+                late, left = RI.after_run(home, CLIENT_CLAUDE_CODE, plan)
+                _out(f"claude-code : {sum(len(u['sessions']) for u in plan['units']) - len(late) - len(left)} "
+                     f"session(s) relue(s), {res['files_read']} fichier(s) lu(s), {res['events_written']} "
+                     f"evenement(s) ; anciens segments gardes dans {RI.retired_root(home, CLIENT_CLAUDE_CODE)}")
+                _not_reread_lines(late, left)
                 for e in res["errors"][:5]:
                     _err(f"  ! {e}")
                 failures += bool(res["errors"])
@@ -1457,12 +1458,14 @@ def _kept_lines(kept: Any) -> None:
              + (f" [{', '.join(k['files'])}]" if k["files"] else ""))
 
 
-def _late_kept_line(late: list[str]) -> None:
-    """Sessions prevues dont la relecture a ete annulee en route (fichier disparu ou illisible) : anciennes donnees
-    remises, gardees telles quelles ; l'erreur de lecture eventuelle suit sur la sortie d'erreur."""
+def _not_reread_lines(late: list[str], left: list[str]) -> None:
+    """Sessions prevues mais pas relues (`reimport.after_run`) : relecture annulee en route, anciennes donnees remises
+    (gardees telles quelles) ; ou relecture pas finie (cause sur la sortie d'erreur), reprise au prochain passage."""
     if late:
         _out("  garde(e)s telle(s) quelle(s) (fichier source disparu ou illisible pendant la relecture) : "
              + ", ".join(late))
+    if left:
+        _out(f"  relecture pas terminee, reprise par le prochain `{command('reimport')}` : " + ", ".join(left))
 
 
 def _warn_zstd(out: dict[str, Any]) -> None:
