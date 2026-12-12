@@ -201,13 +201,24 @@ agentwatch reimport --client codex --session 019a0b05   # une partie seulement
 ```
 
 - Ne sont deplaces que les segments d'IMPORT de chaque session (`-rollout`, `-transcript`), sous
-  `<home>/import/retired-sessions/reimport/<client>/<session>-<ns>/`. Rien n'est supprime. Les segments des hooks
-  restent en place. L'etat des fichiers de la session est remis a zero et ses fichiers sont relus depuis le debut.
+  `<home>/import/retired-sessions/reimport/<client>/<session>-<numero>/` (numero fixe, donne a la marque), avec les
+  etats de lecture des transcripts Claude Code (sous-dossier `states`). Rien n'est supprime. Les segments des hooks
+  restent en place. L'etat des fichiers de la session est remis a zero (l'etat d'avant est garde jusqu'a la fin de la
+  relecture) et ses fichiers sont relus depuis le debut. Le deplacement a lieu avant la lecture du premier fichier de
+  la session, marque ou non (un sous-agent ne depuis la marque compris) ; les groupes de reprises Claude Code sont
+  deplaces d'un coup.
 - Une session n'est relue que si tous ses fichiers sources existent et sont lisibles ; sinon ses donnees actuelles
-  sont gardees et elle est comptee (`garde(e)s telle(s) quelle(s)`, et dans `doctor`). Les groupes de reprises
-  Claude Code sont relus ensemble.
-- Interruption (Ctrl+C, arret) : relancer `reimport`, ou le collecteur, termine la relecture. Le deplacement est fait
-  une fois par session et enregistre aussitot : les segments de la relecture ne sont jamais deplaces a leur tour.
+  sont gardees et elle est comptee (`garde(e)s telle(s) quelle(s)`, et dans `doctor`). Un fichier oublie (efface par
+  Claude Code ou Codex apres sa lecture) compte comme absent, meme s'il avait ete lu par une version precedente
+  d'AgentWatch qui n'en gardait pas trace (le plan lit alors les sources des segments). Les groupes de reprises Claude
+  Code sont relus ensemble.
+- Fichier efface APRES la marque (relecture interrompue, puis nettoyage du client) : la relecture est ANNULEE. Les
+  segments deja relus vont sous `<session>-<numero>-relecture` (jamais supprimes), les anciens segments et etats
+  reviennent, la session redevient ce qu'elle etait et elle est comptee comme gardee. Le collecteur le fait aussi.
+- Interruption (Ctrl+C, arret, coupure de courant) a n'importe quelle etape : relancer `reimport`, ou le collecteur,
+  reprend la ou elle s'est arretee. Le deplacement est fait une fois par session, dans son dossier fixe, et
+  enregistre aussitot : les segments de la relecture ne sont jamais deplaces a leur tour, et un deplacement coupe se
+  termine dans le meme dossier. Une annulation coupee reprend a son etape.
 - Duree : celle d'un premier import (environ 15 min pour 1 Go de store sur un Raspberry Pi). Espace : les anciens
   segments gardes doublent a peu pres la place des segments d'import, jusqu'a ce que vous supprimiez
   `import/retired-sessions` vous-meme.

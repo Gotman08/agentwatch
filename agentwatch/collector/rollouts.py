@@ -720,6 +720,34 @@ def retire_phantom_session(store: EventStore, session_id: str) -> tuple[str, str
     return ("moved", dest) if dest else ("absent", None)
 
 
+def unretire_phantom_session(store: EventStore, session_id: str) -> str | None:
+    """Annulation d'une relecture (`undo_reimport`) : la session fantome d'une page, retiree avant que la page soit relue
+    sous son fil (`retire_phantom_session`), est remise en place (son dernier dossier retire), avec l'etat de la page
+    d'avant la marque. Deja en place, ou rien de retire : rien a faire. Rend None, ou le motif d'un echec."""
+    skey = session_key(session_id)
+    seg = os.path.join(store.segments_s, CLIENT_CODEX, skey)
+    if os.path.isdir(longpath(seg)):
+        return None
+    root = os.path.join(store.home_s, STATE_DIRNAME, RETIRED_DIRNAME, CLIENT_CODEX)
+    try:
+        names = [n for n in os.listdir(longpath(root))
+                 if n == skey or (n.startswith(skey + "-") and n[len(skey) + 1:].isdigit())]
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return f"{type(exc).__name__}: {exc}"
+    if not names:
+        return None
+    # * nom sans suffixe : le premier retrait ; les suivants portent leur heure (`retire_phantom_session`)
+    last = max(names, key=lambda n: (n != skey, int(n[len(skey) + 1:] or 0) if n != skey else 0))
+    try:
+        os.makedirs(longpath(os.path.dirname(seg)), exist_ok=True)
+        os.replace(longpath(os.path.join(root, last)), longpath(seg))
+    except OSError as exc:
+        return f"{type(exc).__name__}: {exc}"
+    return None
+
+
 def first_seen_active(path: str, sig: list[int], cutoff_ns: int) -> tuple[bool, int | None]:
     """(actif depuis `cutoff_ns`, heure de la derniere ligne si elle a ete lue) d'un rollout jamais lu.
 
@@ -2169,6 +2197,7 @@ def import_rollout(store: EventStore, cfg: dict[str, Any], key: bytes, path: str
         return prev or {}, [], summary
     state = dict(prev or {})
     state.pop("reimport", None)          # * marque de relecture (`reimport`) : l'etat repart de l'octet 0
+    state.pop("prev", None)
     complete = True
     if state.get("sig") and list(state["sig"]) == sig:
         reader = RolloutReader(path, store, cfg, key, state)
@@ -2566,6 +2595,9 @@ def import_changed_rollouts(store: EventStore, cfg: dict[str, Any], days: float 
     home = store.home_s
     state = load_state(home, reuse=reuse_state)
     todo, stats = plan_rollouts(cfg, state, days)
+    settled: dict[str, Any] = {"errors": []}
+    if state.get("reimport") and _settle_reimports(store, state, cfg, settled):
+        stats["seen_changed"] = True     # * relecture annulee (deja enregistree) : rien d'autre a noter
     if todo:
         out = import_rollouts(store, cfg, live_first(todo, state), sink=sink, state=state, deadline=deadline,
                               max_bytes=max_bytes)
@@ -2581,6 +2613,7 @@ def import_changed_rollouts(store: EventStore, cfg: dict[str, Any], days: float 
             from agentwatch.collector import reimport as RI
             RI.note_once(home, CLIENT_CODEX, lambda: RI.codex_readers(state))    # * store d'une version anterieure
     stats.pop("seen_changed")
+    out["errors"] = settled["errors"] + out["errors"]
     out.update(stats, skipped_zstd=stats["skipped_zstd"] + out.get("skipped_zstd", 0), files_read=out["files"],
                duration_ms=round((time.perf_counter() - t0) * 1000, 1))
     if reuse_state and not out["errors"]:
@@ -2624,23 +2657,47 @@ def _retire_pending(store: EventStore, state: dict[str, Any], out: dict[str, Any
     before = dict(state.get("phantom_pages") or {})
     for norm in list(before):
         st = files.get(norm)
-        if isinstance(st, dict) and not phantom_of(norm, st):
+        # * page marquee (`reimport`) : pas encore relue, sa session fantome reste jusqu'a sa relecture
+        if isinstance(st, dict) and not st.get("reimport") and not phantom_of(norm, st):
             _retire(store, state, norm, out, (st.get("meta") or {}).get("root_id"))
     if not state.get("phantom_pages"):
         state.pop("phantom_pages", None)
     return before != (state.get("phantom_pages") or {})
 
 
-def _set_aside_for(store: EventStore, state: dict[str, Any], sid: str, out: dict[str, Any]) -> bool:
+def _waiting_jobs(state: dict[str, Any]) -> bool:
+    """Relecture dont les anciens segments ne sont pas encore mis de cote, ou dont l'annulation n'est pas finie."""
+    return any(isinstance(j, dict) and (not j.get("moved") or j.get("undo")) for j in (state.get("reimport") or {}).values())
+
+
+def _marked(files: dict[str, Any], sid: str) -> list[str]:
+    return [k for k, st in files.items() if isinstance(st, dict) and st.get("reimport") and str(st["reimport"]) == sid]
+
+
+def _set_aside_for(store: EventStore, state: dict[str, Any], sid: str, out: dict[str, Any], cfg: dict[str, Any]) -> bool:
     """Session marquee pour relecture (`reimport`) : ses segments d'import de rollout sont mis de cote (deplaces, jamais
-    supprimes) UNE fois, avant la lecture de son premier fichier marque, et l'etat est enregistre aussitot : les segments
-    ecrits ensuite sont ceux de la relecture, jamais deplaces a leur tour. False : deplacement refuse pour l'instant
-    (le fichier attend, rien n'est relu)."""
+    supprimes) UNE fois, avant la lecture du PREMIER fichier de la session (marque ou non : sous-agent ne depuis la
+    marque, fil jamais lu, base d'une page), dans le dossier fixe du travail, et l'etat est enregistre aussitot : les
+    segments ecrits ensuite sont ceux de la relecture, jamais deplaces a leur tour. Juste avant : chaque fichier marque
+    doit encore exister, sinon la relecture est annulee (`undo_reimport`). False : rien n'est relu (deplacement refuse
+    pour l'instant, ou relecture annulee)."""
+    from agentwatch.collector import reimport as RI
     job = state.setdefault("reimport", {}).setdefault(sid, {})
     if job.get("moved"):
         return True
-    from agentwatch.collector import reimport as RI
-    outcome, dest = RI.set_aside(store, CLIENT_CODEX, sid, "-rollout")
+    if os.path.isdir(longpath(sessions_dir(cfg))):        # ! dossier absent (disque non monte) : rien n'a disparu
+        gone = [k for k in _marked(state.get("files") or {}, sid) if RIO.existing(k) is None]
+        if gone:
+            undo_reimport(store, state, sid, out)       # * gardee telle quelle (comptee, `doctor`)
+            return False
+    if not job.get("id"):
+        job["id"] = time.time_ns()       # * travail d'une version precedente : dossier fixe enregistre d'abord
+        try:
+            save_state(store.home_s, state)
+        except OSError as exc:
+            out["errors"].append(f"etat des rollouts non enregistre ({exc}) ; session {sid} relue au prochain passage")
+            return False
+    outcome, dest = RI.set_aside(store, CLIENT_CODEX, sid, "-rollout", RI.job_dest(store.home_s, CLIENT_CODEX, sid, job["id"]))
     if outcome == "failed":
         out["errors"].append(f"session {sid} : anciens segments non deplaces ({dest}) ; relue au prochain passage")
         return False
@@ -2650,10 +2707,100 @@ def _set_aside_for(store: EventStore, state: dict[str, Any], sid: str, out: dict
         save_state(store.home_s, state)
     except OSError as exc:
         # * Etat non enregistre : le fichier attend. Un nouveau processus deplacerait au plus les segments de cette
-        #   relecture, et relirait le fichier de zero (marque gardee) : rien de compte deux fois, rien de perdu.
+        #   relecture, dans le meme dossier, et relirait le fichier de zero (marque gardee) : rien de compte deux fois.
         out["errors"].append(f"etat des rollouts non enregistre ({exc}) ; session {sid} relue au prochain passage")
         return False
     return True
+
+
+def undo_reimport(store: EventStore, state: dict[str, Any], sid: str, out: dict[str, Any]) -> bool:
+    """Relecture d'une session annulee (un de ses fichiers a disparu depuis la marque : fil archive, nettoyage) : la
+    session redevient ce qu'elle etait avant, gardee telle quelle (`reimport_kept`) ; rien n'est supprime. Etapes,
+    chacune reprise telle quelle apres une interruption : 1. relecture deja commencee : ses segments mis de cote
+    (`<dossier>-relecture`), enregistre (`undo`) avant 2. anciens segments remis depuis le dossier du travail, puis
+    3. etat de chaque fichier d'avant la marque (marque, ou `prev` du travail pour un fichier deja relu) ; un fil lu
+    depuis la mise de cote (sous-agent ne depuis, fil jamais lu) est oublie : ses evenements sont dans la relecture
+    mise de cote, il sera lu de nouveau. False : etape refusee, retentee au passage suivant."""
+    from agentwatch.collector import reimport as RI
+    jobs = state.get("reimport") or {}
+    job = jobs.get(sid)
+    if not isinstance(job, dict):
+        return True
+    home = store.home_s
+    dest = RI.job_dest(home, CLIENT_CODEX, sid, job["id"]) if job.get("id") else job.get("moved_to")
+    if job.get("moved") and not job.get("undo"):
+        err = RI.move_new_aside(store, CLIENT_CODEX, sid, "-rollout",
+                                dest or RI.job_dest(home, CLIENT_CODEX, sid, f"annule-{time.time_ns()}"))
+        if err:
+            out["errors"].append(f"session {sid} : relecture non annulee ({err}) ; retentee au prochain passage")
+            return False
+        job["undo"] = True
+        try:
+            save_state(home, state)
+        except OSError as exc:
+            out["errors"].append(f"etat des rollouts non enregistre ({exc}) ; annulation de {sid} reprise au prochain passage")
+            return False
+    err = RI.move_back(store, CLIENT_CODEX, sid, "-rollout", dest) if dest else None
+    if err:
+        out["errors"].append(f"session {sid} : anciens segments non remis ({err}) ; retente au prochain passage")
+        return False
+    files = state.setdefault("files", {})
+    done = job.get("prev") or {}
+    pages = state.get("phantom_pages") or {}
+    restore: dict[str, Any] = {}
+    for k, st in list(files.items()):
+        if not isinstance(st, dict):
+            continue
+        if st.get("reimport") and str(st["reimport"]) == sid:
+            restore[k] = st.get("prev")
+        elif k in done:
+            restore[k] = done[k]
+        elif job.get("moved") and RI._codex_root(k, st) == sid:
+            restore[k] = None
+    for k, prev in restore.items():
+        phantom = phantom_of(k, prev) if isinstance(prev, dict) else None
+        if phantom:
+            # ! page dont la session fantome a ete retiree avant sa relecture : remise avec l'etat d'avant, sinon ses
+            #   evenements ne seraient plus que dans les dossiers mis de cote
+            err = unretire_phantom_session(store, str(phantom))
+            if err:
+                out["errors"].append(f"session {phantom} : session de page non remise ({err}) ; retente au prochain passage")
+                return False
+    for k, prev in restore.items():
+        if isinstance(prev, dict):
+            files[k] = prev
+        else:
+            files.pop(k)
+        pages.pop(k, None)               # * page remise comme avant : sa session fantome reste (ou sera relue)
+    if not pages:
+        state.pop("phantom_pages", None)
+    jobs.pop(sid, None)
+    if not jobs:
+        state.pop("reimport", None)
+    state["reimport_kept"] = sorted(set(state.get("reimport_kept") or []) | {sid})
+    out.setdefault("undone_sessions", []).append(sid)
+    try:
+        save_state(home, state)
+    except OSError as exc:
+        out["errors"].append(f"etat des rollouts non enregistre ({exc}) ; annulation de {sid} reprise au prochain passage")
+        return False
+    return True
+
+
+def _settle_reimports(store: EventStore, state: dict[str, Any], cfg: dict[str, Any], out: dict[str, Any]) -> bool:
+    """Relectures commencees dont un fichier a disparu depuis la marque : annulees (`undo_reimport`), meme si plus aucun
+    fichier de la session n'est a lire (sinon le travail ne finirait jamais). Seulement s'il y a un travail en cours."""
+    jobs = state.get("reimport") or {}
+    if not jobs or not os.path.isdir(longpath(sessions_dir(cfg))):
+        return False
+    files = state.get("files") or {}
+    changed = False
+    for sid in list(jobs):
+        keys = _marked(files, sid) + [k for k in ((jobs[sid] or {}).get("prev") or {}) if k in files]
+        # * annulation commencee (1re etape faite) : terminee meme si le fichier est revenu depuis
+        if (jobs[sid] or {}).get("undo") or any(RIO.existing(k) is None for k in keys):
+            changed = undo_reimport(store, state, str(sid), out) or changed
+    return changed
 
 
 def _end_reimports(state: dict[str, Any]) -> bool:
@@ -2697,6 +2844,10 @@ def import_rollouts(store: EventStore, cfg: dict[str, Any], paths: list[str], si
     zst_ok = zstd_support()[0]
     paths = _bases_first(list(paths))
     saved: tuple[dict[str, Any], dict[str, Any] | None] | None = None
+    # * Relecture dont les anciens segments ne sont pas encore mis de cote (ou dont l'annulation n'est pas finie) : la
+    #   session de CHAQUE fichier est cherchee (sinon aucune lecture d'en-tete : un passage sans travail en attente
+    #   reste sans cout).
+    waiting = _waiting_jobs(state)
     for i, path in enumerate(paths):
         if deadline is not None and i and time.monotonic() >= deadline:
             out["deferred"] += len(paths) - i
@@ -2716,6 +2867,22 @@ def import_rollouts(store: EventStore, cfg: dict[str, Any], paths: list[str], si
             if not ready:
                 out["deferred"] += 1      # * page dont la base est lue par tranches : au passage suivant
                 continue
+        mark = st.get("reimport") if isinstance(st, dict) else None
+        root = str(mark) if mark else (_root_of(path, state) if waiting else None)
+        job = (state.get("reimport") or {}).get(str(root)) if root else None
+        if isinstance(job, dict) and job.get("undo"):
+            out["deferred"] += 1          # * annulation commencee, etape refusee : rien n'est relu avant sa fin
+            continue
+        if mark or (isinstance(job, dict) and not job.get("moved")):
+            # ! AVANT la lecture de tout fichier de la session, marque ou non (sous-agent ne depuis la marque, base
+            #   d'une page, fil jamais lu) : ses segments ecrits plus tot seraient deplaces avec les anciens et perdus.
+            if not _set_aside_for(store, state, str(root), out, cfg):
+                out["deferred"] += 1      # * segments de la session pas encore mis de cote, ou relecture annulee
+                continue
+            waiting = _waiting_jobs(state)
+            if mark:
+                # * etat d'avant la marque garde par le travail jusqu'a sa fin (annulation : tout remettre)
+                state["reimport"][str(mark)].setdefault("prev", {})[norm] = st.get("prev")
         if phantom:
             # * Page lue par une version anterieure comme un fil a part (session fantome) : relue en entier sous son fil
             #   (identifiants d'evenement propres a la page : aucun doublon). La session fantome est retiree (deplacee)
@@ -2728,10 +2895,6 @@ def import_rollouts(store: EventStore, cfg: dict[str, Any], paths: list[str], si
                 continue
             if phantom:
                 files[norm] = st = {}     # * etat vide (pas d'etat : la fenetre `days` pourrait l'ecarter) : relu de zero
-        mark = st.get("reimport") if isinstance(st, dict) else None
-        if mark and not _set_aside_for(store, state, str(mark), out):
-            out["deferred"] += 1          # * segments de la session pas encore mis de cote : rien n'est relu
-            continue
         while True:
             try:
                 new_state, events, summ = import_rollout(store, cfg, key, path, _with_seed(files.get(norm), seed), step)

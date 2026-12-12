@@ -1304,6 +1304,8 @@ def cmd_reimport(args: argparse.Namespace) -> int:
             for client, plan in plans.items():
                 if plan["kept"]:
                     (RI.mark_codex if client == CLIENT_CODEX else RI.mark_claude)(home, plan)    # * gardees : comptees
+                    for e in plan.get("errors", [])[:5]:
+                        _err(f"  ! {e}")          # * annulation d'une relecture refusee : retentee au prochain passage
             _out("aucune session a relire")
             return 0
         failures = 0
@@ -1317,6 +1319,9 @@ def cmd_reimport(args: argparse.Namespace) -> int:
         if CLIENT_CODEX in plans:
             plan = plans[CLIENT_CODEX]
             RI.mark_codex(home, plan)
+            for e in plan.get("errors", [])[:5]:
+                _err(f"  ! {e}")
+            failures += bool(plan.get("errors"))
             seen = {"files": 0, "events": 0}
 
             def sink(_summ: dict[str, Any], events: list[Any]) -> None:
@@ -1334,6 +1339,9 @@ def cmd_reimport(args: argparse.Namespace) -> int:
         if CLIENT_CLAUDE_CODE in plans:
             plan = plans[CLIENT_CLAUDE_CODE]
             RI.mark_claude(home, plan)
+            for e in plan.get("errors", [])[:5]:
+                _err(f"  ! {e}")
+            failures += bool(plan.get("errors"))
 
             def progress(st: dict[str, Any]) -> None:
                 tick(f"claude-code : {st['sessions_done']}/{st['sessions_total']} session(s), "

@@ -104,7 +104,7 @@ class _CodexHome(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------------------------- Codex
-class CodexReimportTests(_CodexHome):
+class _CodexOld(_CodexHome):
     def old_store(self) -> list[str]:
         b = RolloutBuilder(ROOT).meta().turn("turn-1", "Lancer.")
         b.exec_("call_off", [], output="code-mode host is disabled for this thread")
@@ -137,6 +137,8 @@ class CodexReimportTests(_CodexHome):
         v = load_session(store, "codex", session_key(ROOT), self.cfg)
         return {c.call_id: c.status for c in v.calls}
 
+
+class CodexReimportTests(_CodexOld):
     def test_incremental_pass_keeps_old_events_and_reimport_fixes_them(self) -> None:
         paths = self.old_store()
         # * le defaut : rien n'est relu, les echecs d'exec restent invisibles
@@ -375,7 +377,7 @@ def _reversed(orig: Any) -> Any:
     return wrong
 
 
-class ClaudeReimportTests(_LineageBase):
+class _ClaudeHome(_LineageBase):
     def setUp(self) -> None:
         super().setUp()
         _forget_caches()
@@ -411,6 +413,8 @@ class ClaudeReimportTests(_LineageBase):
             code = cli.main(["--home", str(self.home), *argv])
         return code, out.getvalue(), err.getvalue()
 
+
+class ClaudeReimportTests(_ClaudeHome):
     def test_reversed_resume_is_fixed_by_reimport(self) -> None:
         self.resume()
         with mock.patch.object(T, "_copy_direction", _reversed(T._copy_direction)):
@@ -470,6 +474,505 @@ class ClaudeReimportTests(_LineageBase):
         self.assertEqual(self.main("import-transcripts", "--session", SID)[0], 0)
         self.run_import()
         self.assertNotIn(SID, RI.claude_readers(T.load_index(str(self.home)))["stale"])
+
+
+# ---------------------------------------------------------------------------------------------- relecture sure
+# * Invariants : un evenement des anciens segments est relu ou reste dans le store (jamais perdu en silence) ; rien
+#   n'est compte deux fois ; chaque etape se reprend apres une interruption entre deux ecritures ; une session dont un
+#   fichier source manque est gardee telle quelle et comptee ; segments des hooks jamais deplaces.
+CHILD2 = "01a0bbbb-0000-7000-8000-0000000000c2"
+
+
+class CodexSafetyTests(_CodexOld):
+    def snapshot(self, sid: str = ROOT) -> dict[str, Any]:
+        """Evenements de la session par identifiant (une ligne en double ferait echouer la comparaison)."""
+        evs = self.events(sid)
+        out = {e["event_id"]: e for e in evs}
+        self.assertEqual(len(out), len(evs), "aucun evenement en double")
+        return out
+
+    def rollout_segments(self) -> list[str]:
+        seg = self.home / "segments" / "codex" / session_key(ROOT)
+        return sorted(n for n in os.listdir(seg) if n.endswith("-rollout.jsonl"))
+
+    def mark(self) -> None:
+        """`reimport` interrompu juste apres la marque (Ctrl+C, coupure) : etat marque, rien deplace."""
+        plan = RI.plan_codex(self.home, self.cfg)
+        self.assertEqual(len(plan["units"]), 1)
+        RI.mark_codex(self.home, plan)
+        _forget_caches()
+
+    def test_subagent_born_after_the_mark_is_read_after_the_set_aside(self) -> None:
+        self.old_store()
+        old = self.rollout_segments()
+        self.mark()
+        child = RolloutBuilder(CHILD2, parent=ROOT).meta().turn("turn-n", "Nouvelle sous-tache.")
+        child.exec_("call_new", [child.cmd("exec-new", "dir", "liste")], output="Script completed\nok")
+        child.end_turn("turn-n")
+        now = time.time()
+        os.utime(self.write(child, hour=12), (now, now))     # * fil neuf, lu en premier par le collecteur
+        R.import_changed_rollouts(self.store, self.cfg, days=7)
+        calls = self.calls()
+        self.assertIn("exec-new", calls, "evenements du sous-agent ne depuis la marque gardes")
+        self.assertEqual(calls["call_off"], "error", "anciens fichiers relus")
+        moved = self.retired()
+        self.assertEqual(len(moved), 1)
+        self.assertEqual(sorted(os.listdir(moved[0])), old, "seuls les anciens segments sont mis de cote")
+        self.assertEqual(R.import_changed_rollouts(self.store, self.cfg, days=7)["files_read"], 0)
+        self.assertIn("exec-new", self.calls())
+        self.snapshot()
+
+    def test_unread_base_of_a_phantom_page_is_read_after_the_set_aside(self) -> None:
+        base = RolloutBuilder(ROOT).meta().turn("turn-1", "Debut.")
+        base.exec_("call_1", [base.cmd("exec-a", "dir", "liste")])
+        base.end_turn("turn-1")
+        page = page_builder(base, ROOT)
+        page.turn("turn-2", "Suite.")
+        page.exec_("call_p0", [page.cmd("exec-p0", "dir", "liste")])
+        page.end_turn("turn-2")
+        self.write(base)
+        pp = self.write(page, PAGE, hour=11)
+        with mock.patch.object(R, "rollout_ids", _old_ids(R.rollout_ids)):
+            R.import_rollouts(self.store, self.cfg, [pp])      # * ancienne version : la page seule (base hors fenetre)
+        self.strip_readers()
+        code, out, err = self.main("reimport")
+        self.assertEqual(code, 0, out + err)
+        self.assertTrue({"exec-a", "exec-p0"} <= set(self.calls()), "la base lue avant la page est gardee")
+        self.snapshot()
+        self.assertEqual(self.main("reimport")[1].splitlines()[-1], "aucune session a relire")
+
+    def test_file_deleted_after_the_mark_leaves_the_session_untouched(self) -> None:
+        paths = self.old_store()
+        before, files = self.snapshot(), R.load_state(str(self.home))["files"]
+        self.mark()
+        os.unlink(paths[1])                      # * fil archive ou efface avant la reprise
+        code, out, err = self.main("reimport")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("relecture annulee", out)
+        self.assertEqual(self.snapshot(), before, "anciens evenements gardes, hooks compris")
+        state = R.load_state(str(self.home))
+        self.assertEqual(state["files"], files, "etat d'avant la marque")
+        self.assertNotIn("reimport", state)
+        self.assertEqual(state["reimport_kept"], [ROOT])
+        self.assertIsNone(RI.notice(RI.stored_counts(self.home)))
+        self.assertNotIn("reimport", self.main("sessions", "--all")[2])
+
+    def test_every_file_deleted_after_the_mark_ends_the_reimport(self) -> None:
+        paths = self.old_store()
+        before = self.snapshot()
+        self.mark()
+        for p in paths:
+            os.unlink(p)
+        R.import_changed_rollouts(self.store, self.cfg)        # * le collecteur termine (ici : annule) la relecture
+        state = R.load_state(str(self.home))
+        self.assertNotIn("reimport", state)
+        self.assertEqual(state["reimport_kept"], [ROOT])
+        self.assertEqual(self.snapshot(), before)
+        self.assertIsNone(RI.notice(RI.stored_counts(self.home)))
+        self.assertEqual(self.main("reimport")[1].splitlines()[-1], "aucune session a relire")
+
+    def test_file_deleted_during_the_reread_puts_everything_back(self) -> None:
+        paths = self.old_store()
+        before, files, old = self.snapshot(), R.load_state(str(self.home))["files"], self.rollout_segments()
+        self.mark()
+        R.import_rollouts(self.store, self.cfg, paths[:1], max_bytes=0)     # * fil principal relu, puis arret
+        self.assertNotEqual(self.snapshot(), before)
+        os.unlink(paths[1])
+        _forget_caches()
+        R.import_changed_rollouts(self.store, self.cfg)
+        self.assertEqual(self.snapshot(), before, "anciens segments remis, relecture partielle mise de cote")
+        self.assertEqual(self.rollout_segments(), old)
+        state = R.load_state(str(self.home))
+        self.assertEqual(state["files"], files)
+        self.assertNotIn("reimport", state)
+        moved = self.retired()
+        self.assertEqual([p.name.endswith(RI.UNDONE_SUFFIX) for p in moved], [True])
+        self.assertTrue(os.listdir(moved[0]), "relecture partielle gardee, jamais supprimee")
+        self.assertEqual(R.import_changed_rollouts(self.store, self.cfg)["files_read"], 0)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_file_deleted_between_the_plan_and_the_reread_is_caught_at_the_set_aside(self) -> None:
+        paths = self.old_store()
+        before, files = self.snapshot(), R.load_state(str(self.home))["files"]
+        plan = RI.plan_codex(self.home, self.cfg)
+        RI.mark_codex(self.home, plan)
+        os.unlink(paths[1])                      # * apres le plan de `reimport`, avant sa relecture
+        _forget_caches()
+        RI.run_codex(self.store, self.cfg, plan)
+        self.assertEqual(self.snapshot(), before, "rien deplace, rien relu")
+        state = R.load_state(str(self.home))
+        self.assertEqual(state["files"], files)
+        self.assertNotIn("reimport", state)
+        self.assertEqual(state["reimport_kept"], [ROOT])
+        self.assertEqual(self.retired(), [])
+
+    def test_interrupted_set_aside_resumes_in_the_same_folder(self) -> None:
+        paths = self.old_store()
+        self.mark()
+        real, moved = os.replace, []
+
+        def cut(src: Any, dst: Any) -> None:
+            if "retired-sessions" in os.fspath(dst) and moved:
+                raise KeyboardInterrupt          # * coupure entre deux deplacements
+            moved.append(dst)
+            real(src, dst)
+
+        with mock.patch.object(os, "replace", cut), self.assertRaises(KeyboardInterrupt):
+            R.import_rollouts(self.store, self.cfg, paths, max_bytes=0)
+        self.assertFalse(R.load_state(str(self.home))["reimport"][ROOT].get("moved"))
+        _forget_caches()
+        code, out, err = self.main("reimport")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual({k: v for k, v in self.calls().items() if k != "hook-call"}, self.fresh_calls(paths))
+        self.snapshot()
+        self.assertEqual(len(self.retired()), 1, "un seul dossier : le meme apres la reprise")
+
+    def test_interrupted_undo_resumes(self) -> None:
+        paths = self.old_store()
+        before = self.snapshot()
+        self.mark()
+        R.import_rollouts(self.store, self.cfg, paths[:1], max_bytes=0)
+        os.unlink(paths[1])
+        _forget_caches()
+        with mock.patch.object(RI, "move_back", side_effect=KeyboardInterrupt, create=True), self.assertRaises(KeyboardInterrupt):
+            R.import_changed_rollouts(self.store, self.cfg)
+        self.assertTrue(R.load_state(str(self.home))["reimport"][ROOT].get("undo"), "1re etape enregistree")
+        _forget_caches()
+        R.import_changed_rollouts(self.store, self.cfg)
+        self.assertEqual(self.snapshot(), before)
+        self.assertNotIn("reimport", R.load_state(str(self.home)))
+
+    def test_phantom_of_a_marked_page_stays_until_the_page_is_reread(self) -> None:
+        base = RolloutBuilder(ROOT).meta().turn("turn-1", "Debut.")
+        base.exec_("call_1", [base.cmd("exec-a", "dir", "liste")])
+        base.end_turn("turn-1")
+        page = page_builder(base, ROOT)
+        page.turn("turn-2", "Suite.")
+        page.exec_("call_p0", [page.cmd("exec-p0", "dir", "liste")])
+        page.end_turn("turn-2")
+        pb, pp = self.write(base), self.write(page, PAGE, hour=11)
+        with mock.patch.object(R, "rollout_ids", _old_ids(R.rollout_ids)):
+            R.import_rollouts(self.store, self.cfg, [pb, pp])     # * ancienne version : page lue comme un fil a part
+        self.strip_readers()
+        plan = RI.plan_codex(self.home, self.cfg)
+        RI.mark_codex(self.home, plan)
+        _forget_caches()
+        R.import_rollouts(self.store, self.cfg, [pb], max_bytes=0)     # * la base relue, la page pas encore
+        self.assertIn("exec-p0", self.calls(PAGE), "session fantome gardee tant que sa page n'est pas relue")
+        os.unlink(pp)                                                  # * puis la page disparait : relecture annulee
+        _forget_caches()
+        R.import_changed_rollouts(self.store, self.cfg)
+        self.assertIn("exec-p0", self.calls(PAGE))
+        self.assertIn("exec-a", self.calls(ROOT))
+
+    def test_page_reread_then_file_deleted_puts_its_phantom_session_back(self) -> None:
+        base = RolloutBuilder(ROOT).meta().turn("turn-1", "Debut.")
+        base.exec_("call_1", [base.cmd("exec-a", "dir", "liste")])
+        base.end_turn("turn-1")
+        page = page_builder(base, ROOT)
+        page.turn("turn-2", "Suite.")
+        page.exec_("call_p0", [page.cmd("exec-p0", "dir", "liste")])
+        page.end_turn("turn-2")
+        child = RolloutBuilder(CHILD, parent=ROOT).meta().turn("turn-c", "Sous-tache.")
+        child.exec_("call_c", [], output="Script failed\nTypeError: x")
+        child.end_turn("turn-c")
+        pb, pp = self.write(base), self.write(page, PAGE, hour=11)
+        pc = self.write(child, hour=12)
+        with mock.patch.object(R, "rollout_ids", _old_ids(R.rollout_ids)):
+            R.import_rollouts(self.store, self.cfg, [pb, pp, pc])     # * ancienne version : page lue comme un fil a part
+        self.strip_readers()
+        before, files = {sid: self.snapshot(sid) for sid in (ROOT, PAGE)}, R.load_state(str(self.home))["files"]
+        self.assertIn("exec-p0", self.calls(PAGE))
+        plan = RI.plan_codex(self.home, self.cfg)
+        RI.mark_codex(self.home, plan)
+        _forget_caches()
+        R.import_rollouts(self.store, self.cfg, [pb, pp], max_bytes=0)     # * base et page relues : fantome retiree
+        self.assertNotIn(session_key(PAGE), self.keys())
+        os.unlink(pp)              # * puis la page disparait (sous-agent pas encore relu) : relecture annulee
+        _forget_caches()
+        R.import_changed_rollouts(self.store, self.cfg)
+        self.assertEqual({sid: self.snapshot(sid) for sid in (ROOT, PAGE)}, before, "session de la page remise, rien perdu")
+        state = R.load_state(str(self.home))
+        self.assertEqual(state["files"], {k: v for k, v in files.items()})
+        self.assertNotIn("reimport", state)
+        self.assertNotIn("phantom_pages", state)
+        self.assertEqual(R.import_changed_rollouts(self.store, self.cfg)["files_read"], 0)
+        self.assertEqual({sid: self.snapshot(sid) for sid in (ROOT, PAGE)}, before)
+
+    def cut_undo_then_file_back(self) -> tuple[list[str], dict[str, Any]]:
+        """Annulation coupee apres sa 1re etape (relecture partielle mise de cote), puis le fichier revient."""
+        paths = self.old_store()
+        before = self.snapshot()
+        self.mark()
+        R.import_rollouts(self.store, self.cfg, paths[:1], max_bytes=0)
+        saved = Path(paths[1]).read_bytes()
+        os.unlink(paths[1])
+        _forget_caches()
+        with mock.patch.object(RI, "move_back", side_effect=KeyboardInterrupt, create=True), self.assertRaises(KeyboardInterrupt):
+            R.import_changed_rollouts(self.store, self.cfg)
+        Path(paths[1]).write_bytes(saved)              # * le fichier revient (restauration) avant la reprise
+        _forget_caches()
+        direct = R.import_rollouts(self.store, self.cfg, paths, max_bytes=0)
+        self.assertEqual((direct["files"], direct["events"]), (0, 0), "relecture directe : rien lu avant la fin de l'annulation")
+        return paths, before
+
+    def test_undo_cut_after_its_first_step_is_ended_by_the_collector_even_if_the_file_comes_back(self) -> None:
+        _paths, before = self.cut_undo_then_file_back()
+        R.import_changed_rollouts(self.store, self.cfg)
+        self.assertEqual(self.snapshot(), before, "annulation terminee, rien compte deux fois")
+        self.assertNotIn("reimport", R.load_state(str(self.home)))
+
+    def test_undo_cut_after_its_first_step_is_ended_by_reimport_even_if_the_file_comes_back(self) -> None:
+        _paths, before = self.cut_undo_then_file_back()
+        code, out, err = self.main("reimport")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("relecture annulee", out)
+        self.assertEqual(self.snapshot(), before, "annulation terminee, rien compte deux fois")
+        self.assertNotIn("reimport", R.load_state(str(self.home)))
+
+    def test_pass_without_pending_reimport_reads_no_header(self) -> None:
+        b = RolloutBuilder(ROOT).meta().turn("turn-1", "Lancer.")
+        b.end_turn("turn-1")
+        with mock.patch.object(R, "_root_of", side_effect=AssertionError("en-tete lu sans relecture en attente")):
+            self.assertEqual(R.import_rollouts(self.store, self.cfg, [self.write(b)])["errors"], [])
+
+
+class _Requests:
+    def snapshot(self, sid: str) -> dict[str, Any]:
+        evs = EventStore(self.home, self.cfg).read_session_events("claude-code", sid)[0]
+        out = {e["event_id"]: e for e in evs}
+        self.assertEqual(len(out), len(evs), "aucun evenement en double")
+        return out
+
+    def agent_calls(self) -> dict[str, int]:
+        out: dict[str, int] = {}
+        for c in self.view(SID).calls:
+            out[c.agent_id or "main"] = out.get(c.agent_id or "main", 0) + 1
+        return out
+
+
+class ClaudeSafetyTests(_Requests, _ClaudeHome):
+    def subagent_session(self) -> None:
+        tx = Tx()
+        tx.prompt("explore")
+        tx.tool("rA", "toolu_AG1", "Agent", {"prompt": "mission un", "subagent_type": "Explore"}, _usage(1, 100, 0, 30))
+        tx.result("toolu_AG1", [{"type": "text", "text": "rapport"}], tur={"status": "completed", "agentId": "a1"})
+        tx.text("rC", "ok", _usage(1, 50, 200, 5), stop="end_turn")
+        self.put(f"{SID}.jsonl", tx.text_bytes())
+        sub = Tx(agent="a1")
+        sub.prompt("mission un")
+        sub.tool("s1", "toolu_a1_R", "Read", {"file_path": "b.py"}, _usage(2, 300, 0, 8))
+        sub.result("toolu_a1_R", "B" * 50)
+        sub.tool("s2", "toolu_a1_G", "Grep", {"pattern": "x"}, _usage(2, 300, 0, 8))
+        sub.result("toolu_a1_G", "y")
+        sub.text("s3", "fini", _usage(0, 60, 300, 12), stop="end_turn")
+        self.put(f"{SID}/subagents/agent-a1.jsonl", sub.text_bytes())
+
+    def old_resume(self) -> dict[str, dict[str, Any]]:
+        """Groupe de reprises lu a l'envers par une version anterieure, hook de l'origine ; rend ses evenements."""
+        self.resume()
+        with mock.patch.object(T, "_copy_direction", _reversed(T._copy_direction)):
+            self.run_import()
+        self.strip_readers()
+        store = EventStore(self.home, self.cfg)
+        ev = empty_event()
+        ev.update(client="claude-code", session_id=SID, event_id="hook-1", phase="start", call_id="hook-call",
+                  tool_name="Bash", received_time_ns=time.time_ns() - 10**12)
+        store.write_event(ev)
+        store.compact_session("claude-code", session_key(SID))
+        return {sid: self.snapshot(sid) for sid in (SID, SID2)}
+
+    def mark(self) -> None:
+        plan = RI.plan_claude(self.home, self.cfg)
+        self.assertEqual([u["sessions"] for u in plan["units"]], [[SID, SID2]])
+        RI.mark_claude(self.home, plan)
+        _forget_caches()
+
+    def test_file_forgotten_by_an_older_version_keeps_the_session(self) -> None:
+        self.subagent_session()
+        self.run_import()
+        self.strip_readers()
+        os.unlink(self.slug / SID / "subagents" / "agent-a1.jsonl")
+        with mock.patch.object(RI, "_segment_sources", side_effect=AssertionError("segments lus hors du plan"),
+                               create=True):
+            self.run_import()
+            self.main("sessions", "--all")
+        index = T.load_index(str(self.home))
+        for name in ("forgotten", "forgotten_head", "stale_lost"):
+            index["sessions"][SID].pop(name, None)       # * version anterieure : aucune trace du fichier oublie
+        T.save_index(str(self.home), index)
+        _forget_caches()
+        before = self.agent_calls()
+        self.assertEqual(before, {"main": 1, "a1": 2})
+        code, out, _ = self.main("reimport", "--client", "claude-code")
+        self.assertEqual(code, 0)
+        self.assertIn("garde(e)s telle(s) quelle(s)", out)
+        self.assertIn("agent-a1.jsonl", out)
+        self.assertEqual(self.agent_calls(), before, "evenements du fichier oublie gardes")
+        self.assertFalse(Path(RI.retired_root(self.home, "claude-code")).exists())
+        self.assertIsNone(RI.notice(RI.stored_counts(self.home)))
+
+    def test_file_forgotten_under_the_current_reader_is_never_reread_in_part(self) -> None:
+        self.subagent_session()
+        self.run_import()
+        os.unlink(self.slug / SID / "subagents" / "agent-a1.jsonl")
+        self.run_import()
+        before = self.agent_calls()
+        with mock.patch.object(T, "READER_VERSION", T.READER_VERSION + 1):     # * correction suivante du lecteur
+            _forget_caches()
+            readers = RI.claude_readers(T.load_index(str(self.home)))
+            self.assertEqual((readers["stale"], readers["kept"]), (set(), {SID}), "gardee, pas annoncee")
+            code, out, _ = self.main("reimport", "--client", "claude-code")
+        self.assertEqual(code, 0)
+        self.assertIn("(transcript disparu)", out)
+        self.assertEqual(self.agent_calls(), before)
+        self.assertFalse(Path(RI.retired_root(self.home, "claude-code")).exists())
+
+    def test_origin_deleted_after_the_mark_leaves_the_group_untouched(self) -> None:
+        before = self.old_resume()
+        self.mark()
+        os.unlink(self.slug / f"{SID}.jsonl")     # * Claude Code efface l'origine (cleanupPeriodDays)
+        code, out, err = self.main("reimport", "--client", "claude-code")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("relecture annulee", out)
+        self.assertEqual({sid: self.snapshot(sid) for sid in (SID, SID2)}, before, "rien compte deux fois, rien perdu")
+        index = T.load_index(str(self.home))
+        self.assertFalse(any(isinstance(s.get("reimport"), dict) for s in index["sessions"].values()))
+        self.assertTrue(index["sessions"][SID2]["reimport_kept"])
+        self.assertNotIn("reimport", self.main("sessions", "--all")[2])
+        self.assertEqual(self.main("reimport", "--client", "claude-code")[1].splitlines()[-1], "aucune session a relire")
+
+    def test_every_transcript_deleted_after_the_mark_ends_the_reimport(self) -> None:
+        before = self.old_resume()
+        self.mark()
+        for sid in (SID, SID2):
+            os.unlink(self.slug / f"{sid}.jsonl")
+        T.import_changed(str(self.home), self.cfg)          # * le collecteur termine (ici : annule) la relecture
+        _forget_caches()
+        self.assertEqual({sid: self.snapshot(sid) for sid in (SID, SID2)}, before)
+        self.assertIsNone(RI.notice(RI.stored_counts(self.home)))
+
+    def test_transcript_deleted_during_the_reread_puts_the_group_back(self) -> None:
+        before = self.old_resume()
+        files = T.load_index(str(self.home))["files"]
+        self.mark()
+        T.import_changed(str(self.home), self.cfg, only={SID2})     # * groupe mis de cote, la copie relue, puis arret
+        _forget_caches()
+        self.assertEqual(self.counted(self.home, self.cfg, SID2)[0], ["r3"])
+        os.unlink(self.slug / f"{SID}.jsonl")
+        T.import_changed(str(self.home), self.cfg)
+        _forget_caches()
+        self.assertEqual({sid: self.snapshot(sid) for sid in (SID, SID2)}, before, "groupe remis comme avant")
+        index = T.load_index(str(self.home))
+        self.assertEqual({k: e for k, e in index["files"].items()}, {k: e for k, e in files.items() if SID2 in k})
+        self.assertEqual(index["sessions"][SID]["forgotten"], 1)
+        relu = [p for p in Path(RI.retired_root(self.home, "claude-code")).iterdir() if p.name.endswith(RI.UNDONE_SUFFIX)]
+        self.assertEqual(len(relu), 1, "relecture partielle mise de cote, jamais supprimee")
+        self.assertEqual(T.import_changed(str(self.home), self.cfg)["files_read"], 0, "etats de lecture remis")
+        self.assertEqual({sid: self.snapshot(sid) for sid in (SID, SID2)}, before)
+
+    def test_transcript_deleted_after_the_listing_is_caught_at_the_set_aside(self) -> None:
+        before = self.old_resume()
+        self.mark()
+        real = T._forget_missing
+
+        def listed_then_deleted(*a: Any, **k: Any) -> int:
+            n = real(*a, **k)
+            os.unlink(self.slug / f"{SID}.jsonl")    # * efface juste apres la liste des transcripts
+            return n
+
+        with mock.patch.object(T, "_forget_missing", listed_then_deleted):
+            T.import_changed(str(self.home), self.cfg)
+        _forget_caches()
+        self.assertEqual({sid: self.snapshot(sid) for sid in (SID, SID2)}, before, "rien deplace, rien relu")
+        index = T.load_index(str(self.home))
+        self.assertFalse(any(isinstance(s.get("reimport"), dict) for s in index["sessions"].values()))
+        self.assertFalse(Path(RI.retired_root(self.home, "claude-code")).exists())
+        self.assertIsNone(RI.notice(RI.stored_counts(self.home)))
+
+    def test_interrupted_group_set_aside_resumes_in_the_same_folders(self) -> None:
+        self.old_resume()
+        self.mark()
+        real, done = RI.set_aside, []
+
+        def cut(*a: Any, **k: Any) -> Any:
+            if done:
+                raise KeyboardInterrupt          # * coupure entre les deux sessions du groupe
+            done.append(1)
+            return real(*a, **k)
+
+        with mock.patch.object(RI, "set_aside", cut), self.assertRaises(KeyboardInterrupt):
+            T.import_changed(str(self.home), self.cfg)
+        _forget_caches()
+        code, out, err = self.main("reimport", "--client", "claude-code")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual((self.counted(self.home, self.cfg, SID)[0], self.counted(self.home, self.cfg, SID2)[0]),
+                         (["r1", "r2"], ["r3"]))
+        self.assertIn("hook-1", self.snapshot(SID))
+        self.snapshot(SID2)
+        self.assertEqual(len(os.listdir(RI.retired_root(self.home, "claude-code"))), 2, "un dossier par session")
+
+    def test_interrupted_undo_resumes(self) -> None:
+        before = self.old_resume()
+        self.mark()
+        T.import_changed(str(self.home), self.cfg, only={SID2})
+        os.unlink(self.slug / f"{SID}.jsonl")
+        _forget_caches()
+        with mock.patch.object(RI, "move_back", side_effect=KeyboardInterrupt, create=True), self.assertRaises(KeyboardInterrupt):
+            T.import_changed(str(self.home), self.cfg)
+        _forget_caches()
+        T.import_changed(str(self.home), self.cfg)
+        _forget_caches()
+        self.assertEqual({sid: self.snapshot(sid) for sid in (SID, SID2)}, before)
+        self.assertIsNone(RI.notice(RI.stored_counts(self.home)))
+
+    def test_undo_cut_after_its_first_step_ends_even_if_the_transcript_comes_back(self) -> None:
+        before = self.old_resume()
+        self.mark()
+        T.import_changed(str(self.home), self.cfg, only={SID2})
+        origin = self.slug / f"{SID}.jsonl"
+        saved = origin.read_bytes()
+        os.unlink(origin)
+        _forget_caches()
+        with mock.patch.object(RI, "move_back", side_effect=KeyboardInterrupt, create=True), self.assertRaises(KeyboardInterrupt):
+            T.import_changed(str(self.home), self.cfg)
+        origin.write_bytes(saved)                      # * le transcript revient avant la reprise
+        _forget_caches()
+        T.import_changed(str(self.home), self.cfg)
+        _forget_caches()
+        self.assertEqual({sid: self.snapshot(sid) for sid in (SID, SID2)}, before, "annulation terminee, rien perdu")
+        index = T.load_index(str(self.home))
+        self.assertFalse(any(isinstance(s.get("reimport"), dict) for s in index["sessions"].values()))
+
+    def test_refused_undo_step_reads_nothing_of_the_group(self) -> None:
+        before = self.old_resume()
+        self.mark()
+        T.import_changed(str(self.home), self.cfg, only={SID2})
+        os.unlink(self.slug / f"{SID}.jsonl")
+        _forget_caches()
+        with mock.patch.object(RI, "move_back", return_value="PermissionError: refus", create=True):
+            out = T.import_changed(str(self.home), self.cfg)      # * 1re etape faite, la 2e refusee
+        self.assertTrue(any("non remis" in e for e in out["errors"]), out["errors"])
+        with open(self.slug / f"{SID2}.jsonl", "ab") as fh:
+            fh.write(b"\n")                                     # * la copie change entre-temps
+        _forget_caches()
+        with mock.patch.object(RI, "move_back", return_value="PermissionError: refus", create=True):
+            out = T.import_changed(str(self.home), self.cfg)
+        self.assertEqual(out["files_read"], 0, "rien relu tant que l'annulation n'est pas finie")
+        _forget_caches()
+        T.import_changed(str(self.home), self.cfg)
+        _forget_caches()
+        self.assertEqual({sid: self.snapshot(sid) for sid in (SID, SID2)}, before, "rien compte deux fois")
+
+    def test_session_of_this_reader_stopped_before_the_index_is_saved_is_not_old(self) -> None:
+        self.resume()
+        with mock.patch.object(T, "_commit_index", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            T.import_changed(str(self.home), self.cfg)      # * premier rattrapage arrete avant l'index
+        _forget_caches()
+        self.run_import()
+        _forget_caches()
+        self.assertEqual(RI.claude_readers(T.load_index(str(self.home)))["stale"], set())
+        self.assertNotIn("precedente", self.main("sessions", "--all")[2])
 
 
 # ---------------------------------------------------------------------------------------------- doctor

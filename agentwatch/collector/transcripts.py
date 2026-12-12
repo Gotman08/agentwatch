@@ -594,32 +594,65 @@ def mark_reimported(home: str, session_id: str, current: bool = False) -> None:
     _INDEX_CACHE[home] = (_index_sig(home), index)
 
 
-def mark_for_reimport(home: str, session_ids: set[str], kept: set[str] = frozenset()) -> int:
+def mark_for_reimport(home: str, session_ids: set[str], kept: set[str] = frozenset(),
+                      groups: list[list[str]] | None = None) -> int:
     """Marque pour relecture (`agentwatch reimport`) les sessions `session_ids` : l'entree d'index de chacun de leurs
     fichiers est remplacee par une marque (relu depuis son debut au prochain passage, quelle que soit la fenetre) et la
-    session attend que ses anciens segments soient mis de cote (`_set_aside`). Une session deja en cours de relecture
-    n'est pas marquee a nouveau (ses fichiers deja relus le restent). `kept` : sessions gardees telles quelles (fichier
-    source absent ou illisible), plus annoncees. Rend le nombre de fichiers marques. Sous le verrou du collecteur."""
+    session attend que ses anciens segments soient mis de cote (`_set_aside`). Le travail de la session garde ce qu'il
+    faut pour tout remettre en place (`_undo_group`) : entrees d'index d'avant (`prev`), champs de la session (`sess`),
+    numero fixe du dossier des anciens segments (`id`), groupe de reprises relu avec elle (`group`, `groups`). Une
+    session deja en cours de relecture n'est pas marquee a nouveau (ses fichiers deja relus le restent). `kept` :
+    sessions gardees telles quelles (fichier source absent ou illisible), plus annoncees. Rend le nombre de fichiers
+    marques. Sous le verrou du collecteur."""
     index = load_index(home)
     files, sessions = index["files"], index["sessions"]
     fresh = {sid for sid in session_ids if not isinstance((sessions.get(sid) or {}).get("reimport"), dict)}
+    group_of = {m: sorted(g) for g in (groups or []) for m in g}
+    job_id = time.time_ns()
+    prevs: dict[str, dict[str, Any]] = {}
     marked = 0
     for k, e in list(files.items()):
         sid = e.get("session_id")
         if sid in fresh and not e.get("reimport"):
+            prevs.setdefault(sid, {})[k] = e
             files[k] = {"reimport": True, "session_id": sid, "agent_id": e.get("agent_id"), "kind": e.get("kind")}
             marked += 1
     for sid in fresh:
         sess = sessions.setdefault(sid, {})
+        saved = {n: v for n, v in sess.items() if n != "reimport"}
         for name in ("dedupe", "stale_lost", "reimport_kept"):
             sess.pop(name, None)
-        sess["reimport"] = {"moved": False}
+        sess["reimport"] = {"moved": False, "id": job_id, "group": group_of.get(sid, [sid]), "prev": prevs.get(sid, {}),
+                            "sess": saved}
     for sid in kept:
         sessions.setdefault(sid, {})["reimport_kept"] = True
     save_index(home, index)
     _DIRTY.discard(home)
     _INDEX_CACHE[home] = (_index_sig(home), index)
     return marked
+
+
+def settle_reimport(home: str, cfg: dict[str, Any], undo: list[list[str]] = ()) -> list[str]:
+    """Avant de marquer (`agentwatch reimport`) : relectures commencees dont un fichier a disparu depuis la marque
+    annulees (`_forget_missing`, puis les groupes `undo` vus par le plan), groupes dont plus aucun fichier n'est
+    marque termines. Rend les erreurs. Sous le verrou du collecteur."""
+    index = load_index(home)
+    if not any(isinstance((s or {}).get("reimport"), dict) for s in index["sessions"].values()):
+        return []
+    store = EventStore(home, cfg)
+    errors: list[str] = []
+    before = json.dumps(index, sort_keys=True)
+    root = os.path.abspath(str(claude_projects_dir(cfg)))
+    _forget_missing(store, index, discover_transcripts(cfg), root, errors)
+    for group in undo:
+        members = sorted({m for sid in group for m in _group_of(index["sessions"], sid)})
+        if members:
+            _undo_group(store, index, members, errors, (), root)
+    for sid in list(index["sessions"]):
+        _end_group(index, sid)
+    if json.dumps(index, sort_keys=True) != before and not _save_now(home, index, errors):
+        errors.append("etat de l'import non enregistre")
+    return errors
 
 
 def _state_file(home: str, key: str) -> str:
@@ -1297,49 +1330,29 @@ def _entry_reader(prev: dict[str, Any] | None, state: dict[str, Any] | None, ear
                   sess: dict[str, Any]) -> int | None:
     """Version du lecteur qui a ecrit les premiers evenements d'un fichier lu dans ce passage (None : inconnue, a relire).
 
-    # * Fichier repris a son octet : celle de son entree (le debut a ete lu avant). Fichier marque pour relecture, ou lu
-    #   depuis son debut sans evenement anterieur de la session : ce lecteur. Lu depuis son debut alors que la session a
-    #   deja des evenements que l'index ne rattache a aucun fichier (`import-transcripts --session`, version anterieure) :
+    # * Fichier repris a son octet : celle de son entree (le debut a ete lu avant) ; sans entree (index en retard :
+    #   l'etat de lecture est ecrit juste apres les segments, l'index jusqu'a 30 s plus tard pendant un rattrapage),
+    #   celle de son etat de lecture : un arret entre les deux ne fait pas passer une session de ce lecteur pour
+    #   ancienne ; un etat d'une version precedente n'en a pas (a relire). Fichier marque pour relecture, ou lu depuis
+    #   son debut sans evenement anterieur de la session : ce lecteur. Lu depuis son debut alors que la session a deja
+    #   des evenements que l'index ne rattache a aucun fichier (`import-transcripts --session`, version anterieure) :
     #   ces evenements gagnent (le premier d'un identifiant), sauf s'ils viennent de ce lecteur (`sess["reader"]`)."""
     prev = prev or {}
     if prev.get("reimport"):
         return READER_VERSION
     if state and int(state.get("offset") or 0) > 0:
-        return prev.get("reader")
+        return prev.get("reader") if prev else state.get("reader")
     if not earlier or sess.get("reader") == READER_VERSION:
         return READER_VERSION
     return None
 
 
-def _set_aside(store: EventStore, index: dict[str, Any], session_id: str, out: dict[str, Any]) -> bool:
-    """Session marquee pour relecture (`reimport`) : avant de lire un de ses fichiers, l'etat de lecture de ses fichiers
-    marques est retire puis ses segments d'import de transcript sont deplaces (jamais supprimes, voir
-    `reimport.set_aside`) ; l'index est enregistre aussitot (deplacement fait une seule fois : les segments ecrits
-    ensuite sont ceux de la relecture). Hooks et spool restent en place. False : rien n'est relu ce passage-ci."""
-    from agentwatch.collector import reimport as RI
-    home, files = store.home_s, index["files"]
-    for k, e in files.items():
-        if e.get("session_id") == session_id and e.get("reimport"):
-            try:
-                os.unlink(longpath(_state_file(home, k)))
-            except FileNotFoundError:
-                pass
-            except OSError as exc:
-                out["errors"].append(f"{k} : etat de lecture non retire ({type(exc).__name__}) ; relu au prochain passage")
-                return False
-    outcome, dest = RI.set_aside(store, CLIENT_CLAUDE_CODE, session_id, SEGMENT_SUFFIX)
-    if outcome == "failed":
-        out["errors"].append(f"session {session_id} : anciens segments non deplaces ({dest}) ; relue au prochain passage")
-        return False
-    sess = index["sessions"].setdefault(session_id, {})
-    for name in ("usage_eids", "usage_eid", "usage_ns"):
-        sess.pop(name, None)          # * total de session (C3) a reecrire : l'ancien est parti avec les segments
-    sess.update(reimport={"moved": True, "moved_to": dest, "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())},
-                dedupe=True, reader=READER_VERSION)
+def _save_now(home: str, index: dict[str, Any], errors: list[str]) -> bool:
+    """Index enregistre sans delai (etape d'une relecture : la suivante n'est faite qu'une fois celle-ci ecrite)."""
     try:
         save_index(home, index)
     except OSError as exc:
-        out["errors"].append(f"session {session_id} : index non enregistre ({type(exc).__name__}) ; relue au prochain passage")
+        errors.append(f"index non enregistre ({type(exc).__name__}: {exc})")
         return False
     _DIRTY.discard(home)
     _SAVED_AT[home] = time.monotonic()
@@ -1347,9 +1360,181 @@ def _set_aside(store: EventStore, index: dict[str, Any], session_id: str, out: d
     return True
 
 
+def _group_of(sessions: dict[str, Any], session_id: str) -> list[str]:
+    """Sessions relues avec `session_id` (groupe de reprises : la part de chacune depend des autres), dont la relecture
+    est en cours : fermeture des groupes notes dans leurs travaux."""
+    out: set[str] = set()
+    todo = [session_id]
+    while todo:
+        m = todo.pop()
+        job = (sessions.get(m) or {}).get("reimport")
+        if m in out or not isinstance(job, dict):
+            continue
+        out.add(m)
+        todo.extend(str(x) for x in (job.get("group") or ()))
+    return sorted(out)
+
+
+def _missing_files(index: dict[str, Any], group: list[str], root: str) -> list[str]:
+    """Fichiers d'un groupe en cours de relecture (entrees de l'index, et celles d'avant la marque) dont l'absence est
+    constatee (`stat`). Dossier des projets absent (disque non monte) : rien."""
+    if not os.path.isdir(longpath(root)):
+        return []
+    members = set(group)
+    keys = {k for k, e in index["files"].items() if e.get("session_id") in members}
+    for m in group:
+        keys.update(((index["sessions"].get(m) or {}).get("reimport") or {}).get("prev") or {})
+    gone = []
+    for k in sorted(keys):
+        try:
+            os.stat(longpath(os.path.join(root, *k.split("/"))))
+        except FileNotFoundError:
+            gone.append(k)
+        except OSError:
+            pass
+    return gone
+
+
+def _job_dir(home: str, session_id: str, job: dict[str, Any]) -> str | None:
+    """Dossier des anciens segments d'une relecture (fixe : numero du travail ; travail d'une version precedente : le
+    dossier enregistre)."""
+    from agentwatch.collector import reimport as RI
+    if job.get("id"):
+        return RI.job_dest(home, CLIENT_CLAUDE_CODE, session_id, job["id"])
+    return job.get("moved_to")
+
+
+def _set_aside(store: EventStore, index: dict[str, Any], session_id: str, out: dict[str, Any], root: str) -> bool:
+    """Session marquee pour relecture (`reimport`), avant de lire un de ses fichiers : tout son groupe de reprises est
+    mis de cote d'un coup. Chaque fichier du groupe doit encore exister (sinon la relecture est annulee,
+    `_undo_group`). Puis, par session : etats de lecture et segments d'import de transcript deplaces (jamais
+    supprimes, voir `reimport.set_aside`) dans le dossier fixe du travail ; l'index est enregistre aussitot
+    (deplacement fait une seule fois : les segments ecrits ensuite sont ceux de la relecture). Hooks et spool restent
+    en place. Interruption entre deux deplacements : le passage suivant deplace le reste dans le meme dossier.
+    False : rien n'est relu ce passage-ci."""
+    from agentwatch.collector import reimport as RI
+    home, files, sessions = store.home_s, index["files"], index["sessions"]
+    group = _group_of(sessions, session_id)
+    gone = _missing_files(index, group, root)
+    if gone:
+        _undo_group(store, index, group, out["errors"], gone, root)    # * gardee telle quelle (comptee, `doctor`)
+        return False
+    todo = [m for m in group if not sessions[m]["reimport"].get("moved")]
+    legacy = [m for m in todo if not sessions[m]["reimport"].get("id")]
+    for m in legacy:
+        sessions[m]["reimport"]["id"] = time.time_ns()     # * travail d'une version precedente : dossier fixe d'abord
+    if legacy and not _save_now(home, index, out["errors"]):
+        return False
+    dests: dict[str, str | None] = {}
+    for m in todo:
+        states = [_state_file(home, k) for k, e in files.items() if e.get("session_id") == m and e.get("reimport")]
+        outcome, dest = RI.set_aside(store, CLIENT_CLAUDE_CODE, m, SEGMENT_SUFFIX,
+                                     RI.job_dest(home, CLIENT_CLAUDE_CODE, m, sessions[m]["reimport"]["id"]), states)
+        if outcome == "failed":
+            out["errors"].append(f"session {m} : anciens segments non deplaces ({dest}) ; relue au prochain passage")
+            return False
+        dests[m] = dest
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    for m in todo:
+        sess = sessions[m]
+        for name in ("usage_eids", "usage_eid", "usage_ns"):
+            sess.pop(name, None)      # * total de session (C3) a reecrire : l'ancien est parti avec les segments
+        sess["reimport"].update(moved=True, moved_to=dests[m], time=now)
+        sess.update(dedupe=True, reader=READER_VERSION)
+    return _save_now(home, index, out["errors"])
+
+
+def _undo_group(store: EventStore, index: dict[str, Any], group: list[str], errors: list[str],
+                gone: list[str] | tuple[str, ...], root: str) -> bool:
+    """Relecture d'un groupe annulee (un de ses transcripts a disparu depuis la marque) : chaque session redevient
+    exactement ce qu'elle etait avant (anciens segments, etats de lecture, entrees d'index), gardee telle quelle
+    (`reimport_kept`) ; rien n'est supprime. Etapes, chacune reprise telle quelle apres une interruption :
+    1. relecture deja commencee : ses segments mis de cote (`<dossier>-relecture`) et ses etats de lecture retires
+       (sauf ceux qui seront remis), enregistre (`undo`) avant 2. anciens segments et etats remis depuis le dossier du
+       travail, puis 3. index d'avant la marque. Un fichier disparu est compte (`forgotten`). False : etape refusee,
+       retentee au passage suivant."""
+    from agentwatch.collector import reimport as RI
+    home, files, sessions = store.home_s, index["files"], index["sessions"]
+    group = [m for m in group if isinstance((sessions.get(m) or {}).get("reimport"), dict)]
+    started = [m for m in group if sessions[m]["reimport"].get("moved") and not sessions[m]["reimport"].get("undo")]
+    for m in started:
+        job = sessions[m]["reimport"]
+        dest = _job_dir(home, m, job) or RI.job_dest(home, CLIENT_CLAUDE_CODE, m, f"annule-{time.time_ns()}")
+        err = RI.move_new_aside(store, CLIENT_CLAUDE_CODE, m, SEGMENT_SUFFIX, dest)
+        if err:
+            errors.append(f"session {m} : relecture non annulee ({err}) ; retentee au prochain passage")
+            return False
+        held = os.path.join(dest, RI.STATES_SUBDIR)
+        for k, e in files.items():
+            if e.get("session_id") == m and not os.path.exists(longpath(os.path.join(held, os.path.basename(_state_file(home, k))))):
+                _unlink_state(home, k)    # * etat de la relecture : la position lue n'est plus celle des anciens segments
+    if started:
+        for m in started:
+            sessions[m]["reimport"]["undo"] = True
+        if not _save_now(home, index, errors):
+            return False
+    states_dir = os.path.join(home, STATE_DIRNAME, STATES_DIRNAME)
+    for m in group:
+        dest = _job_dir(home, m, sessions[m]["reimport"])
+        err = RI.move_back(store, CLIENT_CLAUDE_CODE, m, SEGMENT_SUFFIX, dest, states_dir) if dest else None
+        if err:
+            errors.append(f"session {m} : anciens segments non remis ({err}) ; retente au prochain passage")
+            return False
+    lost = set(gone) | set(_missing_files(index, group, root))
+    for m in group:
+        job = sessions[m]["reimport"]
+        prev = job.get("prev")
+        restored = {k: e for k, e in (prev or {}).items() if k not in lost}
+        for k in [k for k, e in files.items() if e.get("session_id") == m and k not in restored]:
+            files.pop(k)              # * fichier lu depuis la marque : ses evenements sont dans la relecture mise de cote
+            _unlink_state(home, k)
+        for k in lost & set(prev or {}):
+            _unlink_state(home, k)
+        files.update(restored)
+        sess = dict(job.get("sess") or {})
+        sess["reimport_kept"] = True
+        for k in sorted(lost & set(prev or {})):
+            _note_forgotten(sess, k, prev[k])
+            sess["stale_lost"] = True
+        if prev is None or any(not os.path.exists(longpath(_state_file(home, k))) for k in restored):
+            sess["dedupe"] = True     # * etat de lecture absent : relu sans doublon (identifiants deja ecrits ecartes)
+        sessions[m] = sess
+    return _save_now(home, index, errors)
+
+
+def _note_forgotten(sess: dict[str, Any], key: str, entry: dict[str, Any]) -> None:
+    """Fichier oublie (disparu) : compte dans sa session ; transcript principal : sa premiere requete aussi, qui garde
+    la session dans son groupe de reprises (`reimport.plan_claude`) une fois l'entree retiree."""
+    sess["forgotten"] = int(sess.get("forgotten") or 0) + 1
+    if entry.get("kind") == "main" and entry.get("first_rid"):
+        sess["forgotten_head"] = [key.rsplit("/", 1)[0], str(entry["first_rid"])]
+
+
+def _unlink_state(home: str, key: str) -> None:
+    try:
+        os.unlink(longpath(_state_file(home, key)))
+    except OSError:
+        pass
+
+
+def _end_group(index: dict[str, Any], session_id: str) -> None:
+    """Relecture terminee quand chaque session de son groupe est mise de cote et que plus aucun de leurs fichiers ne
+    porte la marque : travaux retires (jusque-la, ils gardent de quoi annuler tout le groupe)."""
+    sessions = index["sessions"]
+    group = _group_of(sessions, session_id)
+    if not group or any(not sessions[m]["reimport"].get("moved") or sessions[m]["reimport"].get("undo") for m in group):
+        return
+    members = set(group)
+    if any(e.get("reimport") and e.get("session_id") in members for e in index["files"].values()):
+        return
+    for m in group:
+        sessions[m].pop("reimport", None)
+
+
 def _session_pass(store: EventStore, cfg: dict[str, Any], key: bytes, index: dict[str, Any], session_id: str,
                   rows: list[dict[str, Any]], todo: set[str], now_ns: int, out: dict[str, Any],
-                  budget: dict[str, Any] | None = None, siblings: dict[str, list[dict[str, Any]]] | None = None) -> None:
+                  budget: dict[str, Any] | None = None, siblings: dict[str, list[dict[str, Any]]] | None = None,
+                  root: str | None = None) -> None:
     """Lit les fichiers modifies d'une session (principal d'abord), ecrit ses evenements, puis met l'index a jour.
     `budget` : {"deadline", "max_bytes"} d'un passage borne ; les fichiers non lus restent a lire (index inchange).
     `siblings` : {dossier de projet: transcripts principaux} (historique recopie d'une session anterieure)."""
@@ -1364,7 +1549,10 @@ def _session_pass(store: EventStore, cfg: dict[str, Any], key: bytes, index: dic
     #   fichiers reportes a un passage suivant).
     sess = index["sessions"].setdefault(session_id, {})
     job = sess.get("reimport")
-    if isinstance(job, dict) and not job.get("moved") and not _set_aside(store, index, session_id, out):
+    if isinstance(job, dict) and job.get("undo"):
+        return                    # * annulation de la relecture commencee, etape refusee : rien n'est relu avant sa fin
+    if isinstance(job, dict) and not job.get("moved") and not _set_aside(
+            store, index, session_id, out, root or os.path.abspath(str(claude_projects_dir(cfg)))):
         return                    # * anciens segments pas encore mis de cote : rien n'est relu (passage suivant)
     known = any(r["key"] in files for r in rows)
     existing = _imported_ids(store, session_id) if not known or sess.get("dedupe") else None
@@ -1407,6 +1595,9 @@ def _session_pass(store: EventStore, cfg: dict[str, Any], key: bytes, index: dic
         version = _entry_reader(files.get(k), state, earlier, sess)
         if version is not None:
             entry["reader"] = version
+            reader.st["reader"] = version     # * aussi dans l'etat de lecture, ecrit avant l'index (`_entry_reader`)
+        else:
+            reader.st.pop("reader", None)
         updates[k] = (reader.st, entry)
     entries = [updates[r["key"]][1] if r["key"] in updates else files.get(r["key"], {}) for r in rows]
     summaries = [(r, metas.get(r["key"], {}), e.get("summary")) for r, e in zip(rows, entries)]
@@ -1433,8 +1624,8 @@ def _session_pass(store: EventStore, cfg: dict[str, Any], key: bytes, index: dic
         sess["usage_ns"] = now_ns
         sess.pop("usage_eid", None)
         out["usage_written"] = True      # * index a enregistrer sans delai : sinon un redemarrage reecrirait ce total
-    if isinstance(sess.get("reimport"), dict) and not any((files.get(r["key"]) or {}).get("reimport") for r in rows):
-        sess.pop("reimport", None)       # * relecture : chaque fichier marque est relu (au moins en partie)
+    if isinstance(sess.get("reimport"), dict):
+        _end_group(index, session_id)    # * relecture : chaque fichier marque du groupe est relu (au moins en partie)
     if existing is not None:
         # * Filtre garde tant qu'un fichier de la session n'est pas lu jusqu'a sa fin ACTUELLE (tranche, fichier
         #   reporte, fichier qui a grandi depuis sa derniere lecture) ou garde des evenements en attente des hooks :
@@ -1481,12 +1672,20 @@ def _plan(found: dict[str, dict[str, Any]], index: dict[str, Any], now_ns: int, 
     return by_session, todo, stats
 
 
-def _forget_missing(home: str, index: dict[str, Any], found: dict[str, dict[str, Any]], root: str) -> int:
+def _forget_missing(store: EventStore | str, index: dict[str, Any], found: dict[str, dict[str, Any]], root: str,
+                    errors: list[str] | None = None) -> int:
     """Fichiers disparus (nettoyage du client), absence confirmee par `stat` : leur etat est retire ; leurs evenements
-    importes restent.
+    importes restent. La session en garde la trace (`forgotten`, et pour un transcript principal sa premiere requete,
+    `forgotten_head`, qui le garde dans son groupe de reprises) : `reimport` ne la relira jamais en partie, ce qui
+    perdrait les evenements du fichier disparu (quelle que soit la version du lecteur qui l'a lu). Un fichier d'une
+    session en cours de relecture : la relecture de son groupe est annulee (`_undo_group`).
     ! Dossier des projets absent (disque non monte, reglage errone) : rien n'est oublie, sinon tout serait relu."""
     if not os.path.isdir(longpath(root)):
         return 0
+    if isinstance(store, str):
+        store = EventStore(store, {})
+    errors = [] if errors is None else errors
+    home, sessions = store.home_s, index["sessions"]
     gone = []
     for k in [k for k in index["files"] if k not in found]:
         # ! Un dossier illisible un instant (verrou, droits) est liste vide (`_entries`) : seul un fichier dont
@@ -1497,16 +1696,25 @@ def _forget_missing(home: str, index: dict[str, Any], found: dict[str, dict[str,
             gone.append(k)
         except OSError:
             pass
+    # * annulation commencee (1re etape faite) : terminee meme si le fichier disparu est revenu depuis
+    undo: set[str] = {sid for sid, s in sessions.items() if isinstance(s, dict) and isinstance(s.get("reimport"), dict)
+                      and s["reimport"].get("undo")}
     for k in gone:
-        e = index["files"].pop(k)
-        if e.get("reimport") or ("offset" in e and e.get("reader") != READER_VERSION):
-            # * Fichier lu par un lecteur anterieur et disparu : sa session ne peut plus etre relue en entier (`reimport`
-            #   la garde telle quelle).
-            index["sessions"].setdefault(str(e.get("session_id")), {})["stale_lost"] = True
-        try:
-            os.unlink(longpath(_state_file(home, k)))
-        except OSError:
-            pass
+        e = index["files"][k]
+        sid = str(e.get("session_id"))
+        sess = sessions.setdefault(sid, {})
+        if isinstance(sess.get("reimport"), dict):
+            undo.add(sid)             # * entree retiree et comptee par l'annulation (retentee tant qu'elle echoue)
+            continue
+        index["files"].pop(k)
+        _note_forgotten(sess, k, e)
+        if "offset" in e and e.get("reader") != READER_VERSION:
+            sess["stale_lost"] = True
+        _unlink_state(home, k)
+    for sid in sorted(undo):
+        group = _group_of(sessions, sid)
+        if group:
+            _undo_group(store, index, group, errors, gone, root)
     return len(gone)
 
 
@@ -1550,14 +1758,16 @@ def import_changed(home: str, cfg: dict[str, Any], days: float | None = None, pr
     now_ns = time.time_ns()
     idle_ns = int(_setting(cfg, "request_idle_s", CR.REQUEST_IDLE_NS / 1e9) * 1e9)
     hold_ns = int(_setting(cfg, "hook_grace_s", CR.HOOK_GRACE_NS / 1e9) * 1e9)
+    root = os.path.abspath(str(claude_projects_dir(cfg)))
+    errors: list[str] = []
+    forgotten = _forget_missing(store, index, found, root, errors)     # * avant le plan : relecture annulee comprise
     by_session, todo, plan_stats = _plan(found, index, now_ns, idle_ns, days, hold_ns)
     if only is not None:
         todo = {sid: keys for sid, keys in todo.items() if sid in only}
     out: dict[str, Any] = {"files_checked": len(found), "files_opened": 0, "files_read": 0, **plan_stats,
                            "sessions": len(todo), "lines": 0, "bytes": 0, "events_written": 0, "reduced_events": 0,
-                           "dropped_events": 0, "open_files": 0,
-                           "forgotten": _forget_missing(home, index, found, os.path.abspath(str(claude_projects_dir(cfg)))),
-                           "deferred": 0, "more": 0, "bad_lines": 0, "read_paths": [], "errors": []}
+                           "dropped_events": 0, "open_files": 0, "forgotten": forgotten,
+                           "deferred": 0, "more": 0, "bad_lines": 0, "read_paths": [], "errors": errors}
     if todo:
         key = P.ensure_key(home)
         order = live_first(todo, by_session, index["files"], now_ns)
@@ -1572,7 +1782,7 @@ def import_changed(home: str, cfg: dict[str, Any], days: float | None = None, pr
                 out["deferred"] += sum(len(todo[s]) for s in order[i - 1:])
                 break
             try:
-                _session_pass(store, cfg, key, index, sid, by_session[sid], todo[sid], now_ns, out, budget, siblings)
+                _session_pass(store, cfg, key, index, sid, by_session[sid], todo[sid], now_ns, out, budget, siblings, root)
             except Exception as exc:  # noqa: BLE001 - une session illisible ne bloque pas les autres
                 out["errors"].append(f"session {sid} : {type(exc).__name__}: {exc}")
             if time.perf_counter() - last_save > 30:
