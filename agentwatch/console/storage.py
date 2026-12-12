@@ -31,6 +31,13 @@ NO_PROJECT_NAME = "Sans projet"
 FAILED_STATUSES = ("error", "timeout", "denied", "failure")
 # * Phases des evenements d'appel (correlate) ; toute autre phase est un marqueur de session.
 CALL_PHASES = ("start", "end", "failure", "observation")
+# * Attente du verrou d'ecriture (s) : une requete de l'interface echoue au-dela de BUSY_WAIT_S ; les ecrivains de fond
+#   (lecteur du store, boucles d'analyse) attendent BACKGROUND_WAIT_S, sans jamais bloquer une lecture (WAL).
+# ! La premiere publication d'une session de 13 000 appels (430e9532) tient le verrou 8 a 20 s sur un Raspberry Pi
+#   charge : au-dela de 15 s, le lecteur et l'autre boucle d'analyse echouaient en « database is locked » (lot relu,
+#   analyse perdue puis retentee, erreur affichee dans la sante).
+BUSY_WAIT_S = 15.0
+BACKGROUND_WAIT_S = 120.0
 
 
 def _redate_sessions(conn: sqlite3.Connection) -> None:
@@ -471,14 +478,17 @@ class ConsoleDB:
         self.migrate()
 
     @contextmanager
-    def connect(self) -> Iterator[sqlite3.Connection]:
+    def connect(self, background: bool = False) -> Iterator[sqlite3.Connection]:
+        """Connexion d'une operation. `background` : ecrivain de fond, qui attend plus longtemps le verrou d'ecriture
+        (BACKGROUND_WAIT_S) qu'une requete de l'interface (BUSY_WAIT_S)."""
         # ! Transaction d'ecriture ouverte en IMMEDIATE : le verrou est pris d'emblee, en attendant son tour. En mode
         #   differe, une lecture faite dans la transaction avant la premiere ecriture (executemany vide, SELECT)
         #   echoue aussitot en "database is locked" quand le lecteur et l'analyse ecrivent en meme temps.
-        conn = sqlite3.connect(self.path, timeout=15, isolation_level="IMMEDIATE")
+        wait = BACKGROUND_WAIT_S if background else BUSY_WAIT_S
+        conn = sqlite3.connect(self.path, timeout=wait, isolation_level="IMMEDIATE")
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute("PRAGMA busy_timeout=15000")
+            conn.execute(f"PRAGMA busy_timeout={int(wait * 1000)}")
             conn.execute("PRAGMA synchronous=NORMAL")
             with conn:
                 yield conn

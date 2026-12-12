@@ -10,12 +10,13 @@ import zlib
 from pathlib import Path
 from unittest.mock import patch
 
+from agentwatch.collector.store import EventStore
 from agentwatch.console import storage as STORAGE
-from agentwatch.console.ingest import project_basis
+from agentwatch.console.ingest import Reader, project_basis
 from agentwatch.console.storage import (NO_PROJECT, NO_PROJECT_NAME, SCHEMA_VERSION, ConsoleDB, compress_event,
                                         decode_event, drop_sessions, normalize_project, pack, unpack)
 from agentwatch.core.correlate import build_session
-from agentwatch.core.schema import PHASE_SESSION_START
+from agentwatch.core.schema import PHASE_SESSION_START, empty_event
 from tests.test_console import Fixture
 
 
@@ -88,6 +89,39 @@ class MigrationTests(unittest.TestCase):
             holder.join(5)
             timer.cancel()
         self.assertEqual((db.meta('hold'), db.meta('after')), ('1', '1'))
+
+    def test_background_writers_outwait_a_long_publication(self):
+        # * Cas reel (store complet, rattrapage) : la premiere publication de 430e9532 (13 000 appels) tenait le verrou
+        #   d'ecriture 20 s ; le lecteur et l'autre boucle d'analyse, limites a 15 s, echouaient en « database is
+        #   locked ». Une requete de l'interface garde sa limite courte ; le lecteur attend son tour et lit tout.
+        db = ConsoleDB(self.state)
+        home = self.state.parent
+        EventStore(home).write_event({**empty_event(), 'client': 'codex', 'session_id': 's', 'phase': 'start',
+                                      'call_id': 'c'})
+        holding, release = threading.Event(), threading.Event()
+
+        def hold():
+            with db.connect() as conn:
+                conn.execute("INSERT INTO meta VALUES('hold','1')")
+                holding.set()
+                release.wait(5)
+        holder = threading.Thread(target=hold)
+        with patch.object(STORAGE, 'BUSY_WAIT_S', 0.2), patch.object(STORAGE, 'BACKGROUND_WAIT_S', 10.0):
+            holder.start()
+            self.assertTrue(holding.wait(5))
+            timer = threading.Timer(1.0, release.set)
+            timer.start()
+            try:
+                with self.assertRaises(sqlite3.OperationalError):
+                    with db.connect() as conn:
+                        conn.execute("INSERT INTO meta VALUES('ui','1')")
+                reader = Reader(db, home)
+                counts = reader.step()
+            finally:
+                release.set()
+                holder.join(5)
+                timer.cancel()
+        self.assertEqual((counts['inserted'], reader.snapshot()['errors']), (1, []))
 
     def test_blobs_round_trip_and_absent_blob_is_none(self):
         self.assertEqual(unpack(pack({'a': [1, 'b']})), {'a': [1, 'b']})

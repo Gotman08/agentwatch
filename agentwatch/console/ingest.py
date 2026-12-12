@@ -167,7 +167,7 @@ class Reader:
         errors: list[str] = []
         dirs, listed = self._session_dirs()
         removed = 0
-        with self.db.connect() as conn:
+        with self.db.connect(background=True) as conn:
             known = dict(conn.execute("SELECT path,mtime_ns FROM dirs").fetchall())
             todo = [d for d in dirs if known.get(d.rel) != d.mtime or (full and d.rel not in self.full_seen)]
             done = 0

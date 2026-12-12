@@ -602,7 +602,7 @@ def publish(db: ConsoleDB, sid: str, revision: int, summary: dict[str, Any], rep
                       f["savings_high"], encode(brief_finding(f["data"]))) for f in findings]
     detail_rows = [(sid, f["id"], pack(f["data"])) for f in findings]
     blob = pack(report)
-    with db.connect() as conn:
+    with db.connect(background=True) as conn:
         row = conn.execute("SELECT project FROM sessions WHERE id=?", (sid,)).fetchone()
         if not row:
             return False
@@ -805,7 +805,7 @@ class AnalysisWorker:
         delay = min(float(self.settings["retry_max_s"]), float(self.settings["retry_base_s"]) * 2 ** attempts)
         now = time.time_ns()
         message = f"{type(exc).__name__}: {exc}"[:500]
-        with self.db.connect() as conn:
+        with self.db.connect(background=True) as conn:
             # * L'essai compte pour le debounce d'une session vivante, meme si sa revision a change entre-temps.
             conn.execute("UPDATE sessions SET analysed_ns=? WHERE id=?", (now, sid))
             # * Erreur rattachee a la revision essayee : si de nouvelles observations sont arrivees entre-temps,
