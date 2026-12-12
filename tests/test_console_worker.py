@@ -581,13 +581,36 @@ class StoredResultTests(WorkerFixture):
         self.assertEqual(got, [["a", "b", "c"]])
 
     def test_published_potential_matches_the_report_union(self):
-        self.mcp_session()
-        self.sync()
+        # * Deux signalements sur les memes appels, chiffres par de vrais releves par requete (C1) et parts par appel
+        #   (C2) : leur somme compterait deux fois chaque appel et chaque reponse ; le potentiel publie est l'union du
+        #   rapport, analyse reelle de bout en bout (seuls les signalements sont fixes).
+        # ! Sans releves, l'union et les signalements valaient None : le test comparait None a None et aurait accepte
+        #   l'ancienne somme plafonnee.
+        from tests.test_analysis_savings import T0, _finding, _session
+        shift = self.ns - T0
+        for ev in _session():
+            ev["received_time_ns"] += shift
+            ev["received_time"] = W.S.iso_ns(ev["received_time_ns"])
+            self.store.write_event(ev)
+
+        def overlapping(view, cfg):
+            keys = sorted(c.key for c in view.calls)
+            return [_finding(keys), _finding(keys, rule="B.error_loops")]
+        with patch.object(W, "run_detectors", overlapping):
+            self.sync()
         s = self.session()
-        union = unpack(self.rows("SELECT report FROM sessions")[0]["report"])["finding_cost_union"]["savings_estimate"]
+        report = unpack(self.rows("SELECT report FROM sessions")[0]["report"])
+        union = report["finding_cost_union"]["savings_estimate"]
+        found = self.rows("SELECT savings_low,savings_high FROM findings")
+        self.assertEqual(len(found), 2)
+        self.assertTrue(all(f["savings_low"] is not None and f["savings_high"] is not None for f in found), found)
+        self.assertIsNotNone(s["savings_low"])
+        self.assertIsNotNone(s["savings_high"])
         self.assertEqual((s["savings_low"], s["savings_high"]), (union["uncached_low"], union["uncached_high"]))
+        self.assertLess(s["savings_low"], sum(f["savings_low"] for f in found))
+        self.assertLess(s["savings_high"], sum(f["savings_high"] for f in found))
         self.assertIn("chaque appel et chaque reponse du modele comptes une fois",
-                      unpack(self.rows("SELECT report FROM sessions")[0]["report"])["console_scope"]["savings_note"])
+                      report["console_scope"]["savings_note"])
 
     def test_huge_session_analysis_is_bounded_by_the_event_limit(self):
         marker = dict(call_id=None, tool_name=None, tool_category=None, mcp_server=None, mcp_tool=None)
