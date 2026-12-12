@@ -28,7 +28,7 @@ from agentwatch.core.correlate import Call
 from agentwatch.core.session import load_session
 from agentwatch.detectors import run_detectors
 from agentwatch.detectors.base import Finding, cost_tokens, finding_cost_union, observed_cost
-from agentwatch.reports.proposals import _shape_label, mine_patterns, pattern_lines, session_shapes
+from agentwatch.reports.proposals import _shape_label, mine_patterns, pattern_lines, session_shapes, stable_shapes
 from agentwatch.reports.proposals import settings as proposal_settings
 from agentwatch.reports.savings import attach_savings, estimate_union, range_text, sum_estimates, token_range
 from agentwatch.reports.tokens import session_totals
@@ -198,6 +198,21 @@ def _part_ok(part: Any, feedback: dict[str, dict[str, Any]]) -> bool:
     return _false_positive_ids(findings, feedback) == part["false_positives"]
 
 
+def _internal_failure(estimate: Any) -> bool:
+    """Gain rendu vide par un echec interne (savings._empty : MemoryError...) ?"""
+    return isinstance(estimate, dict) and str(estimate.get("method") or "").startswith("non chiffrable : erreur interne")
+
+
+def _stable_part(name: str, part: Any) -> bool:
+    """Partie a garder sous `<home>/index/derived` : sans echec interne (formes en erreur, gain d'un signalement ou de
+    leur union non chiffre par erreur interne). Un echec peut-etre passager est recalcule a l'appel suivant."""
+    if name != "trends":
+        return stable_shapes(name, part)
+    if not isinstance(part, dict) or _internal_failure(part.get("savings_union")):
+        return False
+    return not any(isinstance(f, dict) and _internal_failure(f.get("savings")) for f in part.get("findings") or ())
+
+
 def _row(client: str, skey: str, part: dict[str, Any], shapes: dict[str, Any], case_insensitive: bool) -> dict[str, Any]:
     findings = [_restore(Finding, d) for d in part["findings"]]
     return {
@@ -240,7 +255,7 @@ def _collect_sessions(store: EventStore, cfg: dict[str, Any], client: str | None
     rows = [_row(c, skey, values["trends"], values["shapes"], case_insensitive) for c, skey, _base, values in
             DC.collect(store, cfg, ("trends", "shapes"), build, client=client, project=project, since_ns=since_ns,
                        skipped=skipped, accept=lambda name, part: name != "trends" or _part_ok(part, fb),
-                       cache=cache and importer is None)]
+                       keep=_stable_part, cache=cache and importer is None)]
     rows.sort(key=lambda r: r["last_ns"], reverse=True)
     return rows, skipped
 
