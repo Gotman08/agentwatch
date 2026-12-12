@@ -539,8 +539,12 @@ def cmd_report(args: argparse.Namespace) -> int:
     since, until = _slice_bounds(args)          # * tranche verifiee avant toute lecture du store
     home = home_dir(args.home)
     cfg = load_config(home)
+    # * --rank : ordre de CE rapport seulement (copie de la configuration). Ecrit dans `cfg`, il changeait aussi la
+    #   configuration vue par le rattrapage et par list_sessions (`--latest`) : lignes de `sessions` reconstruites.
+    rcfg = cfg
     if args.rank:
-        cfg["report"] = {**(cfg.get("report") if isinstance(cfg.get("report"), dict) else {}), "ranking": args.rank}
+        rcfg = {**cfg, "report": {**(cfg.get("report") if isinstance(cfg.get("report"), dict) else {}),
+                                  "ranking": args.rank}}
     store = EventStore(home, cfg)
     _catch_up(home, cfg, store, args.client)
     if args.latest:
@@ -554,7 +558,7 @@ def cmd_report(args: argparse.Namespace) -> int:
             raise SystemExit("precisez --session <id> ou --latest")
         client, skey = _resolve_session(store, args.session, args.client)
     # * JSON : rapport encode aussitot, les signalements n'ont pas a etre copies (asdict) avant l'encodage.
-    report = _analyse(home, cfg, client, skey, since, until, shared_json=args.format == "json-refs",
+    report = _analyse(home, rcfg, client, skey, since, until, shared_json=args.format == "json-refs",
                       copy_findings=args.format not in ("json", "json-refs"))
     fmt = args.format
     if fmt == "auto":

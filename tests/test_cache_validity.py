@@ -95,7 +95,14 @@ class SourceLocationTests(unittest.TestCase):
         # * Lecteur zstd installe apres un premier calcul : les rollouts compresses deviennent lisibles.
         with mock.patch.object(RIO, "zstd_support", return_value=(False, "aucun lecteur")):
             self.assertNotEqual(DC.env_key(self.cfg), key)
-        self.assertEqual(DC.rows_key(self.cfg), key)
+        # * Les lignes de `sessions` suivent les memes emplacements (cle restreinte : tests/test_session_rows.py).
+        rows = DC.rows_key(self.cfg)
+        other = copy.deepcopy(self.cfg)
+        other["health"]["codex_sessions_dir"] = str(self.empty)
+        self.assertNotEqual(DC.rows_key(other), rows)
+        other = copy.deepcopy(self.cfg)
+        other.setdefault("transcripts", {})["claude_projects_dir"] = str(self.empty)
+        self.assertNotEqual(DC.rows_key(other), rows)
 
 
 # ---------------------------------------------------------------------------------------------- lectures empechees

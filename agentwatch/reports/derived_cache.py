@@ -7,10 +7,12 @@
 #   que si une partie demandee manque ou n'est plus valable.
 # * Valable = meme environnement et meme signature de session. Environnement : version d'AgentWatch, empreinte du code
 #   source de tout le paquet (une correction d'un detecteur, des formes ou des lignes MCP recalcule tout, sans numero de
-#   version a tenir a jour), configuration (sauf collector, console, health et retention_days), dossier utilisateur
-#   (chemins ramenes a `~`), et ce que l'analyse relit hors du store (`_outside`) : dossier des rollouts Codex resolu
+#   version a tenir a jour), configuration (sauf collector, console, health, retention_days et les cles d'execution
+#   `_config_path`, `_config_warnings`), dossier de donnees resolu (`_data_home`), dossier utilisateur (chemins ramenes
+#   a `~`), et ce que l'analyse relit hors du store (`_outside`) : dossier des rollouts Codex resolu
 #   (`health.codex_sessions_dir`), lecteur des rollouts compresses, version de Python ; celui des transcripts Claude
-#   tient a la section `transcripts` et a `~`.
+#   tient a la section `transcripts` et a `~`. Les lignes de `session-rows.json` ne retiennent que les reglages
+#   qu'elles lisent (`rows_key`).
 #   Signature : nom, taille et date de chaque segment et de chaque fichier du spool, les fichiers memes que lit
 #   `read_session_events`. Un evenement ajoute, une compaction, une fusion ou un `prune` la changent.
 # * Ecriture seulement si la signature est la meme avant et apres la lecture (aucun ecrivain entre les deux), atomique
@@ -110,18 +112,33 @@ def _outside(cfg: dict[str, Any]) -> str:
                       ensure_ascii=True)
 
 
-def _env(cfg: dict[str, Any]) -> str | None:
+def _data_home(cfg: dict[str, Any]) -> str | None:
+    """Dossier de donnees de la configuration (`_config_path`), chemin resolu : la relecture d'une source y cherche la
+    cle de masquage (`rollouts.source_key`). Ecrit `--home st` ou `--home /chemin/st`, c'est le meme dossier."""
+    folder = os.path.dirname(str(cfg.get("_config_path") or ""))
+    return os.path.realpath(folder) if folder else None
+
+
+def _digest(cfg: dict[str, Any], conf: dict[str, Any]) -> str | None:
+    """Empreinte de `conf` (reglages retenus) et de ce qui, hors configuration, change les resultats : version, code
+    source, dossier utilisateur, systeme, emplacements relus (`_outside`), dossier de donnees."""
     src = source_digest()
     if src is None:
         return None
     try:
-        conf = json.dumps({k: v for k, v in cfg.items() if k not in CFG_IGNORED}, sort_keys=True, ensure_ascii=True,
-                          separators=(",", ":"), default=repr)
+        text = json.dumps(conf, sort_keys=True, ensure_ascii=True, separators=(",", ":"), default=repr)
         outside = _outside(cfg)
+        home = json.dumps(_data_home(cfg), ensure_ascii=True)
     except (TypeError, ValueError, OSError, RuntimeError):
         return None
-    raw = "\n".join((str(FORMAT), __version__, src, conf, os.path.expanduser("~"), sys.platform, outside))
+    raw = "\n".join((str(FORMAT), __version__, src, text, os.path.expanduser("~"), sys.platform, outside, home))
     return hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()
+
+
+def _env(cfg: dict[str, Any]) -> str | None:
+    # * Cles d'execution (`_config_path`, `_config_warnings`) hors de l'empreinte : le chemin tape pour `--home`
+    #   (relatif ou absolu) recalculait tout ; seul compte le dossier de donnees resolu (`_data_home`).
+    return _digest(cfg, {k: v for k, v in cfg.items() if k not in CFG_IGNORED and not str(k).startswith("_")})
 
 
 def env_key(cfg: dict[str, Any]) -> str | None:
@@ -129,11 +146,28 @@ def env_key(cfg: dict[str, Any]) -> str | None:
     return _env(cfg)
 
 
+# * Reglages lus par le chargement d'une session et par sa ligne (`load_session`, `core.correlate`, `core.intent`,
+#   relecture des sources) : chemins dans la configuration. Le dossier des rollouts Codex est dans `_outside`, le
+#   dossier de donnees dans `_data_home` ; `auto_compact_threshold` ne fait que fusionner des fichiers (signature de la
+#   session). Liste tenue par un test qui enregistre les cles lues (tests/test_session_rows.py).
+ROW_SETTINGS: tuple[tuple[str, ...], ...] = (("case_insensitive_paths",), ("max_error_chars",),
+                                             ("transcripts", "claude_projects_dir"))
+
+
+def _setting(cfg: Any, path: tuple[str, ...]) -> Any:
+    for name in path:
+        if not isinstance(cfg, dict):
+            return None
+        cfg = cfg.get(name)
+    return cfg
+
+
 def rows_key(cfg: dict[str, Any]) -> str | None:
-    """Meme empreinte, pour les lignes de `index/session-rows.json` (core.session.list_sessions) : une correction du
-    code ou un changement de configuration les recalcule comme les resultats gardes. None (sources illisibles) : lignes
-    liees a la seule version, comme avant."""
-    return _env(cfg)
+    """Empreinte des lignes de `index/session-rows.json` (core.session.list_sessions) : celle des resultats gardes,
+    restreinte aux reglages qu'une ligne lit (`ROW_SETTINGS`). Une correction du code ou de l'un de ces reglages les
+    recalcule ; les autres (detecteurs, rapports, `report --rank`, imports automatiques, collecte...) non. None
+    (sources illisibles) : lignes liees a la seule version, comme avant."""
+    return _digest(cfg, {".".join(path): _setting(cfg, path) for path in ROW_SETTINGS})
 
 
 # ---------------------------------------------------------------------------------------------- signature d'une session
@@ -182,8 +216,8 @@ def row_sig(summary: Any, files: list[Any] | None) -> list[Any] | None:
     (`session_sig`). None si un fichier est illisible : aucune ligne n'est gardee ni servie.
 
     # ! Le resume seul ne suffisait pas : `reimport` qui corrige un statut (meme evenement, meme nombre, memes heures)
-    #   laissait la ligne valable, et `sessions` gardait l'ancien compte d'erreurs pour de bon (trends et report a jour).
-    #   Les segments relus portent un autre nom ou une autre date : la signature change."""
+    #   laissait la ligne valable, et `sessions` gardait l'ancien compte d'erreurs pour de bon (trends et report a
+    #   jour). Les segments relus portent un autre nom ou une autre date : la signature change."""
     if files is None or not isinstance(summary, dict):
         return None
     data = json.dumps(files, ensure_ascii=True, separators=(",", ":")).encode("ascii")
@@ -356,8 +390,7 @@ class DerivedCache:
 def cached_rows(home: str, summaries: dict[tuple[str, str], dict[str, Any]],
                 cfg: dict[str, Any]) -> dict[tuple[str, str], dict[str, Any]]:
     """Lignes de `index/session-rows.json` encore valables, la regle de `list_sessions` : meme version, meme code et
-    meme configuration (`rows_key`), et signature de la session (`row_sig` : resume et fichiers) egale a celle du
-    moment."""
+    memes reglages (`rows_key`), et signature de la session (`row_sig` : resume et fichiers) egale a celle du moment."""
     from agentwatch.core.session import read_rows
     out: dict[tuple[str, str], dict[str, Any]] = {}
     for name, hit in read_rows(home, rows_key(cfg)).items():
