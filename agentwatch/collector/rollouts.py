@@ -720,6 +720,34 @@ def retire_phantom_session(store: EventStore, session_id: str) -> tuple[str, str
     return ("moved", dest) if dest else ("absent", None)
 
 
+def unretire_phantom_session(store: EventStore, session_id: str) -> str | None:
+    """Annulation d'une relecture (`undo_reimport`) : la session fantome d'une page, retiree avant que la page soit relue
+    sous son fil (`retire_phantom_session`), est remise en place (son dernier dossier retire), avec l'etat de la page
+    d'avant la marque. Deja en place, ou rien de retire : rien a faire. Rend None, ou le motif d'un echec."""
+    skey = session_key(session_id)
+    seg = os.path.join(store.segments_s, CLIENT_CODEX, skey)
+    if os.path.isdir(longpath(seg)):
+        return None
+    root = os.path.join(store.home_s, STATE_DIRNAME, RETIRED_DIRNAME, CLIENT_CODEX)
+    try:
+        names = [n for n in os.listdir(longpath(root))
+                 if n == skey or (n.startswith(skey + "-") and n[len(skey) + 1:].isdigit())]
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return f"{type(exc).__name__}: {exc}"
+    if not names:
+        return None
+    # * nom sans suffixe : le premier retrait ; les suivants portent leur heure (`retire_phantom_session`)
+    last = max(names, key=lambda n: (n != skey, int(n[len(skey) + 1:] or 0) if n != skey else 0))
+    try:
+        os.makedirs(longpath(os.path.dirname(seg)), exist_ok=True)
+        os.replace(longpath(os.path.join(root, last)), longpath(seg))
+    except OSError as exc:
+        return f"{type(exc).__name__}: {exc}"
+    return None
+
+
 def first_seen_active(path: str, sig: list[int], cutoff_ns: int) -> tuple[bool, int | None]:
     """(actif depuis `cutoff_ns`, heure de la derniere ligne si elle a ete lue) d'un rollout jamais lu.
 
@@ -2637,6 +2665,11 @@ def _retire_pending(store: EventStore, state: dict[str, Any], out: dict[str, Any
     return before != (state.get("phantom_pages") or {})
 
 
+def _waiting_jobs(state: dict[str, Any]) -> bool:
+    """Relecture dont les anciens segments ne sont pas encore mis de cote, ou dont l'annulation n'est pas finie."""
+    return any(isinstance(j, dict) and (not j.get("moved") or j.get("undo")) for j in (state.get("reimport") or {}).values())
+
+
 def _marked(files: dict[str, Any], sid: str) -> list[str]:
     return [k for k, st in files.items() if isinstance(st, dict) and st.get("reimport") and str(st["reimport"]) == sid]
 
@@ -2714,17 +2747,26 @@ def undo_reimport(store: EventStore, state: dict[str, Any], sid: str, out: dict[
     files = state.setdefault("files", {})
     done = job.get("prev") or {}
     pages = state.get("phantom_pages") or {}
+    restore: dict[str, Any] = {}
     for k, st in list(files.items()):
         if not isinstance(st, dict):
             continue
         if st.get("reimport") and str(st["reimport"]) == sid:
-            prev = st.get("prev")
+            restore[k] = st.get("prev")
         elif k in done:
-            prev = done[k]
+            restore[k] = done[k]
         elif job.get("moved") and RI._codex_root(k, st) == sid:
-            prev = None
-        else:
-            continue
+            restore[k] = None
+    for k, prev in restore.items():
+        phantom = phantom_of(k, prev) if isinstance(prev, dict) else None
+        if phantom:
+            # ! page dont la session fantome a ete retiree avant sa relecture : remise avec l'etat d'avant, sinon ses
+            #   evenements ne seraient plus que dans les dossiers mis de cote
+            err = unretire_phantom_session(store, str(phantom))
+            if err:
+                out["errors"].append(f"session {phantom} : session de page non remise ({err}) ; retente au prochain passage")
+                return False
+    for k, prev in restore.items():
         if isinstance(prev, dict):
             files[k] = prev
         else:
@@ -2755,7 +2797,8 @@ def _settle_reimports(store: EventStore, state: dict[str, Any], cfg: dict[str, A
     changed = False
     for sid in list(jobs):
         keys = _marked(files, sid) + [k for k in ((jobs[sid] or {}).get("prev") or {}) if k in files]
-        if any(RIO.existing(k) is None for k in keys):
+        # * annulation commencee (1re etape faite) : terminee meme si le fichier est revenu depuis
+        if (jobs[sid] or {}).get("undo") or any(RIO.existing(k) is None for k in keys):
             changed = undo_reimport(store, state, str(sid), out) or changed
     return changed
 
@@ -2801,9 +2844,10 @@ def import_rollouts(store: EventStore, cfg: dict[str, Any], paths: list[str], si
     zst_ok = zstd_support()[0]
     paths = _bases_first(list(paths))
     saved: tuple[dict[str, Any], dict[str, Any] | None] | None = None
-    # * Relecture dont les anciens segments ne sont pas encore mis de cote : la session de CHAQUE fichier est cherchee
-    #   (sinon aucune lecture d'en-tete : un passage sans travail en attente reste sans cout).
-    unmoved = any(isinstance(j, dict) and not j.get("moved") for j in (state.get("reimport") or {}).values())
+    # * Relecture dont les anciens segments ne sont pas encore mis de cote (ou dont l'annulation n'est pas finie) : la
+    #   session de CHAQUE fichier est cherchee (sinon aucune lecture d'en-tete : un passage sans travail en attente
+    #   reste sans cout).
+    waiting = _waiting_jobs(state)
     for i, path in enumerate(paths):
         if deadline is not None and i and time.monotonic() >= deadline:
             out["deferred"] += len(paths) - i
@@ -2824,15 +2868,18 @@ def import_rollouts(store: EventStore, cfg: dict[str, Any], paths: list[str], si
                 out["deferred"] += 1      # * page dont la base est lue par tranches : au passage suivant
                 continue
         mark = st.get("reimport") if isinstance(st, dict) else None
-        root = str(mark) if mark else (_root_of(path, state) if unmoved else None)
+        root = str(mark) if mark else (_root_of(path, state) if waiting else None)
         job = (state.get("reimport") or {}).get(str(root)) if root else None
+        if isinstance(job, dict) and job.get("undo"):
+            out["deferred"] += 1          # * annulation commencee, etape refusee : rien n'est relu avant sa fin
+            continue
         if mark or (isinstance(job, dict) and not job.get("moved")):
             # ! AVANT la lecture de tout fichier de la session, marque ou non (sous-agent ne depuis la marque, base
             #   d'une page, fil jamais lu) : ses segments ecrits plus tot seraient deplaces avec les anciens et perdus.
             if not _set_aside_for(store, state, str(root), out, cfg):
                 out["deferred"] += 1      # * segments de la session pas encore mis de cote, ou relecture annulee
                 continue
-            unmoved = any(isinstance(j, dict) and not j.get("moved") for j in (state.get("reimport") or {}).values())
+            waiting = _waiting_jobs(state)
             if mark:
                 # * etat d'avant la marque garde par le travail jusqu'a sa fin (annulation : tout remettre)
                 state["reimport"][str(mark)].setdefault("prev", {})[norm] = st.get("prev")

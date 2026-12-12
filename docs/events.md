@@ -300,7 +300,8 @@ zero l'etat de ses fichiers et les relit depuis le debut ; les segments des hook
 lieu avant la lecture du PREMIER fichier de la session, marque ou non (sous-agent ne depuis la marque, base d'une
 page jamais lue) : des segments ecrits avant lui partiraient avec les anciens. Un fichier de la session efface apres
 la marque annule la relecture (Codex : fil archive ou efface ; l'etat d'avant la marque est garde dans la marque,
-`prev`). Un import dans un `--home` neuf applique aussi tout.
+`prev` ; la session fantome d'une page deja relue revient avec l'ancien etat de la page). Une annulation commencee
+est terminee avant toute lecture, meme si le fichier revient. Un import dans un `--home` neuf applique aussi tout.
 
 | Ligne du rollout | Evenement AgentWatch |
 |---|---|

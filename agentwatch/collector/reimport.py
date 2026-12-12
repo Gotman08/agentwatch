@@ -368,7 +368,7 @@ def plan_codex(home: Any, cfg: dict[str, Any], session: str | None = None) -> di
         missing = [k for k in g["keys"] if k not in by_key and (not g["pending"] or RIO.existing(k) is None)]
         paths = [by_key[k] for k in g["keys"] if k in by_key] + extra.get(sid, [])
         if g["pending"]:
-            if missing and present:
+            if (missing and present) or ((state.get("reimport") or {}).get(sid) or {}).get("undo"):
                 kept.append({"sessions": [sid], "reason": "fichier source disparu pendant la relecture : relecture annulee",
                              "files": [os.path.basename(x) for x in missing][:5], "undo": True})
                 continue
@@ -522,7 +522,8 @@ def plan_claude(home: Any, cfg: dict[str, Any], session: str | None = None) -> d
         paths = [r["path"] for m in group for r in rows.get(m, [])]
         if busy:
             vanished = T._missing_files(index, [m for m in group if m in pending], projects)     # * absence constatee
-            if vanished:
+            undoing = any(((sessions.get(m) or {}).get("reimport") or {}).get("undo") for m in group)
+            if vanished or undoing:     # * annulation commencee : terminee meme si le fichier est revenu depuis
                 kept.append({"sessions": group, "reason": "transcript disparu pendant la relecture : relecture annulee",
                              "files": [os.path.basename(k) for k in vanished][:5], "undo": True})
                 continue

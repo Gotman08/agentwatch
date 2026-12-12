@@ -1496,6 +1496,8 @@ def _session_pass(store: EventStore, cfg: dict[str, Any], key: bytes, index: dic
     #   fichiers reportes a un passage suivant).
     sess = index["sessions"].setdefault(session_id, {})
     job = sess.get("reimport")
+    if isinstance(job, dict) and job.get("undo"):
+        return                    # * annulation de la relecture commencee, etape refusee : rien n'est relu avant sa fin
     if isinstance(job, dict) and not job.get("moved") and not _set_aside(
             store, index, session_id, out, root or os.path.abspath(str(claude_projects_dir(cfg)))):
         return                    # * anciens segments pas encore mis de cote : rien n'est relu (passage suivant)
@@ -1641,7 +1643,9 @@ def _forget_missing(store: EventStore | str, index: dict[str, Any], found: dict[
             gone.append(k)
         except OSError:
             pass
-    undo: set[str] = set()
+    # * annulation commencee (1re etape faite) : terminee meme si le fichier disparu est revenu depuis
+    undo: set[str] = {sid for sid, s in sessions.items() if isinstance(s, dict) and isinstance(s.get("reimport"), dict)
+                      and s["reimport"].get("undo")}
     for k in gone:
         e = index["files"][k]
         sid = str(e.get("session_id"))
