@@ -212,9 +212,17 @@ agentwatch reimport --client codex --session 019a0b05   # une partie seulement
   Claude Code ou Codex apres sa lecture) compte comme absent, meme s'il avait ete lu par une version precedente
   d'AgentWatch qui n'en gardait pas trace (le plan lit alors les sources des segments). Les groupes de reprises Claude
   Code sont relus ensemble.
-- Fichier efface APRES la marque (relecture interrompue, puis nettoyage du client) : la relecture est ANNULEE. Les
-  segments deja relus vont sous `<session>-<numero>-relecture` (jamais supprimes), les anciens segments et etats
-  reviennent, la session redevient ce qu'elle etait et elle est comptee comme gardee. Le collecteur le fait aussi.
+- Dossier source absent en entier (disque non monte, HOME, CODEX_HOME ou dossier configure errone, store copie depuis
+  une autre machine) : rien n'est relu et rien n'est garde, `reimport` le dit (`dossier des rollouts absent`,
+  `dossier des transcripts absent`) et les sessions restent annoncees comme a relire. Une fois le dossier revenu,
+  relancer `reimport`.
+- Fichier efface APRES la marque (relecture interrompue, puis nettoyage du client), ou rollout encore a relire devenu
+  illisible ici (Codex l'a compresse en `.jsonl.zst` et ni `compression.zstd` ni le paquet zstandard ne sont
+  disponibles) : la relecture est ANNULEE. Les segments deja relus vont sous `<session>-<numero>-relecture` (jamais
+  supprimes), les anciens segments et etats reviennent, la session redevient ce qu'elle etait et elle est comptee
+  comme gardee. Le collecteur le fait aussi. `reimport` relit l'etat juste avant de marquer les transcripts Claude
+  Code (apres la phase Codex, qui peut durer) : un transcript efface entre le plan et la marque garde son groupe tel
+  quel, jamais relu sans lui.
 - Interruption (Ctrl+C, arret, coupure de courant) a n'importe quelle etape : relancer `reimport`, ou le collecteur,
   reprend la ou elle s'est arretee. Le deplacement est fait une fois par session, dans son dossier fixe, et
   enregistre aussitot : les segments de la relecture ne sont jamais deplaces a leur tour, et un deplacement coupe se

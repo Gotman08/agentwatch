@@ -1290,9 +1290,9 @@ def cmd_reimport(args: argparse.Namespace) -> int:
             _out(f"{client} : {n} session(s) a relire, {sum(len(u['paths']) for u in units)} fichier(s)"
                  + (f", dont {groups} groupe(s) de reprises relu(s) ensemble" if groups else "")
                  + (f", dont {busy} relecture(s) a terminer" if busy else ""))
-            for k in plan["kept"]:
-                _out(f"  garde(e)s telle(s) quelle(s) ({k['reason']}) : " + ", ".join(k["sessions"])
-                     + (f" [{', '.join(k['files'])}]" if k["files"] else ""))
+            _kept_lines(plan["kept"])
+            for note in plan.get("notes") or ():
+                _out(f"  {note}")         # * dossier source absent : rien n'est relu, rien n'est garde
             if args.dry_run:
                 for u in units:
                     _out(f"  {', '.join(u['sessions'])} : {len(u['paths'])} fichier(s)"
@@ -1306,7 +1306,9 @@ def cmd_reimport(args: argparse.Namespace) -> int:
                     (RI.mark_codex if client == CLIENT_CODEX else RI.mark_claude)(home, plan)    # * gardees : comptees
                     for e in plan.get("errors", [])[:5]:
                         _err(f"  ! {e}")          # * annulation d'une relecture refusee : retentee au prochain passage
-            _out("aucune session a relire")
+            left = (_reader_notice(home, args.client, RI.counts_from_states(home, tuple(clients)))
+                    if any(plan.get("waiting") for plan in plans.values()) else None)
+            _out(f"reste : {left}" if left else "aucune session a relire")
             return 0
         failures = 0
         last = [0.0]
@@ -1339,6 +1341,7 @@ def cmd_reimport(args: argparse.Namespace) -> int:
         if CLIENT_CLAUDE_CODE in plans:
             plan = plans[CLIENT_CLAUDE_CODE]
             RI.mark_claude(home, plan)
+            _kept_lines(plan.get("late_kept") or ())     # * transcript efface pendant la phase Codex : groupe garde
             for e in plan.get("errors", [])[:5]:
                 _err(f"  ! {e}")
             failures += bool(plan.get("errors"))
@@ -1365,6 +1368,13 @@ def cmd_reimport(args: argparse.Namespace) -> int:
     left = _reader_notice(home, args.client, RI.counts_from_states(home, tuple(clients)))
     _out(f"reste : {left}" if left else "plus aucune session a relire")
     return 0 if not failures else 1
+
+
+def _kept_lines(kept: Any) -> None:
+    """Sessions gardees telles quelles par `reimport`, une ligne par groupe."""
+    for k in kept:
+        _out(f"  garde(e)s telle(s) quelle(s) ({k['reason']}) : " + ", ".join(k["sessions"])
+             + (f" [{', '.join(k['files'])}]" if k["files"] else ""))
 
 
 def _warn_zstd(out: dict[str, Any]) -> None:
