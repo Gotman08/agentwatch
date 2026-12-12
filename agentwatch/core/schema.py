@@ -85,16 +85,57 @@ EVENT_FIELDS: tuple[str, ...] = (
 )
 
 
+def dates_activity(phase: Any, meta: Any, usage: Any = None) -> bool:
+    """Le marqueur date-t-il une activite de la session (debut, fin, fenetre de jours, couloirs) ?
+    `meta` : `session_meta` d'un evenement ou meta d'un marqueur ; `usage` : celui de l'evenement (a defaut, `meta`).
+
+    # * Non pour les reglages de fil appliques par le client (Codex `thread_settings_applied`, marqueur `activity` de
+    #   sorte `settings`) : constate le 2026-12-11, 25 rollouts sur 251 finissent par une telle ligne ecrite plus d'une
+    #   heure apres leur derniere ligne reelle (jusqu'a 1 226 h ; 5 fils la meme minute du 2026-11-26), sans tour, appel
+    #   ni releve de tokens. Le marqueur reste dans la vue, a son heure (reglages, modele, export) ; il ne deplace
+    #   simplement ni le debut ni la fin. Dans un tour, d'autres evenements l'entourent : rien ne change.
+    # * Non plus pour le total d'un fil Codex (usage de portee `thread`) : un bilan du fichier, date de la derniere ligne
+    #   lue, pas une action. Un store construit avant ce correctif l'a date de la ligne de reglages tardive (fichier
+    #   inchange depuis : jamais relu) ; ailleurs, les evenements de cette derniere ligne datent deja la fin (ecart
+    #   mesure : 1 ms sur 11 sessions, l'heure de la ligne contre celle de l'action qu'elle rapporte).
+    """
+    if phase == PHASE_ACTIVITY:
+        return not (isinstance(meta, dict) and meta.get("kind") == "settings")
+    if phase == PHASE_USAGE:
+        u = usage if usage is not None else (meta.get("usage") if isinstance(meta, dict) else None)
+        return not (isinstance(u, dict) and u.get("scope") == "thread" and u.get("source") == "codex:rollout")
+    return True
+
+
 def new_event_id() -> str:
     """Identifiant aleatoire (32 hex). Pas d'import uuid pour limiter le cout de demarrage."""
     return os.urandom(16).hex()
 
 
+# * Texte des dernieres secondes formatees (strftime + gmtime : 9 us, l'essentiel du cout d'un horodatage). Borne.
+_SECOND_TEXT: dict[int, str] = {}
+
+
+def iso_ns(ns: int) -> str:
+    """Horodatage UTC ISO 8601 a la milliseconde (tronquee) d'une heure en nanosecondes, calcule en entiers.
+    # ! Jamais par ns / 1e9 : le flottant arrondi faisait ecrire la milliseconde precedente une fois sur deux
+    #   (constate : .736Z dans `sessions` pour .737Z dans le transcript)."""
+    secs, rem = divmod(int(ns), 1_000_000_000)
+    text = _SECOND_TEXT.get(secs)
+    if text is None:
+        if len(_SECOND_TEXT) >= 64:
+            _SECOND_TEXT.clear()
+        text = _SECOND_TEXT[secs] = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(secs))
+    return f"{text}.{rem // 1_000_000:03d}Z"
+
+
 def now_iso(t: float | None = None) -> str:
-    """Horodatage UTC ISO 8601 a la milliseconde."""
-    t = time.time() if t is None else t
-    frac = int((t - int(t)) * 1000)
-    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t)) + f".{frac:03d}Z"
+    """Horodatage UTC ISO 8601 a la milliseconde : maintenant, ou `t` en secondes (time.time()). Une heure connue en
+    nanosecondes passe par `iso_ns`. `t` est ramene a la microseconde la plus proche (la precision d'un flottant
+    aujourd'hui), puis formate en entiers : 1764000000.737 donne .737, jamais .736."""
+    if t is None:
+        return iso_ns(time.time_ns())
+    return iso_ns(round(t * 1_000_000) * 1000)
 
 
 def empty_event() -> dict[str, Any]:
@@ -103,8 +144,9 @@ def empty_event() -> dict[str, Any]:
     ev["schema_version"] = SCHEMA_VERSION
     ev["event_id"] = new_event_id()
     ev["source"] = SOURCE_HOOK
-    ev["received_time"] = now_iso()
-    ev["received_time_ns"] = time.time_ns()
+    ns = time.time_ns()                 # * une seule lecture de l'horloge : received_time et received_time_ns d'accord
+    ev["received_time"] = iso_ns(ns)
+    ev["received_time_ns"] = ns
     ev["params"] = {}
     ev["warnings"] = []
     ev["evidence"] = {}

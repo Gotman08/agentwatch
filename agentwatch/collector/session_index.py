@@ -16,6 +16,9 @@
 #   fichier coute, d'autant plus que l'antivirus examine les fichiers neufs). Simple cache, recalculable.
 # * Une copie du store (cp -r) ou un reimport ne change aucune heure d'evenement : la sante n'y voit aucune
 #   activite nouvelle, contrairement aux dates de modification des fichiers.
+# * Un evenement qui ne date aucune activite (`schema.dates_activity` : reglages de fil appliques apres coup, total
+#   d'un fil Codex) est compte et date son origine (sante de la collecte), mais ne deplace ni la premiere ni la
+#   derniere heure de la session : tri de `sessions`, `--latest`, fenetres `--days` et retention lisent ces heures.
 # ! Aucun contenu : des heures, des nombres et l'origine, rien d'autre.
 """
 
@@ -26,16 +29,26 @@ import os
 import time
 from typing import Any, Iterable
 
+from agentwatch import CLIENT_CODEX
 from agentwatch.collector.store import (ORIGIN_IMPORT, SEGMENTS_DIRNAME, SPOOL_DIRNAME, atomic_write_json,
                                         event_origin, longpath, spool_name_info)
+from agentwatch.core.schema import dates_activity
 
 INDEX_NAME = "_index.json"
-INDEX_VERSION = 1
+# * 2 : reglages de fil appliques apres coup et totaux de fil Codex ne datent plus la session (heures recalculees).
+INDEX_VERSION = 2
+# * {version anterieure: version courante} : entrees (index et cache) encore valables hors Codex tant que la version
+#   courante est celle-ci ; un nouveau changement de version les rejette toutes, sauf a mettre ce tableau a jour. 1 -> 2 :
+#   seul le lecteur des rollouts Codex ecrit les evenements que `dates_activity` ecarte (marqueur `settings`, total de
+#   fil `codex:rollout`), les heures d'une session Claude sont les memes. Sans cela, la premiere commande apres la mise a
+#   jour relisait aussi tous les segments Claude (564 Mo sur 977 dans un store reel : 56 s au lieu de 28). Toute
+#   ecriture est en version courante.
+_STILL_VALID_OUTSIDE_CODEX = {1: 2}
 # * Entrees d'index deja vues par CE processus (la console et son collecteur integre partagent un processus) : un index
 #   tout juste ecrit n'est pas relu sur disque. Sous Windows, l'antivirus examine chaque fichier neuf a sa premiere
 #   ouverture (13 a 37 ms mesures par index reecrit). Toujours controlees par la liste des segments du dossier.
 _KNOWN: dict[str, dict[str, Any]] = {}
-CACHE_DIRNAME, CACHE_NAME, CACHE_VERSION = "index", "sessions.json", 1
+CACHE_DIRNAME, CACHE_NAME, CACHE_VERSION = "index", "sessions.json", 2     # * 2 : comme INDEX_VERSION 2
 SETTLE_NS = 2_000_000_000
 MAX_AGE_NS = 600 * 1_000_000_000
 
@@ -52,24 +65,32 @@ def _min(a: int | None, b: int | None) -> int | None:
     return b if a is None else a if b is None else min(a, b)
 
 
-def add(summary: dict[str, Any], ns: Any, origin: str) -> None:
-    """Compte un evenement d'heure `ns` et d'origine `origin` (heure absente ou invalide : compte sans heure)."""
+def add(summary: dict[str, Any], ns: Any, origin: str, activity: bool = True) -> None:
+    """Compte un evenement d'heure `ns` et d'origine `origin` (heure absente ou invalide : compte sans heure).
+    `activity` False : l'heure date l'origine (sante de la collecte), pas la session."""
     summary["count"] += 1
     if not isinstance(ns, int) or isinstance(ns, bool) or ns <= 0:
         return
     if origin == ORIGIN_IMPORT:
         summary["import_last_ns"] = _max(summary["import_last_ns"], ns)
         return
-    summary["first_ns"] = _min(summary["first_ns"], ns)
-    summary["last_ns"] = _max(summary["last_ns"], ns)
+    if activity:
+        summary["first_ns"] = _min(summary["first_ns"], ns)
+        summary["last_ns"] = _max(summary["last_ns"], ns)
     summary["origins"][origin] = _max(summary["origins"].get(origin), ns)
+
+
+def add_event(summary: dict[str, Any], ev: dict[str, Any]) -> None:
+    """Compte un evenement (voir `add`) ; un evenement qui ne date aucune activite ne deplace pas les heures."""
+    add(summary, ev.get("received_time_ns"), event_origin(ev),
+        dates_activity(ev.get("phase"), ev.get("session_meta"), ev.get("usage")))
 
 
 def summarize(events: Iterable[Any]) -> dict[str, Any]:
     out = empty()
     for ev in events:
         if isinstance(ev, dict):
-            add(out, ev.get("received_time_ns"), event_origin(ev))
+            add_event(out, ev)
     return out
 
 
@@ -83,13 +104,21 @@ def merge(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------- index des segments
+def _version_ok(version: Any, current: int, client: str) -> bool:
+    """Entree ecrite en version `version` valable pour une session du client `client` (_STILL_VALID_OUTSIDE_CODEX) ?"""
+    if version == current:
+        return True
+    return client != CLIENT_CODEX and type(version) is int and _STILL_VALID_OUTSIDE_CODEX.get(version) == current
+
+
 def _load_index(seg_dir: str) -> dict[str, Any]:
     try:
         with open(longpath(os.path.join(seg_dir, INDEX_NAME)), "rb") as fh:
             obj = json.loads(fh.read())
     except (OSError, ValueError):
         return {}
-    segs = obj.get("segments") if isinstance(obj, dict) and obj.get("v") == INDEX_VERSION else None
+    client = os.path.basename(os.path.dirname(os.path.normpath(seg_dir)))   # * <home>/segments/<client>/<session>
+    segs = obj.get("segments") if isinstance(obj, dict) and _version_ok(obj.get("v"), INDEX_VERSION, client) else None
     return segs if isinstance(segs, dict) else {}
 
 
@@ -138,7 +167,7 @@ def _read_segment(path: str) -> dict[str, Any] | None:
                 except ValueError:
                     continue
                 if isinstance(ev, dict):
-                    add(out, ev.get("received_time_ns"), event_origin(ev))
+                    add_event(out, ev)
     except OSError:
         return None
     return out
@@ -210,7 +239,7 @@ def spool_summary(spool_dir: str) -> tuple[dict[str, Any], bool]:
         if ev is None:
             out["count"] += 1   # * illisible : laisse en place pour diagnostic, sans heure
             continue
-        add(out, ev.get("received_time_ns"), event_origin(ev))
+        add_event(out, ev)
     return out, complete
 
 
@@ -279,8 +308,13 @@ def _load_cache(path: str) -> dict[str, Any]:
             obj = json.loads(fh.read())
     except (OSError, ValueError):
         return {}
-    sessions = obj.get("sessions") if isinstance(obj, dict) and obj.get("v") == CACHE_VERSION else None
-    return sessions if isinstance(sessions, dict) else {}
+    sessions = obj.get("sessions") if isinstance(obj, dict) else None
+    if not isinstance(sessions, dict):
+        return {}
+    version = obj.get("v")
+    if version == CACHE_VERSION:
+        return sessions
+    return {k: v for k, v in sessions.items() if _version_ok(version, CACHE_VERSION, str(k).partition("/")[0])}
 
 
 def store_summaries(home: str, write: bool = True) -> dict[tuple[str, str], dict[str, Any]]:

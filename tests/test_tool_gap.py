@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from agentwatch.detectors.tool_gap import family_of, related_servers, target_of
+from agentwatch.detectors.tool_gap import family_of, mcp_host_tools, related_servers, target_of
 from agentwatch.reports.trends import pattern_key
 from agentwatch.selftest import Synth
 
@@ -32,6 +32,18 @@ class ToolGapUnitTests(unittest.TestCase):
         self.assertEqual([r["server"] for r in by_tools], ["romeo"], "outils submit_job/job_status : famille slurm")
         self.assertEqual(related_servers("container", "docker", servers), [])
         self.assertEqual([r["server"] for r in related_servers("github", "github", servers)], ["github"])
+
+
+    def test_generic_words_do_not_relate_a_server_by_its_name(self) -> None:
+        # * v1.2 : constate le 2026-12-11, `claude-code-remote` (send_message vers une autre session) rattache a `ssh pi4`.
+        self.assertEqual(related_servers("ssh", "pi4", {"claude-code-remote": {"send_message"}}), [])
+        self.assertEqual(related_servers("ssh", "pi4", {"drive": {"upload_file", "download_file"}}), [])
+        servers = {"remote-exec": {"remote_run"}}
+        self.assertEqual(related_servers("ssh", "pi4", servers), [], "outil sans parametre d'hote ni de commande observe")
+        tied = related_servers("ssh", "pi4", servers, {"remote-exec/remote_run"})
+        self.assertEqual([(r["server"], r["match"]) for r in tied], [("remote-exec", "keyword")])
+        self.assertEqual([r["match"] for r in related_servers("ssh", "romeo", {"romeo": set()})], ["target"])
+        self.assertEqual([r["match"] for r in related_servers("ssh", "pi4", {"ssh-gateway": {"exec"}})], ["keyword"])
 
 
 class ToolGapScenarioTests(unittest.TestCase):
@@ -84,6 +96,32 @@ class ToolGapScenarioTests(unittest.TestCase):
         s.bash("ssh b 'ls'", "x"); s.bash("ssh b 'ls'", "x")
         s.bash("python run.py", "x"); s.bash("python run.py", "x"); s.bash("python run.py", "x")
         self.assertEqual(s.findings(["tool_gap"]), [])
+
+
+    def test_remote_session_server_is_not_a_related_ssh_server(self) -> None:
+        s = Synth(self.home, session_id="e6")
+        s.session_start(); s.user_prompt()
+        s.mcp("claude-code-remote", "send_message", {"session_id": "abc", "message": "status ?"})
+        for i in range(14):
+            s.bash(f"ssh pi4 'systemctl status svc{i}'", "active", fail="Exit code 255: timeout" if i in (2, 5, 9) else None)
+        f = s.findings(["tool_gap"])
+        self.assertEqual(len(f), 1)
+        self.assertEqual(f[0].evidence["related_servers"], [])
+        self.assertEqual(f[0].proposal["tool_candidates"], [])
+        self.assertNotIn("claude-code-remote", f[0].title)
+        self.assertEqual(f[0].confidence, "medium", "14 commandes dont 3 echecs, aucun serveur lie")
+
+    def test_keyword_only_match_is_at_most_medium(self) -> None:
+        s = Synth(self.home, session_id="e7")
+        s.session_start(); s.user_prompt()
+        s.mcp("ssh-gateway", "exec", {"host": "other", "command": "uptime"})
+        for i in range(3):
+            s.bash(f"ssh pi4 'ls /srv/{i}'", "x")
+        f = s.findings(["tool_gap"])
+        self.assertEqual(len(f), 1)
+        self.assertEqual(f[0].proposal["tool_candidates"], ["ssh-gateway"])
+        self.assertEqual(f[0].confidence, "medium", "le nom ne cite pas l'hote vise : capacite non etablie")
+        self.assertEqual(mcp_host_tools(s.view().calls), {"ssh-gateway/exec"})
 
 
 if __name__ == "__main__":

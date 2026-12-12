@@ -91,7 +91,11 @@ def _newest_rollout_activity(paths: Iterable[str], state: dict[str, Any] | None 
     """Activite la plus recente des rollouts : date de modification, ou heure de la derniere ligne ecrite. Sous Windows,
     la date d'un rollout que Codex garde ouvert reste celle de sa creation (constate le 2026-09-19). Un rollout deja
     importe et inchange depuis (`state`, etat de l'import) donne sa derniere ligne lue sans rien relire : un `.jsonl.zst`
-    devrait sinon etre decompresse en entier."""
+    devrait sinon etre decompresse en entier.
+    # ! Rollout inchange depuis sa lecture (meme signature) : sa derniere ligne seule, lue jusqu'au bout. Sa date de
+    #   modification ne dit rien de Codex : un dossier copie ou restaure garde la date de la copie (constate le
+    #   2026-12-11 : 251 rollouts copies puis lus jusqu'au bout, annonces « collecte probablement cassee »). Un rollout
+    #   que Codex ecrit encore change de taille, donc de signature : il passe par la branche suivante."""
     from agentwatch.collector import rollout_io as RIO
     tracked = (state or {}).get("files") or {}
     best: float | None = None
@@ -105,12 +109,14 @@ def _newest_rollout_activity(paths: Iterable[str], state: dict[str, Any] | None 
         st = tracked.get(RIO.state_key(p)) or {}
         if st.get("sig") and list(st["sig"]) == sig:
             ns = st.get("last_ns")
-        elif RIO.is_compressed(p):
+            a = ns / 1e9 if ns else m
+            best = a if best is None else max(best, a)
+            continue
+        if RIO.is_compressed(p):
             born = RIO.compressed_at_ns(p)
             unread.append((born / 1e9 if born is not None else float("inf"), m, p))
             continue
-        else:
-            ns = RIO.last_line_ns(p)
+        ns = RIO.last_line_ns(p)
         a = max(m, ns / 1e9) if ns else m
         best = a if best is None else max(best, a)
     # * `.jsonl.zst` jamais lu : sa derniere ligne precede sa compression (date de creation du fichier). Du plus
@@ -190,8 +196,13 @@ def _fmt(ts: float) -> str:
 
 
 def _iso(ns: int | None) -> str | None:
+    from agentwatch.core.schema import iso_ns
+    return iso_ns(ns) if ns else None
+
+
+def _iso_s(ts: float | None) -> str | None:
     from agentwatch.core.schema import now_iso
-    return now_iso(ns / 1e9) if ns else None
+    return now_iso(ts) if ts else None
 
 
 # --------------------------------------------------------------------------- etat par client (contrat K1)
@@ -225,7 +236,7 @@ def _row(client: str, state: str, code: str, origins: dict[str, int], expected: 
     last_ns = max(origins.values(), default=None)
     return {"client": client, "state": state, "code": code, "last_event_ns": last_ns, "last_event_iso": _iso(last_ns),
             "source": _source(origins, expected), "detail_fr": detail, "fix_fr": fix,
-            "activity_iso": _iso(int(activity * 1e9)) if activity else None,
+            "activity_iso": _iso_s(activity),
             "origins": {o: _iso(ns) for o, ns in sorted(origins.items())}}
 
 
@@ -242,7 +253,18 @@ def _silent_detail(code: str, activity: float, origins: dict[str, int], where: s
         return f"activite dans {where} le {_fmt(activity)} mais aucun evenement dans le store"
     last = max(origins.values()) / 1e9
     return (f"activite dans {where} le {_fmt(activity)} mais dernier evenement le {_fmt(last)} "
-            f"({int((activity - last) / 60)} min sans evenement) : collecte probablement cassee")
+            f"({_gap(activity - last)} sans evenement) : collecte probablement cassee")
+
+
+def _gap(seconds: float) -> str:
+    """Duree lisible d'un silence : minutes jusqu'a 2 h, heures jusqu'a 2 jours, jours au-dela (« 15 j », pas
+    « 21882 min »)."""
+    minutes = int(seconds / 60)
+    if minutes < 120:
+        return f"{minutes} min"
+    if minutes < 48 * 60:
+        return f"{minutes // 60} h"
+    return f"{minutes // 1440} j"
 
 
 def _fix_start() -> str:
@@ -388,6 +410,36 @@ def _w(client: str, code: str, message: str) -> dict[str, Any]:
     return {"client": client, "code": code, "level": LEVEL_WARN, "message": message}
 
 
+def _foreign_path(p: Any) -> bool:
+    """Chemin ecrit par un autre systeme : lettre de lecteur ou partage Windows lu sous POSIX, chemin POSIX lu sous
+    Windows."""
+    if not isinstance(p, str) or not p:
+        return False
+    if os.name == "nt":
+        return p.startswith("/") and not p.startswith("//")
+    return p.startswith("\\\\") or (len(p) > 2 and p[0].isalpha() and p[0].isascii() and p[1] == ":" and p[2] in "\\/")
+
+
+def _dir_key(p: str) -> str:
+    return os.path.normcase(os.path.realpath(os.path.expanduser(p)))
+
+
+def installed_elsewhere(home: Path | str, meta: dict[str, Any]) -> str | None:
+    """Hooks installes sur une autre machine (store copie) : chemins d'un autre systeme, ou autre dossier de donnees
+    que `home`. Rien n'y est verifiable ici (interpreteur, point d'entree, fichier de reglages du client) : rend une
+    ligne d'information, sans correction a lancer. None : installation de cette machine pour ce dossier.
+    # * Seuls les chemins qu'ecrit `configure` lui-meme (dossier de donnees, point d'entree, reglages du client) disent le
+    #   systeme : l'interpreteur peut venir de --python."""
+    installed_home = meta.get("home") if isinstance(meta.get("home"), str) and meta.get("home") else None
+    if any(_foreign_path(meta.get(k)) for k in ("home", "hook_entry", "config_path")):
+        where = installed_home or meta.get("config_path")
+        return "hooks installes sur une autre machine" + (f" ({where})" if where else "") + " : non verifiables ici"
+    if installed_home and _dir_key(installed_home) != _dir_key(str(home)):
+        return (f"hooks installes pour un autre dossier de donnees ({installed_home}), sur une autre machine sans "
+                f"doute : non verifiables ici")
+    return None
+
+
 def _install_warnings(client: str, meta: dict[str, Any]) -> list[dict[str, Any]]:
     """Configuration des hooks d'un client installe depuis ce dossier de donnees."""
     from agentwatch.installer import claude_code as IC
@@ -439,7 +491,9 @@ def check_collection(home: Path | str, cfg: dict[str, Any], store: EventStore | 
     out: list[dict[str, Any]] = []
     for client in SUPPORTED_CLIENTS:
         meta = read_install_meta(home, client)
-        if meta:
+        # * Store copie d'une autre machine : sa configuration des hooks n'est pas verifiable ici, et `configure`
+        #   installerait des hooks sur CETTE machine pour un store qu'elle ne collecte pas. doctor le dit, sans alarme.
+        if meta and not installed_elsewhere(home, meta):
             out.extend(_install_warnings(client, meta))
         row = rows.get(client) or {}
         if row.get("code") in _WARN_CODES and (meta or row.get("origins")):

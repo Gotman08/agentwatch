@@ -26,7 +26,7 @@ from agentwatch.core.schema import SOURCE_IMPORT, now_iso
 TYPE_CHECKING = False
 if TYPE_CHECKING:
     from pathlib import Path
-    from typing import Any, Iterator
+    from typing import Any, Iterable, Iterator
 
 SPOOL_DIRNAME = "spool"
 SEGMENTS_DIRNAME = "segments"
@@ -102,8 +102,9 @@ def spool_name_info(name: str) -> tuple[int | None, str]:
     return int(head), (_TAG_ORIGINS.get(parts[3], ORIGIN_HOOKS) if len(parts) == 4 else ORIGIN_HOOKS)
 
 
-def atomic_write_bytes(path: str | os.PathLike[str], data: bytes, fsync: bool = True) -> None:
-    """Ecrit `data` dans `path` via un fichier temporaire + os.replace (atomique par volume).
+def atomic_write_bytes(path: str | os.PathLike[str], data: bytes | list[bytes], fsync: bool = True) -> None:
+    """Ecrit `data` dans `path` via un fichier temporaire + os.replace (atomique par volume). Une liste de morceaux est
+    ecrite morceau par morceau, sans les joindre en memoire.
 
     # * `fsync=False` : etat recalculable (curseurs d'import) ; l'atomicite reste, seule la durabilite immediate
     #   est abandonnee (un etat perdu fait relire des lignes, dedoublonnees par event_id)."""
@@ -114,7 +115,8 @@ def atomic_write_bytes(path: str | os.PathLike[str], data: bytes, fsync: bool = 
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
     try:
         with os.fdopen(fd, "wb") as fh:
-            fh.write(data)
+            for chunk in (data if isinstance(data, list) else (data,)):
+                fh.write(chunk)
             fh.flush()
             try:
                 if fsync:
@@ -145,6 +147,93 @@ def atomic_write_json(path: str | os.PathLike[str], obj: Any, fsync: bool = True
 
 _REDUCED = "event too large"
 MERGE_BIG_SEGMENT_BYTES = 8 * 1024 * 1024    # * segment deja gros : laisse tel quel par une fusion (cout borne)
+_MERGE_BUFFER = 1 << 20                       # * tampon d'ecriture du segment fusionne
+# * Fichier temporaire d'une fusion en cours : hors du motif `segment-*.jsonl`, aucun lecteur ne le voit. Celui d'une
+#   fusion interrompue net (processus tue, coupure) est retire par une fusion suivante de la session, une fois perime
+#   (une fusion en cours ecrit sans cesse : sa date reste recente).
+_MERGE_TMP_PREFIX, _MERGE_TMP_END = "segment-merge-", ".jsonl.tmp"
+_MERGE_TMP_STALE_S = 3600
+
+
+class _UnreadableSegment(Exception):
+    """Segment source illisible pendant une fusion : rien n'est fusionne."""
+
+
+class ReadFailure(str):
+    """Avertissement de `read_session_events` pour une lecture empechee (OSError : verrou d'un antivirus sous Windows,
+    droits, erreur d'entree-sortie) : meme texte qu'avant ; son type dit que la vue est incomplete pour une raison
+    peut-etre passagere, a ne pas garder (reports/derived_cache.py, index/session-rows.json). Une ligne JSON illisible
+    reste un avertissement ordinaire : elle le sera a chaque lecture."""
+    __slots__ = ()
+
+
+def read_failed(warnings: Iterable[Any]) -> bool:
+    """Une lecture de la session a-t-elle ete empechee (voir ReadFailure) ?"""
+    return any(isinstance(w, ReadFailure) for w in warnings)
+
+
+def _unlink_quiet(path_s: str) -> None:
+    try:
+        os.unlink(path_s)
+    except OSError:
+        pass
+
+
+def _merge_lines(seg_dir: str, names: list[str], times: dict[str, Any]) -> Iterator[bytes]:
+    """Lignes gardees par une fusion, dans l'ordre des segments `names` : JSON valide, objet, event_id pas encore vu.
+    Le resume d'index (`times`) est complete au passage. Une erreur de LECTURE leve _UnreadableSegment ; une erreur
+    d'ecriture du consommateur n'est jamais confondue avec elle (elle ne traverse pas le generateur)."""
+    from agentwatch.collector import session_index as SI
+    seen: set[Any] = set()
+    for n in names:
+        try:
+            with open(longpath(os.path.join(seg_dir, n)), "rb") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(ev, dict) or ev.get("event_id") in seen:
+                        continue
+                    seen.add(ev.get("event_id"))
+                    SI.add_event(times, ev)
+                    yield line
+        except OSError as exc:
+            raise _UnreadableSegment(n) from exc
+
+
+# * Lecture d'un segment par paquets de lignes decodes d'un seul json.loads : le decodeur de CPython ne partage les
+#   chaines des cles qu'au sein d'un appel. Une ligne par appel donnait a chaque evenement ses propres cles : 118 Mo de
+#   JSONL devenaient ~500 Mo d'objets (constate le 2026-12-11 sur une session Claude de 54 301 evenements ; ~300 Mo par
+#   paquets, memes evenements). Le texte joint est borne : une suite de grosses lignes n'est pas recopiee en bloc.
+_DECODE_LINES = 256
+_DECODE_CHARS = 1 << 20
+
+
+def _decode_lines(buf: list[tuple[int, str]], seg_name: str, events: list[Any], warnings: list[str]) -> None:
+    """Ajoute a `events` les evenements des lignes `buf` ([(numero, ligne non vide)]), comme un json.loads par ligne.
+
+    # ! Le paquet n'est accepte que s'il rend exactement un element par ligne. Sinon (ligne invalide, ou ligne corrompue
+    #   dont une virgule de premier niveau ferait deux evenements) il est relu ligne a ligne, avec les memes
+    #   avertissements qu'avant. Le saut de ligne du separateur est interdit dans une chaine JSON : une chaine restee
+    #   ouverte (ligne tronquee) ne peut pas deborder sur la ligne suivante.
+    """
+    if len(buf) > 1:
+        try:
+            items = json.loads("[" + ",\n".join(line for _, line in buf) + "]")
+        except (ValueError, RecursionError):
+            items = None
+        if isinstance(items, list) and len(items) == len(buf):
+            events.extend(items)
+            return
+    for lineno, line in buf:
+        try:
+            events.append(json.loads(line))
+        except ValueError:
+            warnings.append(f"{seg_name}:{lineno}: ligne JSON invalide ignoree")
 
 
 def _encoded(ev: dict[str, Any]) -> bytes:
@@ -167,6 +256,16 @@ def reduce_event(ev: dict[str, Any], limit: int) -> bytes | None:
         ev["session_meta"] = {"_dropped": _REDUCED}
     data = _encoded(ev)
     return data if len(data) <= limit else None
+
+
+def encode_import_event(ev: dict[str, Any], limit: int) -> tuple[bytes | None, bool]:
+    """(ligne JSONL de l'evenement importe, fin de ligne comprise, reduite au-dela de `limit` octets comme dans
+    `write_import_events` ; ou None s'il depasse encore la borne : ecarte), reduit ou non."""
+    data = _encoded(ev)
+    if not limit or len(data) <= limit:
+        return data + b"\n", False
+    data = reduce_event(ev, limit)
+    return (None, False) if data is None else (data + b"\n", True)
 
 
 def _read_dropped(path: str) -> int:
@@ -284,6 +383,25 @@ class EventStore:
         """Nombre d'incidents supprimes par la rotation du journal depuis sa creation."""
         return _read_dropped(os.path.join(self.diagnostics_s, DIAG_DROPPED_NAME))
 
+    def write_import_lines(self, client: str, session_id: str | None, lines: list[bytes], summary: dict[str, Any],
+                           suffix: str, dropped: int = 0) -> str | None:
+        """Lot de lignes deja encodees (`encode_import_event`) -> UN segment de la session, ecrit ligne a ligne (la
+        memoire d'un lot est celle de ses lignes, jamais doublee par leur jonction). `summary` : resume des heures des
+        evenements gardes (session_index.add) ; `dropped` : evenements ecartes du lot (un diagnostic, comme
+        `write_import_events`). Rend le chemin du segment, None s'il n'y a aucune ligne."""
+        from agentwatch.collector import session_index as SI
+        if dropped:
+            self.write_diagnostic("drop", {"client": client, "session_id": session_id, "reason": f"{_REDUCED} (import)",
+                                           "count": dropped})
+        if not lines:
+            return None
+        seg_dir = os.path.join(self.segments_s, client, session_key(session_id))
+        os.makedirs(longpath(seg_dir), exist_ok=True)
+        name = f"segment-{time.time_ns():020d}-{os.getpid()}{suffix}.jsonl"
+        atomic_write_bytes(os.path.join(seg_dir, name), lines)
+        SI.record_segment(seg_dir, name, sum(len(x) for x in lines), summary)
+        return os.path.join(seg_dir, name)
+
     def write_import_events(self, client: str, session_id: str | None, events: list[dict[str, Any]],
                             suffix: str) -> dict[str, Any]:
         """Lot d'evenements importes (rollouts, transcripts) -> UN segment de la session, dans les bornes du store.
@@ -332,48 +450,72 @@ class EventStore:
         # * Seuls les segments de moins de `big_bytes` sont fusionnes tant qu'il y en a au moins deux : une session
         #   suivie des heures ne reecrit pas tout son historique a chaque fusion. Sinon, tous.
         # * Ecriture atomique du segment fusionne, dedoublonne par event_id, puis suppression des anciens.
+        # * En flux : chaque ligne gardee est recopiee telle quelle dans un fichier temporaire du dossier (nom hors du
+        #   motif `segment-*.jsonl` : aucun lecteur ne le voit), renomme une fois complet et synchronise. Seuls les
+        #   event_id vus et le resume d'index restent en memoire. Constate le 2026-12-11 : garder toutes les lignes puis
+        #   leur copie jointe faisait de la fusion le pic de memoire du rattrapage (300 Mo pour un rollout Codex de
+        #   647 Mo importe en 41 tranches, 88 Mo pour sa lecture).
         """
         from agentwatch.collector import session_index as SI
         seg_dir = os.path.join(self.segments_s, client, session_key(session_id))
         try:
             with os.scandir(longpath(seg_dir)) as it:
-                sizes = {e.name: e.stat().st_size for e in it if e.name.startswith("segment-") and e.name.endswith(suffix + ".jsonl")}
+                entries = [e for e in it if e.name.startswith("segment-")]
+                sizes = {e.name: e.stat().st_size for e in entries if e.name.endswith(suffix + ".jsonl")}
+                leftovers = [e.name for e in entries if e.name.startswith(_MERGE_TMP_PREFIX) and e.name.endswith(_MERGE_TMP_END)
+                             and e.stat().st_mtime < time.time() - _MERGE_TMP_STALE_S]
         except OSError:
             return 0
+        for n in leftovers:          # * fusion interrompue net (processus tue, coupure) : temporaire jamais relu
+            _unlink_quiet(longpath(os.path.join(seg_dir, n)))
         if len(sizes) <= max_segments:
             return 0
         small = sorted(n for n, s in sizes.items() if s < big_bytes)
         names = small if len(small) >= 2 else sorted(sizes)
-        seen: set[str] = set()
-        lines: list[bytes] = []
         times = SI.empty()
-        for n in names:
-            try:
-                with open(longpath(os.path.join(seg_dir, n)), "rb") as fh:
-                    for line in fh:
-                        line = line.strip()
-                        if not line:
-                            continue
-                        try:
-                            ev = json.loads(line)
-                        except ValueError:
-                            continue
-                        if not isinstance(ev, dict) or ev.get("event_id") in seen:
-                            continue
-                        seen.add(ev.get("event_id"))
-                        lines.append(line)
-                        SI.add(times, ev.get("received_time_ns"), event_origin(ev))
-            except OSError:
-                return 0    # ? segment illisible : on ne fusionne pas plutot que de perdre des evenements
-        name = f"segment-{time.time_ns():020d}-{os.getpid()}{suffix}.jsonl"
-        data = b"\n".join(lines) + b"\n"
-        atomic_write_bytes(os.path.join(seg_dir, name), data)
+        tmp = longpath(os.path.join(seg_dir, f"{_MERGE_TMP_PREFIX}{os.getpid()}-{os.urandom(3).hex()}{suffix}{_MERGE_TMP_END}"))
+        # ! O_BINARY : sous Windows, un descripteur ouvert sans ce drapeau est en mode texte
+        #   et traduit 0x0A en 0x0D 0x0A, ce qui corromprait les segments JSONL.
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+        size = 0
+        try:
+            with os.fdopen(fd, "wb", buffering=_MERGE_BUFFER) as out:
+                for line in _merge_lines(seg_dir, names, times):
+                    out.write(line)
+                    out.write(b"\n")
+                    size += len(line) + 1
+                if not size:
+                    out.write(b"\n")        # * meme contenu qu'avant pour une fusion sans aucune ligne gardee
+                    size = 1
+                out.flush()
+                try:
+                    os.fsync(out.fileno())
+                except OSError:
+                    pass  # ? fsync indisponible sur certains volumes : on garde l'ecriture
+            name = f"segment-{time.time_ns():020d}-{os.getpid()}{suffix}.jsonl"
+            path_s = longpath(os.path.join(seg_dir, name))
+            # ? Sous Windows, un antivirus peut tenir le fichier tout juste ecrit quelques
+            #   millisecondes : os.replace echoue alors par PermissionError transitoire.
+            for attempt in range(6):
+                try:
+                    os.replace(tmp, path_s)
+                    break
+                except PermissionError:
+                    if attempt == 5:
+                        raise
+                    time.sleep(0.01 * (attempt + 1))
+        except _UnreadableSegment:
+            _unlink_quiet(tmp)
+            return 0        # ? segment illisible : on ne fusionne pas plutot que de perdre des evenements
+        except BaseException:
+            _unlink_quiet(tmp)
+            raise           # * erreur d'ecriture : propagee comme avant, les segments d'origine restent
         for n in names:
             try:
                 os.unlink(longpath(os.path.join(seg_dir, n)))
             except OSError:
                 pass
-        SI.record_segment(seg_dir, name, len(data), times)
+        SI.record_segment(seg_dir, name, size, times)
         return len(names)
 
     # ------------------------------------------------------------------ lecture (analyse)
@@ -392,24 +534,32 @@ class EventStore:
                     yield client_dir.name, sdir.name, sdir
 
     def read_session_events(self, client: str, skey: str) -> tuple[list[dict[str, Any]], list[str]]:
-        """Lit tous les evenements d'une session (segments puis spool). Retourne (events, warnings)."""
+        """Lit tous les evenements d'une session (segments puis spool). Retourne (events, warnings) ; une lecture
+        empechee (OSError) y est un avertissement `ReadFailure` (voir `read_failed`)."""
         events: list[dict[str, Any]] = []
         warnings: list[str] = []
         seg_dir = self.segments / client / skey
         if seg_dir.is_dir():
             for seg in sorted(seg_dir.glob("segment-*.jsonl")):
+                buf: list[tuple[int, str]] = []
+                chars = 0
+                failure: OSError | None = None
                 try:
                     with seg.open("r", encoding="utf-8") as fh:
                         for lineno, line in enumerate(fh, 1):
                             line = line.strip()
                             if not line:
                                 continue
-                            try:
-                                events.append(json.loads(line))
-                            except ValueError:
-                                warnings.append(f"{seg.name}:{lineno}: ligne JSON invalide ignoree")
+                            buf.append((lineno, line))
+                            chars += len(line)
+                            if len(buf) >= _DECODE_LINES or chars >= _DECODE_CHARS:
+                                _decode_lines(buf, seg.name, events, warnings)
+                                buf, chars = [], 0
                 except OSError as exc:
-                    warnings.append(f"{seg.name}: lecture impossible ({exc})")
+                    failure = exc
+                _decode_lines(buf, seg.name, events, warnings)     # * lignes lues avant une erreur : gardees
+                if failure is not None:
+                    warnings.append(ReadFailure(f"{seg.name}: lecture impossible ({failure})"))
         sdir = self.spool / client / skey
         if sdir.is_dir():
             for f in sorted(sdir.iterdir()):
@@ -417,7 +567,9 @@ class EventStore:
                     continue
                 try:
                     events.append(json.loads(f.read_text(encoding="utf-8")))
-                except (OSError, ValueError) as exc:
+                except OSError as exc:
+                    warnings.append(ReadFailure(f"{f.name}: evenement illisible ignore ({type(exc).__name__})"))
+                except ValueError as exc:
                     warnings.append(f"{f.name}: evenement illisible ignore ({type(exc).__name__})")
         return events, warnings
 
@@ -459,7 +611,7 @@ class EventStore:
             lines.append(json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
             kept.append(f)
             if isinstance(obj, dict):
-                SI.add(times, obj.get("received_time_ns"), event_origin(obj))
+                SI.add_event(times, obj)
         if not lines:
             return 0
         data = b"\n".join(lines) + b"\n"

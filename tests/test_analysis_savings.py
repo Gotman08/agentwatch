@@ -232,6 +232,51 @@ class PlanTests(_Case):
         with mock.patch("agentwatch.detectors.repeated_calls.analyse", return_value=groups):
             self.assertEqual(self.removed(_finding(self.keys, rule="G.repeated_calls")), ["c2"])
 
+    def test_polling_removes_only_what_the_remedy_removes(self) -> None:
+        # * Scenario de 01a08b74 (36e68cda, slow_polling sur get_deployment_status) : 12 appels, intervalles de 45 a
+        #   115 s, 3 reprises apres un nouveau deploiement (utiles), puis un 12e appel 16 h plus tard (nouvel episode).
+        #   Avant : les 11 reprises etaient retirees ; l'attente bloquante du signalement en garde 4 sur 12.
+        gaps = [62, 45, 62, 51, 61, 72, 100, 115, 72, 64, 58053]
+        times = [10.0]
+        for g in gaps:
+            times.append(times[-1] + g)
+        events: list[dict[str, Any]] = []
+        for i, t in enumerate(times):
+            events += _call(f"p{i}", s(t), s(t + 0.5), tool="mcp__sites__get_deployment_status", category=S.CAT_MCP,
+                            mcp_server="sites", mcp_tool="get_deployment_status", params={"id": "d1"})
+        v = self.view(*[[e] for e in events])
+        keys = [self.k[f"p{i}"].key for i in range(12)]
+        useful = {2, 7, 8}
+        reps = [{"round_trip": True, "value": "useful" if k in useful else "explained_no_gain", "phase": "done",
+                 "reason": "after_change" if k in useful else "possible_change"} for k in range(1, 12)]
+        group = {"call_keys": keys, "kind": "slow_polling", "repeats": reps,
+                 "cadence": {"recommended": {"cooldown_s": 30.0, "avoided": 0, "removed_indices": []},
+                             "blocking_wait": {"max_wait_s": 600.0, "calls": 4, "avoided": 8, "avoided_round_trips": 8}}}
+        f = _finding(keys, rule="G.repeated_calls", kind="slow_polling")
+        with mock.patch("agentwatch.detectors.repeated_calls.analyse", return_value={"groups": [group]}):
+            got = [c.call_id for c in SV.plan_finding(f, v, self.cfg).removed]
+            # * gardes : premier appel, reprises utiles, retour au delai maximal, fin d'episode, debut d'episode (16 h)
+            self.assertEqual(got, ["p1", "p3", "p4", "p5", "p6", "p9"])
+            # * plafond : jamais plus que les allers-retours evites par l'attente bloquante
+            capped = {**group, "cadence": {**group["cadence"], "blocking_wait": {**group["cadence"]["blocking_wait"],
+                                                                                  "avoided_round_trips": 2}}}
+            self.assertEqual([c.call_id for c in SV.polling_removed(capped, [self.k[f"p{i}"] for i in range(12)],
+                                                                    self.cfg)], ["p1", "p3"])
+        # * Cadence serree : les appels que la cadence simulee retire, moins les reprises utiles.
+        cad = {**group, "kind": "polling_cadence",
+               "cadence": {**group["cadence"], "recommended": {"cooldown_s": 120.0, "avoided": 4,
+                                                               "removed_indices": [1, 2, 3, 4]}}}
+        with mock.patch("agentwatch.detectors.repeated_calls.analyse", return_value={"groups": [cad]}):
+            got = [c.call_id for c in SV.plan_finding(_finding(keys, rule="G.repeated_calls", kind="polling_cadence"),
+                                                       v, self.cfg).removed]
+        self.assertEqual(got, ["p1", "p3", "p4"])
+        # * Attente relancee (936d2a48) : les deux attentes qui ont vu l'etat change restent dues.
+        wt = {"call_keys": keys[:4], "kind": "wait_timeout",
+              "repeats": [{"round_trip": True, "value": v_, "phase": ph} for v_, ph in
+                          (("useful", "done"), ("useful", "in_progress"), ("explained_no_gain", "in_progress"))],
+              "cadence": {"blocking_wait": {"max_wait_s": 600.0, "avoided_round_trips": 2}}}
+        self.assertEqual(SV.polling_removed(wt, [self.k[f"p{i}"] for i in range(4)], self.cfg), [])
+
     def test_estimate_never_raises(self) -> None:
         with mock.patch.object(SV, "plan_finding", side_effect=RuntimeError("boom")):
             est = SV.estimate_finding(_finding(self.keys), self.v, self.cfg)

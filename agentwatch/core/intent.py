@@ -45,6 +45,25 @@ READ_LIKE_OPS = {OP_READ, OP_SEARCH, OP_LIST, OP_VCS_READ, OP_MCP_READ, OP_READ_
 #   plafonnee (un serveur peut renvoyer un etat volatil ou avoir des effets non declares).
 _MCP_READ_VERBS = re.compile(r"(?i)(^|_)(get|list|read|search|find|status|show|info|quota|check|selfcheck|self_check|health|ping|"
                              r"version|whoami|query|describe|fetch|lookup|explore|diagnose|forecast|efficiency|output)(_|$)")
+_MCP_READ_WORDS = {"get", "list", "read", "search", "find", "status", "show", "info", "quota", "check", "selfcheck", "health",
+                   "ping", "version", "whoami", "query", "describe", "fetch", "lookup", "explore", "diagnose", "forecast",
+                   "efficiency", "output"}
+# ! Constate le 2026-12-11 : `sites.deploy_private_site_version`, `sites.save_site_version` (readOnlyHint false) et
+#   `publish_version` etaient des lectures a cause de leur `_version` final ; un second deploiement etait signale comme une
+#   lecture repetee. Un verbe qui modifie, place avant tout verbe de lecture, fait de l'outil une action.
+_MCP_WRITE_WORDS = {"deploy", "save", "update", "create", "delete", "submit", "run", "cancel", "set", "write", "remove", "send",
+                    "post", "put", "patch", "upload", "start", "stop", "launch", "install", "insert", "replace", "move",
+                    "rename", "edit", "modify", "apply", "push", "commit", "merge", "publish", "kill", "restart", "reset",
+                    "add", "clear", "execute", "exec", "approve", "reject", "archive", "trigger", "schedule", "assign",
+                    "invite", "revoke", "grant", "enable", "disable", "register", "toggle", "upsert", "purge", "prune",
+                    "spawn", "terminate", "abort", "restore"}
+# ! Constate le 2026-12-12 : romeo `mcp_update_check` (readOnlyHint true sur ses 79 fins Codex) et `mcp_update_status`
+#   devenaient des actions dans les sessions Claude Code (sans readOnlyHint) : `update` y est le nom d'une mise a jour,
+#   pas un verbe. Noms composes de lecture, en fin de nom : `update_check` ; `update_status` seulement apres un
+#   qualificatif (`mcp_update_status`), un `update_status` seul (verbe + objet) reste une action comme
+#   `update_job_status`.
+_MCP_READ_COMPOUNDS = {("update", "check"): False, ("update", "status"): True}     # * -> qualificatif exige
+_CAMEL_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 RUN_LIKE_OPS = {OP_RUN_TESTS, OP_BUILD, OP_RUN_SCRIPT}
 
 _READ_HEADS = {"cat", "type", "get-content", "gc", "less", "more", "nl", "head", "tail", "sed", "bat"}
@@ -995,6 +1014,32 @@ def _compound(parts: list[Intent]) -> Intent | None:
     return None
 
 
+def mcp_is_read(call: Call) -> bool:
+    """Outil MCP range parmi les lectures. readOnlyHint false (rollout Codex) : jamais. Sinon un verbe de lecture dans le nom
+    (`_MCP_READ_VERBS`), et, sans readOnlyHint, aucun verbe qui modifie avant le premier verbe de lecture du dernier segment
+    du nom : `deploy_private_site_version` est une action, `get_run_status` et `job_efficiency` des lectures. Sauf un nom
+    compose de lecture en fin de nom (`_MCP_READ_COMPOUNDS`) : `mcp_update_check` est une lecture.
+
+    # ? readOnlyHint true ne suffit pas : il dit l'absence d'effet, pas un etat relisible (REPL `js`, `wait_for_job`).
+    """
+    hint = call.evidence.get("read_only_hint")
+    if hint is False:
+        return False
+    tool = call.mcp_tool or ""
+    if not _MCP_READ_VERBS.search(tool):
+        return False
+    if hint is True:
+        return True
+    words = [w.lower() for w in re.split(r"[^A-Za-z0-9]+", _CAMEL_RE.sub(" ", tool.rsplit(".", 1)[-1])) if w]
+    for i, word in enumerate(words):
+        if word in _MCP_WRITE_WORDS:
+            needs_qualifier = _MCP_READ_COMPOUNDS.get(tuple(words[i:]))      # * nom compose de lecture en fin de nom ?
+            return needs_qualifier is not None and (i > 0 or not needs_qualifier)
+        if word in _MCP_READ_WORDS:
+            return True
+    return True
+
+
 def derive(call: Call) -> Intent:
     """Intention d'un appel. Les outils natifs sont exacts ; le shell est traduit par liste blanche."""
     cat = call.category
@@ -1016,7 +1061,7 @@ def derive(call: Call) -> Intent:
         op = OP_EDIT if cat == S.CAT_EDIT else OP_WRITE
         return Intent(op, path_key or call.target, {}, "tool", f"{op}:{path_key or call.target}:{call.params_key}")
     if cat == S.CAT_MCP:
-        op = OP_MCP_READ if _MCP_READ_VERBS.search(call.mcp_tool or "") else OP_MCP
+        op = OP_MCP_READ if mcp_is_read(call) else OP_MCP
         return Intent(op, call.target, dict(call.params), "tool", f"{op}:{call.tool_name}:{tkey}:{call.params_key}")
     if cat == S.CAT_AGENT:
         return Intent(OP_AGENT, call.params.get("subagent_type"), {}, "tool", f"{OP_AGENT}:{call.key}")
@@ -1044,6 +1089,39 @@ _EXIT_IN_SUMMARY_RE = re.compile(r"^\s*Exit code (\d+)\b")
 MAX_SOURCE_LOOKUPS = 200
 
 
+def source_read_order(src: Any) -> tuple[int, str, int]:
+    """Cle de tri des relectures de source (`evidence.source_end`) : par fichier, puis par offset croissant.
+
+    # * Les appels ne se ferment pas dans l'ordre du rollout (appels paralleles) : relus dans l'ordre des appels, un
+    #   rollout compresse etait redecompresse depuis l'octet 0 a chaque offset en arriere (le curseur n'avance que vers
+    #   l'avant). Constate le 2026-12-11 : 200 relectures dans un rollout de 647 Mo, 17 retours en arriere, 42 s au lieu
+    #   de 5 s. Les sources inutilisables (rendues vides par read_call_source) passent a la fin."""
+    if isinstance(src, dict) and src.get("file") and isinstance(src.get("offset"), int):
+        return 0, str(src["file"]), int(src["offset"])
+    return 1, "", 0
+
+
+def read_source_of(call: Call, cfg: dict[str, Any] | None, key: bytes | None, cache: dict[str, Any] | None = None,
+                   max_chars: int | None = None) -> tuple[str | None, bool]:
+    """Texte du resultat d'un appel relu dans sa source (`evidence.source_end`), selon le client : bloc tool_result du
+    transcript Claude Code (fil ou sous-agent), sinon element du rollout Codex. Rend `(texte, complet)`, ou
+    `(None, False)` sans jamais lever. `max_chars` None : borne par defaut de chaque lecteur.
+
+    # ! Constate le 2026-12-12 : seul `reinterpret_exit_status` choisissait le lecteur selon le client ; le detail des
+    #   erreurs (`stats._recover_from_source`) cherchait un rollout Codex pour tout appel, et les echecs Claude Code
+    #   dont la cause est au debut de la sortie restaient non classes (3cf06b60 : 3 causes relues sur 9).
+    """
+    src = call.evidence.get("source_end")
+    bound = {} if max_chars is None else {"max_chars": max_chars}
+    from agentwatch import CLIENT_CLAUDE_CODE
+    if call.client == CLIENT_CLAUDE_CODE:
+        from agentwatch.collector import transcripts as T
+        return T.read_call_source(cfg, src, call.session_id, call.project_dir or call.cwd, call.call_id, key, cache,
+                                  **bound)
+    from agentwatch.collector import rollouts as R
+    return R.read_call_source(cfg, src, key, cache, **bound)
+
+
 def reinterpret_exit_status(calls: list[Call], cfg: dict[str, Any] | None = None) -> None:
     """Un code de sortie non nul n'est pas toujours un echec (a l'analyse, sur les appels shell).
 
@@ -1054,13 +1132,16 @@ def reinterpret_exit_status(calls: list[Call], cfg: dict[str, Any] | None = None
     # ! Le resume d'erreur ne conserve que la FIN de la sortie : une vraie erreur affichee au debut n'y figure
     #   pas, et l'echec etait alors requalifie en succes a tort (12 fois sur 50 dans la session du 2026-09-20).
     #   Quand la source de l'appel est disponible, son debut est relu avant de requalifier quoi que ce soit.
+    # * Trois temps : candidats et relectures choisis dans l'ordre des appels (meme borne), sources relues dans l'ordre
+    #   du fichier (source_read_order), decisions appliquees dans l'ordre des appels. Meme resultat qu'appel par appel.
     """
     lookups = 0
     key = None
-    cache: dict[str, str | None] = {}
+    cache: dict[str, Any] = {}
     if cfg:
         from agentwatch.collector import rollouts as R
         key = R.source_key(cfg)
+    pending: list[tuple[Call, str, bool, bool]] = []      # * (appel, sens du code 1, sortie complete, source a relire)
     for c in calls:
         if c.category != S.CAT_SHELL or c.status != S.STATUS_ERROR:
             continue
@@ -1088,29 +1169,34 @@ def reinterpret_exit_status(calls: list[Call], cfg: dict[str, Any] | None = None
             #   avoir vu toute la sortie. A defaut, le cas reste indetermine : ni echec confirme, ni succes.
             full = c.error_summary or ""
             complete = len(full) < int(cfg.get("max_error_chars", 400)) if cfg else len(full) < 400
-            head: str | None = None
-            if key is not None and not complete and lookups < MAX_SOURCE_LOOKUPS:
-                from agentwatch.collector import rollouts as R
-                lookups += 1
-                head, complete = R.read_call_source(cfg, c.evidence.get("source_end"), key, cache)
-            # * Formes d'erreur reconnues seulement (`rg:`, bloc PowerShell, exception Python, `fatal:`...). Un simple
-            #   mot comme « Error » dans une ligne de code affichee par la recherche n'est pas une erreur : l'appel
-            #   #1567 de la session du 2026-09-20 l'a montre.
-            found = N.classify_error(head)["kind"] if head else "unclassified"
-            if found != "unclassified":
-                c.evidence["exit_status_meaning"] = (f"code 1 conserve comme echec : une erreur ({found}) figure au debut de la "
-                                                     "sortie, hors du resume (relue dans la source)")
-                c.evidence["status_basis"] = "error_found_in_source"
-                meaning = None
-            elif not complete:
-                c.status = S.STATUS_UNKNOWN
-                c.evidence["exit_status_meaning"] = (
-                    "indetermine : la sortie est tronquee et aucune erreur n'y est reconnue. " + meaning
-                    + ", mais l'absence d'erreur dans un extrait ne le demontre pas")
-                c.evidence["status_basis"] = "undetermined_truncated_output"
-                c.error_signature = None
-                meaning = None
-        if meaning:
+            reread = key is not None and not complete and lookups < MAX_SOURCE_LOOKUPS
+            lookups += 1 if reread else 0
+            pending.append((c, meaning, complete, reread))
+    sources: dict[int, tuple[str | None, bool]] = {}
+    for i in sorted((i for i, p in enumerate(pending) if p[3]),
+                    key=lambda i: source_read_order(pending[i][0].evidence.get("source_end"))):
+        # * Texte entier pour un transcript Claude Code (la sortie complete se juge en entier), debut borne d'un rollout.
+        sources[i] = read_source_of(pending[i][0], cfg, key, cache)
+    for i, (c, meaning, complete, reread) in enumerate(pending):
+        head: str | None = None
+        if reread:
+            head, complete = sources[i]
+        # * Formes d'erreur reconnues seulement (`rg:`, bloc PowerShell, exception Python, `fatal:`...). Un simple
+        #   mot comme « Error » dans une ligne de code affichee par la recherche n'est pas une erreur : l'appel
+        #   #1567 de la session du 2026-09-20 l'a montre.
+        found = N.classify_error(head)["kind"] if head else "unclassified"
+        if found != "unclassified":
+            c.evidence["exit_status_meaning"] = (f"code 1 conserve comme echec : une erreur ({found}) figure au debut de la "
+                                                 "sortie, hors du resume (relue dans la source)")
+            c.evidence["status_basis"] = "error_found_in_source"
+        elif not complete:
+            c.status = S.STATUS_UNKNOWN
+            c.evidence["exit_status_meaning"] = (
+                "indetermine : la sortie est tronquee et aucune erreur n'y est reconnue. " + meaning
+                + ", mais l'absence d'erreur dans un extrait ne le demontre pas")
+            c.evidence["status_basis"] = "undetermined_truncated_output"
+            c.error_signature = None
+        else:
             c.status = S.STATUS_SUCCESS
             c.evidence["exit_status_meaning"] = meaning
             c.evidence["status_basis"] = "reinterpreted_exit_code"

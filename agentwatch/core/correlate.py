@@ -182,7 +182,9 @@ class AgentInfo:
     resumes: int
     parent_call_key: str | None
     parent_call_seq: int | None
-    link_basis: str | None         # exact:tool_response.agentId | temporal_containment | ambiguous | None
+    # exact:tool_response.agentId | exact:collab_receivers | exact:workflow_run | exact:task_name | temporal_containment
+    # | ambiguous | None
+    link_basis: str | None
     model: str | None
     client_duration_ms: int | None
     usage: dict[str, Any] | None
@@ -303,6 +305,18 @@ def _iso_ns(text: Any) -> int | None:
     return int(dt.timestamp() * 1_000_000) * 1000
 
 
+def _time_text(ev: dict[str, Any], ns: int) -> str | None:
+    """Heure ISO d'un evenement, recalculee en entiers depuis `received_time_ns` (`ns`, 0 s'il n'est pas un entier) ;
+    le texte stocke seulement sans heure en nanosecondes.
+
+    # ! Constate le 2026-12-12 : la milliseconde n'etait corrigee que pour les evenements importes de nouveau. Un store
+    #   ecrit avant gardait des textes d'une milliseconde en avance une fois sur deux (ns / 1e9 en flottant : 696 des
+    #   1 436 evenements Codex d'un store migre), et un store mele montrait les deux. Rien n'est reecrit : ni les
+    #   evenements stockes, ni leurs identifiants, ni l'ordre (deja pris sur les nanosecondes).
+    """
+    return S.iso_ns(ns) if ns > 0 else ev.get("received_time")
+
+
 def _real_time(ev: dict[str, Any], origin: str) -> bool:
     """L'horodatage de reception est-il celui de l'activite ? Oui pour les hooks et les imports qui datent chaque ligne
     (rollout Codex, transcript Claude) ; non pour un import qui date du moment de l'import."""
@@ -354,6 +368,8 @@ def build_session(events: list[dict[str, Any]], cfg: dict[str, Any]) -> SessionV
     epochs: dict[str, int] = {}
     started: set[str] = set()
     agents: dict[str, None] = {}
+    first_ev: dict[str, Any] | None = None      # * evenements du debut et de la fin : leur heure en texte a la fin
+    last_ev: dict[str, Any] | None = None
 
     for ev in valid:
         phase: str = ev.get("phase") or S.PHASE_UNKNOWN
@@ -367,13 +383,14 @@ def build_session(events: list[dict[str, Any]], cfg: dict[str, Any]) -> SessionV
             view.client_version_seen = ev["client_version"]
         timed = _real_time(ev, origin)
         # * Un import date du moment de l'import ne deplace ni le debut ni la fin de la session. Les evenements lus dans
-        #   un rollout Codex ou un transcript Claude portent l'heure reelle de l'action ou de la ligne.
-        if timed:
+        #   un rollout Codex ou un transcript Claude portent l'heure reelle de l'action ou de la ligne. Des reglages de
+        #   fil appliques apres coup (`S.dates_activity`) ne datent aucune activite.
+        if timed and S.dates_activity(phase, ev.get("session_meta"), ev.get("usage")):
             first_ns, last_ns = view.first_ns, view.last_ns
             if first_ns is None or ns < first_ns:
-                view.first_ns, view.first_time = ns, ev.get("received_time")
+                view.first_ns, first_ev = ns, ev
             if last_ns is None or ns > last_ns:
-                view.last_ns, view.last_time = ns, ev.get("received_time")
+                view.last_ns, last_ev = ns, ev
         if ev.get("model") and not view.model:
             view.model = ev["model"]
         if ev.get("project_dir") and not view.project_dir:
@@ -407,7 +424,7 @@ def build_session(events: list[dict[str, Any]], cfg: dict[str, Any]) -> SessionV
                 meta.setdefault("turn_id", tid)
             if ev.get("client"):
                 meta.setdefault("client", ev["client"])
-        m_ns, m_time = ns, ev.get("received_time")
+        m_ns, m_time = ns, _time_text(ev, ns)
         if not timed:
             # * Import date du moment de l'import : l'heure de l'activite, si l'evenement la donne, place le marqueur.
             act = _iso_ns(ev.get("event_time"))
@@ -435,6 +452,9 @@ def build_session(events: list[dict[str, Any]], cfg: dict[str, Any]) -> SessionV
         elif phase == S.PHASE_UNKNOWN:
             counts["unmapped_events"] += 1
 
+    if first_ev is not None and last_ev is not None:
+        view.first_time = _time_text(first_ev, view.first_ns or 0)
+        view.last_time = _time_text(last_ev, view.last_ns or 0)
     calls = sorted(calls_by_key.values(), key=lambda c: (c.order_ns, c.seq))
     for i, c in enumerate(calls):
         c.seq = i
@@ -494,7 +514,8 @@ def _timing_unreliable(calls: list[Call], markers: list[Marker]) -> list[str]:
     span: dict[str, list[int]] = {}
     count: dict[str, int] = {}
     for agent, ns, is_call in ([(c.agent_key, c.order_ns, True) for c in calls]
-                               + [(m.agent_id or "main", m.ns, False) for m in markers if m.timed]):
+                               + [(m.agent_id or "main", m.ns, False) for m in markers
+                                  if m.timed and S.dates_activity(m.phase, m.meta)]):
         if not ns:
             continue
         s = span.setdefault(agent, [ns, ns])
@@ -519,6 +540,9 @@ def _agent_slots(view: SessionView) -> dict[str, dict[str, Any]]:
         if m.phase in (S.PHASE_SUBAGENT_START, S.PHASE_SUBAGENT_STOP) and aid_m:
             s = slot(str(aid_m))
             s["type"] = s["type"] or m.meta.get("agent_type")
+            run = _workflow_run(m.meta.get("agent_transcript_path"))
+            if run and not s.get("workflow_run_id"):
+                s["workflow_run_id"] = run
             if m.phase == S.PHASE_SUBAGENT_START:
                 for k in ("agent_nickname", "agent_path", "parent_thread_id", "depth"):
                     if s.get(k) is None and m.meta.get(k) is not None:
@@ -541,7 +565,8 @@ def _agent_slots(view: SessionView) -> dict[str, dict[str, Any]]:
             s["calls"].append(c)
     for m in view.markers:
         # * Autres marqueurs d'un agent observe (messages, releves par requete, tours) : son activite, pas un agent de plus.
-        if m.agent_id and m.timed and m.ns and m.phase not in (S.PHASE_SUBAGENT_START, S.PHASE_SUBAGENT_STOP):
+        if (m.agent_id and m.timed and m.ns and m.phase not in (S.PHASE_SUBAGENT_START, S.PHASE_SUBAGENT_STOP)
+                and S.dates_activity(m.phase, m.meta)):
             s = ids.get(str(m.agent_id))
             if s is not None:
                 s["activity"].append(m.ns)
@@ -555,10 +580,28 @@ def _agent_slots(view: SessionView) -> dict[str, dict[str, Any]]:
     return ids
 
 
-def _exact_spawners(spawners: list[Call]) -> dict[str, tuple[Call, str]]:
+def _workflow_run(path: Any) -> str | None:
+    """Execution de workflow d'un sous-agent Claude Code : dossier `subagents/workflows/<runId>/` de son transcript."""
+    parts = path.replace("\\", "/").split("/") if isinstance(path, str) else []
+    for i in range(1, len(parts) - 2):
+        if parts[i] == "workflows" and parts[i - 1] == "subagents" and parts[i + 1]:
+            return parts[i + 1]
+    return None
+
+
+def _exact_spawners(spawners: list[Call],
+                    slots: dict[str, dict[str, Any]] | None = None) -> dict[str, tuple[Call, str]]:
     """Agent -> (appel lanceur, base) quand le lien est ecrit : agentId de la reponse Agent (Claude Code) ou fils
-    destinataires de l'appel spawn_agent (element CollabAgentToolCall, Codex)."""
+    destinataires de l'appel spawn_agent (element CollabAgentToolCall, Codex) ; avec les faits par agent (`slots`),
+    execution de workflow (runId de la reponse Workflow = dossier du transcript du sous-agent, Claude Code) ou chemin
+    rendu par spawn_agent (`task_name` = `agent_path` du fil, Codex).
+
+    # ! Constate le 2026-12-11 : 304 des 305 sous-agents de 430e9532 (workflows) et tous les fils lances par
+    #   spawn_agent de 01a1577d et 01a0c67a restaient sans appel lanceur, ces deux liens ecrits n'etant pas lus.
+    """
     exact: dict[str, tuple[Call, str]] = {}
+    runs: dict[str, Call] = {}
+    paths: dict[str, list[Call]] = {}
     for c in spawners:
         aid = c.evidence.get("spawned_agent_id")
         if isinstance(aid, str) and aid:
@@ -567,6 +610,23 @@ def _exact_spawners(spawners: list[Call]) -> dict[str, tuple[Call, str]]:
         for rid in receivers if isinstance(receivers, list) else []:
             if isinstance(rid, str) and rid:
                 exact.setdefault(rid, (c, "exact:collab_receivers"))
+        run = c.evidence.get("workflow_run_id")
+        if isinstance(run, str) and run:
+            runs.setdefault(run, c)
+        path = c.evidence.get("spawned_agent_path")
+        if isinstance(path, str) and path:
+            paths.setdefault(path, []).append(c)
+    for aid, s in (slots or {}).items():
+        if aid in exact:
+            continue
+        if s.get("workflow_run_id") in runs:
+            exact[aid] = (runs[s["workflow_run_id"]], "exact:workflow_run")
+        elif s.get("agent_path") in paths:
+            # * Meme chemin relance plus tard : le dernier appel lance avant le debut de l'agent.
+            cands = sorted(paths[s["agent_path"]], key=lambda c: c.order_ns)
+            first = s.get("core_first_ns") or s.get("first_ns")
+            before = [c for c in cands if first and c.order_ns and c.order_ns <= first]
+            exact[aid] = ((before or cands)[-1 if before else 0], "exact:task_name")
     return exact
 
 
@@ -659,7 +719,9 @@ def _build_agents(view: SessionView) -> list[AgentInfo]:
                 thread_usage[aid_u] = u
     transcript_usage = _transcript_agent_totals(view)
     spawners = [c for c in view.calls if c.category == S.CAT_AGENT]
-    exact = _exact_spawners(spawners)
+    # * Appel Workflow (Claude Code) : lanceur des sous-agents de son execution, par lien exact seulement.
+    runs = [c for c in view.calls if c.category != S.CAT_AGENT and c.evidence.get("workflow_run_id")]
+    exact = _exact_spawners(spawners + runs, ids)
     linked = {id(c) for c, _ in exact.values()}
     free_spawners = [c for c in spawners if id(c) not in linked]
     infos: list[AgentInfo] = []
@@ -795,7 +857,7 @@ def _apply_tool_event(ev: dict[str, Any], phase: str, ns: int, agent: str, epoch
             call.warnings.append("duplicate start event")
             return
         call.has_start = True
-        call.start_ns, call.start_time = ns, ev.get("received_time")
+        call.start_ns, call.start_time = ns, _time_text(ev, ns)
         if src:
             call.evidence["source_start"] = src     # * ligne du rollout qui ouvre l'appel
         if isinstance((ev.get("evidence") or {}).get("source_identity"), dict):
@@ -807,7 +869,7 @@ def _apply_tool_event(ev: dict[str, Any], phase: str, ns: int, agent: str, epoch
             call.warnings.append("duplicate end event")
             return
         call.has_end = True
-        call.end_ns, call.end_time = ns, ev.get("received_time")
+        call.end_ns, call.end_time = ns, _time_text(ev, ns)
         call.status = ev.get("status") or S.STATUS_UNKNOWN
         call.exit_code = ev.get("exit_code")
         call.error_summary = ev.get("error_summary")
@@ -846,13 +908,17 @@ def _apply_tool_event(ev: dict[str, Any], phase: str, ns: int, agent: str, epoch
         if isinstance(ev.get("duration_ms"), int):
             call.duration_ms, call.duration_source = ev["duration_ms"], ev.get("duration_source") or "client"
         for k in ("result_count", "numLines", "totalLines", "stdout_chars", "stderr_chars", "status_basis", "exit_code_source", "error_hint",
+                  "payload_failed_state",
                   "spawned_agent_id", "spawned_agent_type", "spawned_agent_model", "spawned_agent_status",
                   "spawned_agent_duration_ms", "spawned_agent_tool_calls", "spawned_agent_tool_stats",
+                  "spawned_agent_path", "workflow_run_id",
                   "state_fp", "result_phase", "timed_out", "exec_call_id", "read_only_hint", "call_identity_basis",
                   "rollout_item", "item_status", "web_action", "extension_action", "result_tools", "image_chars",
                   "collab_receivers", "collab_sender", "collab_status",
                   "delivered_chars", "original_token_count", "image_parts", "text_chars",
-                  "error_trailer_lines_removed", "error_cause"):
+                  "error_trailer_lines_removed", "error_cause",
+                  # * exec Codex en echec sans action en echec (`rollouts._exec_failure_call`, docs/events.md)
+                  "exec_outcome", "exec_actions", "exec_script_chars"):
             if k in (ev.get("evidence") or {}):
                 call.evidence[k] = ev["evidence"][k]
         if src:

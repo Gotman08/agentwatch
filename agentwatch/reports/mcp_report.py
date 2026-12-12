@@ -147,7 +147,8 @@ def _compact(est: dict[str, Any] | None) -> dict[str, Any] | None:
 
 
 def _polling(view: SessionView, cfg: dict[str, Any]) -> dict[tuple[str, str], dict[str, Any]]:
-    """(serveur, outil) -> sondages vus par le detecteur G : groupes, appels, reprises qui ont coute un aller-retour."""
+    """(serveur, outil) -> sondages vus par le detecteur G : groupes, appels, reprises qui ont coute un aller-retour, et
+    reprises que retire le remede conseille (attente bloquante : `savings.polling_removed`)."""
     from agentwatch.detectors.repeated_calls import analyse
     by_key = {c.key: c for c in view.calls}
     out: dict[tuple[str, str], dict[str, Any]] = {}
@@ -159,8 +160,10 @@ def _polling(view: SessionView, cfg: dict[str, Any]) -> dict[tuple[str, str], di
         row["groups"] += 1
         row["calls"] += g["calls"]
         row["round_trips"] += g["round_trips"]
-        row["removed"] += [by_key[g["call_keys"][i + 1]] for i, r in enumerate(g["repeats"])
-                           if r.get("round_trip") and g["call_keys"][i + 1] in by_key]
+        calls = [by_key.get(k) for k in g["call_keys"]]
+        if all(c is not None for c in calls):
+            # * Conseil cote serveur : attente bloquante (ou tache asynchrone), quel que soit le remede du signalement.
+            row["removed"] += SV.polling_removed(g, calls, cfg, remedy="wait")
     return out
 
 
@@ -208,7 +211,7 @@ def _tool_row(view: SessionView, cfg: dict[str, Any], st: dict[str, Any], key: t
     cap = st["warn_tokens"]
     savings = {
         "polling": (SV.estimate_calls(view, polling["removed"], "remove", cfg,
-                                      basis="reprises de sondage qui ont coute un aller-retour du modele (detecteur G)")
+                                      basis="reprises de sondage retirees par une attente bloquante (detecteur G)")
                     if polling and polling["removed"] else None),
         "errors": (SV.estimate_calls(view, validation, "remove", cfg, basis="appels refuses par la validation, evites par "
                                      "un schema et des valeurs par defaut plus clairs") if validation else None),
@@ -349,7 +352,8 @@ def _merge_tool(acc: dict[str, Any], row: dict[str, Any]) -> None:
 
 
 _SAVING_BASIS = {
-    "polling": "reprises de sondage retirees (detecteur G : celles qui ont coute un aller-retour du modele)",
+    "polling": ("reprises de sondage retirees par une attente bloquante (detecteur G : sans apport, hors premier appel "
+                "de chaque episode et hors retours de l'attente)"),
     "errors": "appels refuses par la validation retires (un schema clair les fait reussir du premier coup)",
     "large_outputs": "sorties ramenees au seuil d'alerte (appels gardes)",
     "pagination": "pages demandees en une fois (reponses du modele apres la premiere evitees)",
@@ -378,44 +382,82 @@ def _publish_tool(acc: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+# * Mode des definitions d'un serveur dans une session : `full` (definitions completes), `deferred` (noms d'outils
+#   seulement) ou `instructions` (aucun outil charge : ses seules instructions). Une session `instructions` ne decide
+#   pas si le serveur est differe ; comme une session `deferred`, seul le retrait du serveur l'allegerait.
+_LIGHT_MODES = ("deferred", "instructions")
+
+
+def _definition_mode(d: dict[str, Any]) -> str:
+    if not as_count(d.get("tools_loaded")):
+        return "instructions"
+    return "deferred" if d.get("deferred") else "full"
+
+
+def _snapshot(d: dict[str, Any]) -> tuple[int, int, int]:
+    """(tokens estimes, outils charges, octets) d'UNE session : jamais trois valeurs prises a des sessions differentes."""
+    return as_count(d.get("tokens_est")), as_count(d.get("tools_loaded")), as_count(d.get("bytes"))
+
+
+def _typical(snaps: list[tuple[int, int, int]]) -> dict[str, int]:
+    """Session mediane par poids des definitions (mediane basse : une session observee, pas une moyenne)."""
+    tokens, tools, nbytes = sorted(snaps)[(len(snaps) - 1) // 2] if snaps else (0, 0, 0)
+    return {"tools_loaded": tools, "bytes": nbytes, "tokens_est": tokens}
+
+
 def _merge_definitions(acc: dict[str, Any], row: dict[str, Any]) -> None:
     d = row.get("definitions") if isinstance(row.get("definitions"), dict) else {}
     used = [str(t) for t in row["tools_used"]] if isinstance(row.get("tools_used"), list) else []
     key = _session_key(row.get("session_key"))
     acc["sessions"].add(key)
-    if not d.get("deferred"):
-        acc["not_deferred"].add(key)
+    mode = _definition_mode(d)
+    acc["modes"][mode].add(key)
+    acc["snapshots"][mode].append(_snapshot(d))
     if row.get("loaded_never_called"):
         acc["never_called"].add(key)
         acc["unused_added"] += as_count(d.get("tokens_added_est"))
         acc["unused_reread"] += as_count(d.get("tokens_reread_est"))
+        part = acc["unused"]["deferred" if mode in _LIGHT_MODES else "full"]
+        part["sessions"].add(key)
+        part["added"] += as_count(d.get("tokens_added_est"))
+        part["reread"] += as_count(d.get("tokens_reread_est"))
+        part["snapshots"].append(_snapshot(d))
     else:
         loaded = as_count(d.get("tools_loaded"))
         share = max(0.0, 1 - len(used) / loaded) if loaded else 0.0
         acc["idle_added"] += share * as_count(d.get("tokens_added_est"))
         acc["idle_reread"] += share * as_count(d.get("tokens_reread_est"))
     acc["tools_used"] |= set(used)
-    for k in ("tools_loaded", "bytes", "tokens_est"):
-        acc[k] = max(acc[k], as_count(d.get(k)))
     for k in ("tokens_added_est", "tokens_reread_est"):
         acc[k] += as_count(d.get(k))
 
 
 def _new_def_acc() -> dict[str, Any]:
-    return {"sessions": set(), "never_called": set(), "not_deferred": set(), "tools_used": set(), "tools_loaded": 0,
-            "bytes": 0, "tokens_est": 0,
+    return {"sessions": set(), "never_called": set(), "tools_used": set(),
+            "modes": {m: set() for m in ("full", *_LIGHT_MODES)}, "snapshots": {m: [] for m in ("full", *_LIGHT_MODES)},
+            "unused": {m: {"sessions": set(), "added": 0, "reread": 0, "snapshots": []} for m in ("full", "deferred")},
             "tokens_added_est": 0, "tokens_reread_est": 0, "unused_added": 0, "unused_reread": 0,
             "idle_added": 0.0, "idle_reread": 0.0}
 
 
 def _publish_definitions(acc: dict[str, Any]) -> dict[str, Any]:
+    # * Outils et poids d'UNE session (mediane), parmi celles ou le serveur a des outils charges : des maxima pris a des
+    #   sessions differentes melangeaient 108 outils complets d'une session et le poids d'une autre.
+    snaps = acc["snapshots"]["full"] + acc["snapshots"]["deferred"] or acc["snapshots"]["instructions"]
+    unused = {m: {"sessions": len(p["sessions"]), **_typical(p["snapshots"]), "tokens_added_est": p["added"],
+                  "tokens_reread_est": p["reread"]} if p["sessions"] else None
+              for m, p in acc["unused"].items()}
     return {"sessions_loaded": len(acc["sessions"]), "sessions_never_called": len(acc["never_called"]),
-            "tools_loaded": acc["tools_loaded"], "tools_used": sorted(acc["tools_used"]), "bytes": acc["bytes"],
-            "tokens_est": acc["tokens_est"], "tokens_added_est": acc["tokens_added_est"],
-            "tokens_reread_est": acc["tokens_reread_est"],
-            # * Differe dans toutes les sessions ou il est charge : seuls les noms de ses outils sont dans le contexte.
-            "deferred": bool(acc["sessions"]) and not acc["not_deferred"], "estimate": True,
-            "method": "octets des definitions / 4 (estimation) ; outils charges : maximum observe d'une session a l'autre"}
+            **_typical(snaps), "tools_used": sorted(acc["tools_used"]),
+            "tokens_added_est": acc["tokens_added_est"], "tokens_reread_est": acc["tokens_reread_est"],
+            # * Differe dans toutes les sessions ou il a des outils charges : seuls leurs noms sont dans le contexte. Une
+            #   session ou il n'a que ses instructions (aucun outil) ne compte pas.
+            "deferred": bool(acc["modes"]["deferred"]) and not acc["modes"]["full"],
+            "sessions_by_mode": {m: len(v) for m, v in acc["modes"].items()},
+            # * Sessions sans appel, par mode : deja differe ou instructions seules (le retirer), complet (le differer).
+            "never_called_by_mode": unused, "estimate": True,
+            "method": ("octets des definitions / 4 (estimation) ; outils charges et poids : session mediane (par poids) "
+                       "parmi celles ou le serveur a des outils charges")}
 
 
 def _servers(tools: list[dict[str, Any]], defs: dict[str, dict[str, Any]],
@@ -508,7 +550,9 @@ def _tool_advice(t: dict[str, Any], st: dict[str, Any]) -> list[dict[str, Any]]:
                         f"({p.get('groups', 0)} groupe(s), {p.get('calls', 0)} appels). Cote serveur : une attente bloquante "
                         "(rend la main au changement d'etat, avec delai maximal) ou un outil de tache asynchrone (lancer, "
                         "puis attendre la fin en un seul appel)."),
-            {"polling": p, "p95_ms": dur["p95_ms"]}, sv.get("polling"), "aucune reprise retirable mesuree")
+            {"polling": p, "p95_ms": dur["p95_ms"]}, sv.get("polling"),
+            "aucune reprise retirable mesuree : chaque reprise a vu l'etat changer, suit une modification ou une consigne, "
+            "ou est un retour de l'attente bloquante")
     elif dur["count"] >= st["slow_min_calls"] and (dur["p95_ms"] or 0) >= st["slow_p95_ms"]:
         add("slow_calls", (f"{name} est lent : p95 {_ms(dur['p95_ms'])} (mediane {_ms(dur['median_ms'])}) sur {dur['count']} "
                            "appels mesures ; l'agent attend pendant ce temps. Cote serveur : un outil de tache asynchrone "
@@ -562,24 +606,33 @@ def _server_advice(server: dict[str, Any], acc: dict[str, Any], st: dict[str, An
     out = []
     loaded, never = d["sessions_loaded"], d["sessions_never_called"]
     if never and (server["calls"] == 0 or never * 2 >= loaded):
-        if d.get("deferred"):
-            # * Deja charge a la demande : conseiller de le differer ne ferait rien gagner ; restent ses noms d'outils
-            #   et ses instructions, que seul son retrait enleve.
-            text = (f"{name} est charge dans {loaded} session(s) et n'est jamais appele dans {never} d'entre elles "
-                    f"({d['tools_loaded']} outils deja differes, ~{d['tokens_est']} tokens de noms d'outils et "
-                    "d'instructions, estimation) : le retirer de la configuration (ou le deconnecter) dans les projets "
-                    "qui ne s'en servent pas.")
-        else:
-            text = (f"{name} est charge dans {loaded} session(s) et n'est jamais appele dans {never} d'entre elles "
-                    f"({d['tools_loaded']} outils, ~{d['tokens_est']} tokens de definitions, estimation) : le differer "
-                    "(chargement a la demande, recherche d'outils) ou le retirer de la configuration des projets qui ne "
-                    "s'en servent pas.")
-        out.append({"server": name, "tool": None, "kind": "unused_server", "text_fr": text,
-                    "evidence": {"sessions_loaded": loaded, "sessions_never_called": never, "calls": server["calls"],
-                                 "tools_loaded": d["tools_loaded"], "tokens_est": d["tokens_est"],
-                                 "deferred": bool(d.get("deferred"))},
-                    "savings": _definition_estimate(acc["unused_added"], acc["unused_reread"],
-                                                    f"definitions retirees des {never} session(s) sans appel")})
+        # * Un conseil par mode des sessions sans appel : differer ne gagne rien la ou le serveur l'est deja (ou n'a que
+        #   ses instructions) ; seul son retrait y enleve noms d'outils et instructions.
+        split = d.get("never_called_by_mode") or {}
+        for mode in ("full", "deferred"):
+            part = split.get(mode)
+            if not part:
+                continue
+            head = (f"{name} est charge dans {loaded} session(s) et n'est jamais appele dans {never} d'entre elles ; dans "
+                    f"{part['sessions']} de ces sessions, ")
+            if mode == "deferred":
+                text = head + (f"il est deja differe ou n'a que ses instructions ({part['tools_loaded']} outils deja differes, "
+                               f"~{part['tokens_est']} tokens de noms d'outils et d'instructions par session, mediane, "
+                               "estimation) : le retirer de la configuration (ou le deconnecter) dans les projets qui ne "
+                               "s'en servent pas.")
+            else:
+                text = head + (f"ses definitions sont chargees en entier ({part['tools_loaded']} outils, "
+                               f"~{part['tokens_est']} tokens de definitions par session, mediane, estimation) : le "
+                               "differer (chargement a la demande, recherche d'outils) ou le retirer de la configuration "
+                               "des projets qui ne s'en servent pas.")
+            out.append({"server": name, "tool": None, "kind": "unused_server", "text_fr": text,
+                        "evidence": {"sessions_loaded": loaded, "sessions_never_called": never, "calls": server["calls"],
+                                     "sessions": part["sessions"], "tools_loaded": part["tools_loaded"],
+                                     "tokens_est": part["tokens_est"], "deferred": mode == "deferred"},
+                        "savings": _definition_estimate(part["tokens_added_est"], part["tokens_reread_est"],
+                                                        f"definitions retirees des {part['sessions']} session(s) sans appel "
+                                                        + ("ou il est deja differe ou reduit a ses instructions"
+                                                           if mode == "deferred" else "ou il est charge en entier"))})
     used = len(d["tools_used"])
     if (server["calls"] and not d.get("deferred") and d["tools_loaded"] >= 2 and d["tokens_est"] >= st["heavy_definition_tokens"]
             and used / d["tools_loaded"] <= st["max_used_share"]):
@@ -614,25 +667,37 @@ def mcp_section(view: SessionView, cfg: dict[str, Any] | None = None) -> dict[st
     return {"measured": bool(rows), "rows": rows, **merge_mcp_stats(rows, cfg)}
 
 
+def mcp_part(view: SessionView, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Ce que `agentwatch mcp` garde d'une session : client, premiere et derniere heure, lignes `mcp_session_stats`.
+    Objet JSON simple, garde par session (reports/derived_cache.py)."""
+    return {"client": view.client, "first_time": view.first_time, "last_time": view.last_time,
+            "rows": mcp_session_stats(view, cfg)}
+
+
 def mcp_rollup(views: Iterable[SessionView], cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     """Serveurs MCP sur plusieurs sessions (`agentwatch mcp`) : lignes de chaque session fusionnees. Les vues sont lues
     une a une (un generateur suffit) ; seules leurs lignes sont gardees."""
+    return mcp_rollup_parts((mcp_part(v, cfg) for v in views), cfg)
+
+
+def mcp_rollup_parts(parts: Iterable[dict[str, Any]], cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Comme `mcp_rollup`, a partir des parties `mcp_part` de chaque session (relues sans recharger les sessions)."""
     rows: list[dict[str, Any]] = []
     sessions = with_mcp = 0
     clients: Counter[str] = Counter()
     first = last = None
-    for v in views:
+    for p in parts:
         sessions += 1
-        part = mcp_session_stats(v, cfg)
+        part = p["rows"]
         if not part:
             continue
         with_mcp += 1
-        clients[v.client] += 1
+        clients[p["client"]] += 1
         rows += part
-        if v.first_time and (first is None or v.first_time < first):
-            first = v.first_time
-        if v.last_time and (last is None or v.last_time > last):
-            last = v.last_time
+        if p["first_time"] and (first is None or p["first_time"] < first):
+            first = p["first_time"]
+        if p["last_time"] and (last is None or p["last_time"] > last):
+            last = p["last_time"]
     merged = merge_mcp_stats(rows, cfg)
     return {"sessions_read": sessions, "sessions_with_mcp": with_mcp, "clients": dict(clients),
             "first_time": first, "last_time": last, **merged}

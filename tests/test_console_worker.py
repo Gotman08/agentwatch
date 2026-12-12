@@ -4,13 +4,14 @@ from __future__ import annotations
 import contextlib
 import importlib
 import json
+import sqlite3
 import threading
 import time
 import unittest
 from unittest.mock import patch
 
 from agentwatch.console import worker as W
-from agentwatch.console.storage import request_reanalysis as storage_request, unpack
+from agentwatch.console.storage import drop_sessions, request_reanalysis as storage_request, unpack
 from agentwatch.reports.feedback import set_feedback
 from tests.test_console import Fixture
 
@@ -45,6 +46,8 @@ def analysis_api(**functions):
             report.pop(name, None)
         for finding in report.get("findings") or []:
             finding.pop("savings", None)
+        if isinstance(report.get("finding_cost_union"), dict):
+            report["finding_cost_union"]["savings_estimate"] = None
         return report
 
     with contextlib.ExitStack() as stack:
@@ -57,7 +60,7 @@ def analysis_api(**functions):
 MODULE_OF = {"token_breakdown": A1["tokens"], "session_timing": A1["timing"], "lane_intervals": A1["timing"],
              "agent_tree": A1["agent_tree"], "draft": A1["proposals"],
              "mcp_session_stats": A1["mcp"], "merge_mcp_stats": A1["mcp"], "session_shapes": A1["proposals"],
-             "mine_patterns": A1["proposals"], "estimate_finding": A1["savings"]}
+             "mine_patterns": A1["proposals"], "estimate_finding": A1["savings"], "estimate_union": A1["savings"]}
 
 
 class WorkerFixture(Fixture):
@@ -292,7 +295,16 @@ class FailureTests(WorkerFixture):
     def test_run_loop_survives_errors_and_stops(self):
         stop = threading.Event()
         calls = []
-        with patch.object(self.worker, "step", side_effect=[RuntimeError("x"), 1, 0, 0, 0, 0, 0, 0, 0, 0]):
+        errors = []
+        steps = iter([RuntimeError("x"), 1, 0, 0, 0, 0, 0, 0, 0, 0])
+
+        def step(max_size=None):
+            errors.append(self.worker.snapshot()["last_error"])
+            item = next(steps, 0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+        with patch.object(self.worker, "step", side_effect=step):
             thread = threading.Thread(target=self.worker.run, args=(stop, lambda: calls.append(1)))
             thread.start()
             time.sleep(0.8)
@@ -300,7 +312,54 @@ class FailureTests(WorkerFixture):
             thread.join(5)
         self.assertFalse(thread.is_alive())
         self.assertTrue(calls)
-        self.assertIn("RuntimeError", self.worker.snapshot()["last_error"])
+        self.assertEqual(errors[:2], [None, "RuntimeError: x"])
+
+    def test_loop_error_is_past_after_the_next_successful_step(self):
+        # * Cas reel (store complet, rattrapage) : « database is locked » restait la derniere erreur de l'analyse
+        #   (`failed` a 0) bien apres la reprise, comme une panne en cours.
+        stop = threading.Event()
+        snapshots = []
+        steps = iter([sqlite3.OperationalError("database is locked"), 0, 1])
+
+        def step(max_size=None):
+            snapshots.append(self.worker.snapshot())
+            item = next(steps, None)
+            if item is None:
+                stop.set()
+                return 0
+            if isinstance(item, Exception):
+                raise item
+            return item
+        with patch.object(self.worker, "step", side_effect=step):
+            self.worker.run(stop)
+        during, after = snapshots[1], snapshots[2]
+        self.assertEqual(during["last_error"], "OperationalError: database is locked")
+        self.assertIsNotNone(during["last_error_ns"])
+        self.assertEqual((after["last_error"], after["last_error_ns"], after["failed"]), (None, None, 0))
+        self.assertEqual(after["past_error"]["error"], "OperationalError: database is locked")
+        self.assertEqual(after["past_error"]["at_ns"], during["last_error_ns"])
+
+    def test_session_error_stays_until_that_session_is_analysed_or_gone(self):
+        self.put(session_id="other")
+        while self.reader.step()["read"]:
+            pass
+        other = next(r["id"] for r in self.rows("SELECT id FROM sessions") if r["id"] != self.sid)
+        self.fail()
+        self.assertEqual(self.worker.snapshot()["last_error"], f"{self.sid} : RuntimeError: boom")
+        # * Une autre session analysee ne resout pas l'echec de celle-ci, toujours en attente.
+        self.assertTrue(self.worker.analyse(other))
+        self.worker.due()
+        self.assertEqual(self.worker.snapshot()["last_error"], f"{self.sid} : RuntimeError: boom")
+        self.assertTrue(self.worker.analyse(self.sid))
+        status = self.worker.snapshot()
+        self.assertEqual((status["last_error"], status["failed"]), (None, 1))
+        self.assertEqual(status["past_error"]["error"], f"{self.sid} : RuntimeError: boom")
+        # * Session en echec retiree du store (prune) : son erreur n'est plus en cours.
+        self.fail()
+        with self.db.connect() as conn:
+            drop_sessions(conn, [self.sid])
+        self.worker.due()
+        self.assertIsNone(self.worker.snapshot()["last_error"])
 
 
 class SmallLaneTests(WorkerFixture):
@@ -432,6 +491,10 @@ class StoredResultTests(WorkerFixture):
         def estimate(finding, view):
             seen.append((finding.finding_id, view.client))
             return {"kind": "estimate", "uncached_low": 300, "uncached_high": 5000}
+
+        def union(view, findings, cfg):
+            seen.append(("union", len(findings)))
+            return {"kind": "estimate", "uncached_low": 300, "uncached_high": 4000}
         with analysis_api(
                 token_breakdown=lambda view: {"measured": True, "totals": {
                     "uncached_input": 800, "cached_input": 100, "cache_write": 5, "output": 60, "total": 965,
@@ -442,7 +505,7 @@ class StoredResultTests(WorkerFixture):
                 mcp_session_stats=lambda view: [{"server": "example", "tool": "lookup", "calls": 4},
                                                 {"server": "example", "tool": "*definitions*", "calls": 0}],
                 session_shapes=lambda view: {"client": view.client, "ngrams": [["lookup"]]},
-                estimate_finding=estimate):
+                estimate_finding=estimate, estimate_union=union):
             self.sync()
         s = self.session()
         # * total_tokens = non cache + lu en cache + sortie, quelle que soit la source (pas le `total` A1).
@@ -459,9 +522,9 @@ class StoredResultTests(WorkerFixture):
         self.assertEqual(json.loads(self.rows("SELECT data FROM shapes")[0]["data"])["client"], "codex")
         self.assertEqual(self.rows("SELECT savings_low,savings_high FROM findings"),
                          [{"savings_low": 300, "savings_high": 5000}])
-        self.assertEqual(len(seen), 1)
-        # * Somme plafonnee par les tokens non caches + sortie de la session (800 + 60).
-        self.assertEqual((s["savings_low"], s["savings_high"]), (300, 860))
+        self.assertEqual(seen[1:], [("union", 1)])
+        # * Potentiel = gain de l'union des signalements actifs (comme le rapport), jamais une somme plafonnee.
+        self.assertEqual((s["savings_low"], s["savings_high"]), (300, 4000))
         report = unpack(self.rows("SELECT report FROM sessions")[0]["report"])
         self.assertEqual(report["timing"], {"span_ms": 9000})
         self.assertEqual(report["findings"][0]["savings"]["uncached_high"], 5000)
@@ -479,7 +542,9 @@ class StoredResultTests(WorkerFixture):
 
     def test_false_positives_do_not_count_in_the_session_potential(self):
         self.mcp_session()
-        api = dict(estimate_finding=lambda f, v: {"kind": "estimate", "uncached_low": 10, "uncached_high": 20})
+        api = dict(estimate_finding=lambda f, v: {"kind": "estimate", "uncached_low": 10, "uncached_high": 20},
+                   estimate_union=lambda v, fs, cfg: {"kind": "estimate", "uncached_low": 10 if fs else None,
+                                                     "uncached_high": 20 if fs else None})
         with analysis_api(**api):
             self.sync()
         self.assertEqual(self.session()["savings_high"], 20)
@@ -492,6 +557,60 @@ class StoredResultTests(WorkerFixture):
         self.assertEqual((self.session()["savings_low"], self.session()["savings_high"]), (None, None))
         data = json.loads(self.rows("SELECT data FROM findings")[0]["data"])
         self.assertEqual(data["feedback"]["mark"], "false-positive")
+
+    def test_session_potential_is_the_union_not_the_sum_of_findings(self):
+        # * Scenario de 01a11551 : signalements de 0 a 2 829, 0 a 2 433 et 178 tokens sur des appels communs ; la console
+        #   publiait leur somme (178 a 5 440), `agentwatch report` l'union (178 a 3 158).
+        found = [{"id": "a", "false_positive": False, "savings_low": 0, "savings_high": 2829},
+                 {"id": "b", "false_positive": False, "savings_low": 0, "savings_high": 2433},
+                 {"id": "c", "false_positive": False, "savings_low": 178, "savings_high": 178},
+                 {"id": "d", "false_positive": True, "savings_low": 50, "savings_high": 90}]
+        report = {"finding_cost_union": {"savings_estimate": {"uncached_low": 178, "uncached_high": 3158}}}
+        self.assertEqual(W.union_savings(report, [], found, None, {}), (178, 3158))
+        # * Rapport sans union : recalculee sur les seuls signalements actifs (faux positifs exclus).
+        class F:  # noqa: N801 - signalement minimal
+            def __init__(self, fid):
+                self.finding_id = fid
+        got = []
+
+        def union(view, findings, cfg):
+            got.append(sorted(f.finding_id for f in findings))
+            return {"uncached_low": 178, "uncached_high": 3158}
+        with patch.object(W, "optional", lambda module, name: union if name == "estimate_union" else None):
+            self.assertEqual(W.union_savings({}, [F(x) for x in "abcd"], found, None, {}), (178, 3158))
+        self.assertEqual(got, [["a", "b", "c"]])
+
+    def test_published_potential_matches_the_report_union(self):
+        # * Deux signalements sur les memes appels, chiffres par de vrais releves par requete (C1) et parts par appel
+        #   (C2) : leur somme compterait deux fois chaque appel et chaque reponse ; le potentiel publie est l'union du
+        #   rapport, analyse reelle de bout en bout (seuls les signalements sont fixes).
+        # ! Sans releves, l'union et les signalements valaient None : le test comparait None a None et aurait accepte
+        #   l'ancienne somme plafonnee.
+        from tests.test_analysis_savings import T0, _finding, _session
+        shift = self.ns - T0
+        for ev in _session():
+            ev["received_time_ns"] += shift
+            ev["received_time"] = W.S.iso_ns(ev["received_time_ns"])
+            self.store.write_event(ev)
+
+        def overlapping(view, cfg):
+            keys = sorted(c.key for c in view.calls)
+            return [_finding(keys), _finding(keys, rule="B.error_loops")]
+        with patch.object(W, "run_detectors", overlapping):
+            self.sync()
+        s = self.session()
+        report = unpack(self.rows("SELECT report FROM sessions")[0]["report"])
+        union = report["finding_cost_union"]["savings_estimate"]
+        found = self.rows("SELECT savings_low,savings_high FROM findings")
+        self.assertEqual(len(found), 2)
+        self.assertTrue(all(f["savings_low"] is not None and f["savings_high"] is not None for f in found), found)
+        self.assertIsNotNone(s["savings_low"])
+        self.assertIsNotNone(s["savings_high"])
+        self.assertEqual((s["savings_low"], s["savings_high"]), (union["uncached_low"], union["uncached_high"]))
+        self.assertLess(s["savings_low"], sum(f["savings_low"] for f in found))
+        self.assertLess(s["savings_high"], sum(f["savings_high"] for f in found))
+        self.assertIn("chaque appel et chaque reponse du modele comptes une fois",
+                      report["console_scope"]["savings_note"])
 
     def test_huge_session_analysis_is_bounded_by_the_event_limit(self):
         marker = dict(call_id=None, tool_name=None, tool_category=None, mcp_server=None, mcp_tool=None)
@@ -515,6 +634,26 @@ class StoredResultTests(WorkerFixture):
         calls = [e["call_id"] for e in events if e.get("phase") == "start"]
         self.assertEqual((len(calls), calls[-1], calls[0]), (98, "c119", "c22"))
         self.assertEqual((s["start_ms"], s["requests"]), (self.ns // 10 ** 6, 1))
+
+    def test_bounded_analysis_counts_every_call_and_error_of_the_session(self):
+        # * Cas reel (430e9532) : la console affichait 11 835 appels / 308 erreurs et 15 appels ouverts fantomes au
+        #   lieu de 13 266 / 343 / 3 (analyse complete).
+        for i in range(60):
+            self.put(call_id=f"c{i}", received_time_ns=self.ns + i * S)
+            self.put(call_id=f"c{i}", phase="end", status="error" if i % 10 == 0 else "success",
+                     received_time_ns=self.ns + i * S + S // 2)
+        self.worker.settings["event_limit"] = 100
+        self.sync()
+        s = self.session()
+        self.assertEqual((s["calls"], s["errors"]), (60, 6))
+        report = unpack(self.rows("SELECT report FROM sessions")[0]["report"])
+        scope = report["console_scope"]
+        self.assertTrue(scope["truncated"])
+        self.assertEqual(scope["calls_outside_window"], {"calls": 10, "errors": 1, "open": 0, "events": 20})
+        self.assertIn("partial", json.loads(s["sections"])["lanes"])
+        # * Fenetre : 50 appels entiers, aucun appel ouvert fantome dans les intervalles du Gantt.
+        statuses = [r["status"] for r in self.rows("SELECT status FROM calls")]
+        self.assertEqual((len(statuses), statuses.count("open")), (50, 0))
 
     def test_total_tokens_has_one_definition_for_every_source(self):
         view = object()

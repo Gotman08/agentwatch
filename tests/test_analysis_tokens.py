@@ -195,7 +195,8 @@ class ClaudeBreakdownTests(_Case):
         fam = {f["family"]: f for f in self.tb["by_family"]}
         self.assertEqual((fam["Read"]["tokens_added"], fam["Read"]["tokens_reread"]), (2900, 4000))
         self.assertEqual((fam["mcp:linear/get_issue"]["tokens_added"], fam["mcp:linear/get_issue"]["tokens_reread"]), (800, 1600))
-        self.assertEqual(fam["Read"]["allocated"], {"uncached_input": 2900, "output": 200, "known_for": 2})
+        self.assertEqual(fam["Read"]["allocated"], {"uncached_input": 2900, "output": 200, "known_for": 2,
+                                                     "uncached_input_known_for": 2, "output_known_for": 2})
         self.assertEqual((fam["Agent"]["calls"], fam["Agent"]["measured_calls"]), (1, 0))
         d = fam["definitions"]
         self.assertTrue(d["estimate"])
@@ -363,6 +364,133 @@ class FallbackTests(unittest.TestCase):
         self.assertFalse(tb["measured"])
         self.assertEqual((tb["totals"]["total"], tb["totals"]["cost_usd_est"], tb["cache"]["hit_ratio"]), (0, None, None))
         json.dumps(tb)
+
+
+class CacheRebuildTests(unittest.TestCase):
+    """Reconstructions du cache : Codex (aucune ecriture rapportee) et repartition 5 min / 1 h de Claude."""
+
+    def test_codex_cache_miss_after_a_pause_is_a_rebuild(self) -> None:
+        # * Scenario de la session 01a08b74 (gpt-6-astra) : apres 15,5 h de pause, deux requetes de ~154 000 tokens
+        #   sans aucune lecture en cache ; Codex ecrit `cache_write_input_tokens` a 0 sur chaque reponse.
+        cx, m, src = CLIENT_CODEX, "gpt-6-astra", "codex:rollout"
+        h = 3600 * SEC
+        events = [_ev(S.PHASE_SESSION_START, T0, client=cx, session_meta={"model": m}),
+                  _resp(None, 0, T0 + SEC, 150000, 0, 0, 500, m, source=src, client=cx),
+                  _resp(None, 1, T0 + 60 * SEC, 154036, 153600, 0, 500, m, source=src, client=cx),
+                  _resp(None, 2, T0 + 60 * SEC + int(15.5 * h), 154194, 0, 0, 500, m, source=src, client=cx),
+                  _resp(None, 3, T0 + 60 * SEC + int(16.2 * h), 154445, 0, 0, 500, m, source=src, client=cx),
+                  _resp(None, 4, T0 + 60 * SEC + int(16.3 * h), 155000, 154000, 0, 500, m, source=src, client=cx),
+                  # * compaction : premiere requete d'une nouvelle fenetre, jamais une reconstruction
+                  _resp(None, 5, T0 + 60 * SEC + int(16.4 * h), 30000, 0, 0, 500, m, source=src, client=cx, window=1),
+                  # * entree sous le prefixe minimal mis en cache : rien a relire, pas une reconstruction
+                  _resp("k", 0, T0 + 2 * SEC, 800, 0, 0, 10, m, source=src, client=cx),
+                  _resp("k", 1, T0 + 3 * SEC, 900, 0, 0, 10, m, source=src, client=cx)]
+        cache = TK.token_breakdown(build_session(events, {}))["cache"]
+        self.assertEqual((cache["rebuilds_total"], cache["rebuilds_by_kind"]), (2, {"read_drop": 2}))
+        by_index = {r["index"]: r for r in cache["rebuilds"]}
+        self.assertEqual(set(by_index), {2, 3})
+        self.assertEqual((by_index[2]["cache_write_tokens"], by_index[2]["previous_input_tokens"]), (154036, 154036))
+        self.assertEqual(by_index[3]["cache_write_tokens"], 154194)
+        self.assertEqual(by_index[2]["kind"], "read_drop")
+        # * prefixe renvoye hors cache x (tarif d'entree 10 - tarif de lecture 1) par million
+        self.assertAlmostEqual(by_index[2]["extra_cost_usd_est"], 154036 * 9 / 1e6, places=6)
+        self.assertEqual(by_index[2]["extra_cost_usd_low"], by_index[2]["extra_cost_usd_high"])
+        self.assertAlmostEqual(cache["rebuild_extra_cost_usd_est"], (154036 + 154194) * 9 / 1e6, places=6)
+        self.assertEqual(cache["rebuild_write_tokens"], 154036 + 154194)
+
+    def test_codex_old_rollout_without_cache_write_field(self) -> None:
+        # * Rollouts plus anciens : champ d'ecriture absent (None) ; meme regle de chute de lecture.
+        cx, m, src = CLIENT_CODEX, "gpt-6.1-sol", "codex:rollout"
+        events = [_resp(None, 0, T0 + SEC, 40000, 0, None, 10, m, source=src, client=cx),
+                  _resp(None, 1, T0 + 2 * SEC, 41000, 39000, None, 10, m, source=src, client=cx),
+                  _resp(None, 2, T0 + 9000 * SEC, 42000, 10000, None, 10, m, source=src, client=cx)]
+        cache = TK.token_breakdown(build_session(events, {}))["cache"]
+        self.assertEqual(cache["rebuilds_total"], 1)
+        self.assertEqual(cache["rebuilds"][0]["cache_write_tokens"], 41000 - 10000)
+
+    def test_claude_rebuild_uses_the_1h_write_rate_when_the_split_is_known(self) -> None:
+        # * Scenario de la session 3cf06b60 : le fil principal ecrit dans le cache d'une heure ; la reconstruction de
+        #   193 587 tokens coute 193 587 x (8 - 0,2) / 1e6 (opus-5-5), pas le tarif 5 min (0,929218 avant correction).
+        m = "claude-opus-5-5"
+        events = [_ev(S.PHASE_SESSION_START, T0, session_meta={"model": m}),
+                  _resp(None, 0, T0 + SEC, 50000, 0, 50000, 100, m, cache_write_5m=0, cache_write_1h=50000),
+                  _resp(None, 1, T0 + 20000 * SEC, 244899, 51312, 193587, 100, m, cache_write_5m=0, cache_write_1h=193587),
+                  # * sous-agent sans repartition connue : fourchette tarif court - tarif long
+                  _resp("a1", 0, T0 + 2 * SEC, 9000, 0, 9000, 10, "claude-haiku-4-5"),
+                  _resp("a1", 1, T0 + 9000 * SEC, 48000, 8000, 40000, 10, "claude-haiku-4-5")]
+        tb = TK.token_breakdown(build_session(events, {}))
+        cache = tb["cache"]
+        rows = {r["agent_id"]: r for r in cache["rebuilds"]}
+        self.assertEqual(rows["main"]["kind"], "write")
+        self.assertAlmostEqual(rows["main"]["extra_cost_usd_est"], 1.509979, places=6)
+        self.assertEqual(rows["main"]["extra_cost_usd_low"], rows["main"]["extra_cost_usd_high"])
+        self.assertAlmostEqual(rows["a1"]["extra_cost_usd_low"], 40000 * (1.25 - 0.10) / 1e6, places=6)
+        self.assertAlmostEqual(rows["a1"]["extra_cost_usd_high"], 40000 * (2 - 0.10) / 1e6, places=6)
+        self.assertAlmostEqual(rows["a1"]["extra_cost_usd_est"], 40000 * (1.625 - 0.10) / 1e6, places=6)
+        self.assertAlmostEqual(cache["rebuild_extra_cost_usd_low"], 1.509979 + 0.046, places=6)
+        self.assertAlmostEqual(cache["rebuild_extra_cost_usd_high"], 1.509979 + 0.076, places=6)
+        # * La section des couts prise au meme tarif d'une heure : cout exact (bas = haut) pour le fil principal.
+        main = next(r for r in tb["by_agent"] if r["agent_id"] == "main")
+        self.assertEqual(main["cost_usd_low"], main["cost_usd_high"])
+
+    def test_compaction_request_takes_no_window_slot(self) -> None:
+        # * Scenario des sessions 3cf06b60 et 064311fe : les demandes de compaction (model_call de Claude Code, ni rang
+        #   ni fenetre) etaient classees avant la requete 0 dans la fenetre 0 ; l'ecriture initiale du cache de la
+        #   requete 0 (52 924 sur 104 236) devenait une reconstruction de 0,41 $, pause 0 s.
+        m = "claude-opus-5-5"
+
+        def model_call(rid: str, ns: int, inp: int, cached: int, write: int) -> dict[str, Any]:
+            return _ev(S.PHASE_USAGE, ns, model=m, hook_event_name="transcript_model_call_usage",
+                       usage={"scope": "response", "source": SRC, "thread_id": "s1", "agent_id": None,
+                              "format": "claude_message", "index": None, "response_id": rid, "window": None,
+                              "model_call_source": "compact", "compaction": True, "input_tokens": inp,
+                              "cached_input_tokens": cached, "cache_write_input_tokens": write, "output_tokens": 9000,
+                              "reasoning_output_tokens": 0, "cache_write_5m": write, "cache_write_1h": 0})
+
+        events = [_ev(S.PHASE_SESSION_START, T0, session_meta={"model": m}),
+                  _resp(None, 0, T0 + SEC, 104236, 0, 52924, 100, m, cache_write_5m=52924, cache_write_1h=0),
+                  _resp(None, 1, T0 + 5 * SEC, 106000, 104000, 2000, 100, m, cache_write_5m=2000, cache_write_1h=0),
+                  # * demande de compaction : grosse ecriture, juste avant une vraie reconstruction apres une pause
+                  model_call("req_c1", T0 + 3000 * SEC, 120000, 1000, 119000),
+                  _resp(None, 2, T0 + 3010 * SEC, 110000, 4000, 106000, 100, m, cache_write_5m=106000, cache_write_1h=0)]
+        tb = TK.token_breakdown(build_session(events, {}))
+        cache = tb["cache"]
+        # * Seule la requete 2 reconstruit ; sa pause se mesure depuis la requete 1, pas depuis la compaction.
+        self.assertEqual([(r["index"], r["window"]) for r in cache["rebuilds"]], [(2, 0)])
+        self.assertEqual(cache["rebuilds"][0]["idle_gap_ms"], 3005_000)
+        # * La compaction compte toujours dans le taux de lecture, les requetes, les totaux et les couts.
+        self.assertEqual(cache["requests"], 4)
+        self.assertAlmostEqual(cache["hit_ratio"], (104000 + 1000 + 4000) / (104236 + 106000 + 120000 + 110000), places=4)
+        self.assertEqual(tb["totals"]["requests"], 4)
+        self.assertEqual(tb["totals"]["cache_write"], 52924 + 2000 + 119000 + 106000)
+        without = TK.token_breakdown(build_session(events[:3] + events[4:], {}))["totals"]
+        self.assertGreater(tb["totals"]["cost_usd_est"], without["cost_usd_est"])
+
+
+class AllocationPartsTests(unittest.TestCase):
+    def test_input_share_is_summed_without_the_output_share(self) -> None:
+        # * Scenario de la session 01a11536 : appel Codex dont la reponse emettrice n'est pas reliee (sortie inconnue) ;
+        #   sa part d'entree calculee entrait dans les appels mais pas dans les tableaux par outil.
+        cx, src = CLIENT_CODEX, "codex:rollout"
+        events = [_ev(S.PHASE_SESSION_START, T0, client=cx, session_meta={"model": "gpt-6.1-sol"}),
+                  _resp(None, 0, T0 + SEC, 20000, 0, None, 100, "gpt-6.1-sol", source=src, client=cx),
+                  _resp(None, 1, T0 + 5 * SEC, 23000, 19000, None, 100, "gpt-6.1-sol", source=src, client=cx),
+                  _ev(S.PHASE_USAGE, T0 + 6 * SEC, client=cx,
+                      usage={"scope": "thread", "source": src, "thread_id": "s1", "agent_id": None, "requests": 2,
+                             "input_tokens": 43000, "cached_input_tokens": 19000, "output_tokens": 200})]
+        events += _call("e1", T0 + 2 * SEC, T0 + 3 * SEC, tool="Bash", category=S.CAT_SHELL, client=cx,
+                        usage=_alloc(1500, 60, 1, "main-r0", 20000, source=src))
+        orphan = {**_alloc(2500, 0, 1, "main-r0", 20000, source=src), "output_tokens": None, "emitter_request_id": None}
+        events += _call("e2", T0 + 2 * SEC, T0 + 4 * SEC, tool="Bash", category=S.CAT_SHELL, client=cx, usage=orphan)
+        view = build_session(events, {})
+        tb = TK.token_breakdown(view)
+        bash = next(r for r in tb["by_tool"] if r["tool"] == "Bash")
+        self.assertEqual(bash["allocated"], {"uncached_input": 4000, "output": 60, "known_for": 2,
+                                             "uncached_input_known_for": 2, "output_known_for": 1})
+        self.assertEqual(TK.allocation_counts(view), {"any": 2, "input": 2, "output": 1})
+        text = compute_stats(view, {})["usage"]["kinds"]["allocated"]
+        self.assertIn("2/2 appels ont une part CALCULEE", text)
+        self.assertIn("part d'entree sommee pour 2 appel(s), part de sortie pour 1", text)
 
 
 class PerformanceTests(unittest.TestCase):

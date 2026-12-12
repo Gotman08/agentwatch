@@ -45,6 +45,9 @@ SECTIONS: dict[str, tuple[str, str]] = {
 }
 SHAPES = ("agentwatch.reports.proposals", "session_shapes")
 SAVINGS = ("agentwatch.reports.savings", "estimate_finding")
+UNION = ("agentwatch.reports.savings", "estimate_union")
+SAVINGS_NOTE = ("Potentiel = gain estime de l'ensemble des signalements actifs (hors faux positifs), chaque appel et chaque "
+                "reponse du modele comptes une fois, comme dans le rapport et les tendances ; estimation.")
 LANES = ("agentwatch.reports.timing", "lane_intervals")
 MCP_ROWS = SECTIONS["mcp"]
 UNAVAILABLE = "indisponible"
@@ -61,7 +64,19 @@ BRIEF_VALUE_BYTES = 16_384
 #   de session et les releves de tokens, debut de session lu dans la base.
 # * 6 : instructions MCP de Claude Code rangees sous le prefixe des outils de leur serveur, champ `deferred` des
 #   definitions (outils deja differes).
-WORKER_VERSION = 6
+# * 7 : potentiel de la session = union des signalements actifs (comme le rapport) ; reconstructions du cache Codex
+#   et tarif 5 min / 1 h des reconstructions Claude ; parts calculees d'entree et de sortie sommees a part ; gains de
+#   sondage limites a ce que le remede retire (signalements G, lignes MCP) ; reglages de fil appliques apres coup et
+#   totaux de fil Codex hors des bornes de session et des couloirs (duree murale, inactivite) ; tokens d'un fil Codex
+#   pagine sommes sur ses pages (`session_tokens`) ; analyse bornee coupee par appel entier, appels et erreurs hors
+#   fenetre comptes dans les totaux ; liens exacts des sous-agents de workflow et des fils spawn_agent ; signalements
+#   D (suites par tour, motif et plage choisis), E (rattachement par nom), A et G (outils MCP qui modifient) et formes
+#   de session (consignes d'orchestrateur, messages JSON ecartes) recalcules.
+# * 8 : appels hors fenetre d'une analyse bornee comptes par agent et call_id (copie d'un appel termine rejouee par un
+#   sous-agent fourche : appel ouvert, comme dans l'analyse complete) ; demandes de compaction hors du parcours des
+#   fenetres du cache ; heures tirees des nanosecondes ; issue des exec Codex en echec sur l'appel ; cause d'erreur
+#   relue dans le transcript Claude Code ; mcp_update_check et mcp_update_status lus comme des lectures.
+WORKER_VERSION = 8
 # * Boucle d'analyse sans session en attente : seul un reveil apporte du travail ; ce tour n'est qu'un filet (au repos,
 #   chaque tour coute une requete et une connexion, quatre fois par seconde avec deux boucles a 0,5 s).
 IDLE_WAIT_S = 5.0
@@ -306,6 +321,28 @@ def finding_rows(report: dict[str, Any], findings: list[Any], view: SessionView)
     return rows
 
 
+def union_savings(report: dict[str, Any], findings: list[Any], found: list[dict[str, Any]], view: SessionView,
+                  cfg: dict[str, Any]) -> tuple[int | None, int | None]:
+    """Potentiel de la session (bas, haut) : gain estime de l'UNION des signalements actifs, chaque appel et chaque
+    reponse du modele comptes une fois. C'est celui du rapport (`finding_cost_union`, memes avis de faux positif) ;
+    recalcule par `estimate_union` si le rapport ne le porte pas.
+
+    # ! La somme des estimations par signalement, plafonnee par les tokens de la session, comptait deux fois les appels
+    #   communs : 178 a 5 440 tokens dans la console pour 01a11551, contre 178 a 3 158 dans `agentwatch report`.
+    """
+    est = (report.get("finding_cost_union") or {}).get("savings_estimate")
+    if not isinstance(est, dict):
+        fn = optional(*UNION)
+        kept = {f["id"] for f in found if not f["false_positive"]}
+        try:
+            est = fn(view, [f for f in findings if f.finding_id in kept], cfg) if fn else None
+        except Exception:  # noqa: BLE001 - potentiel inconnu plutot qu'une analyse perdue
+            est = None
+    if not isinstance(est, dict):
+        return None, None
+    return _int(est.get("uncached_low")), _int(est.get("uncached_high"))
+
+
 def brief_finding(item: dict[str, Any]) -> dict[str, Any]:
     """Resume d'un signalement pour les listes : le detail complet est garde a part (finding_details).
 
@@ -449,7 +486,9 @@ def analyse_session(db: ConsoleDB, sid: str, cfg: dict[str, Any], feedback: dict
     started = time.monotonic()
     # * Demandes de reanalyse lues avant les observations : une demande arrivee pendant l'analyse la fera refaire.
     request_seq = db.reanalysis_seq(sid)
-    events, revision, client = db.session_events(sid, event_limit)
+    # * Analyse bornee : la fenetre garde des appels entiers ; `outside` totalise les appels laisses hors fenetre.
+    outside: dict[str, int] = {}
+    events, revision, client = db.session_events(sid, event_limit, outside, cfg)
     with db.connect() as conn:
         meta = conn.execute("SELECT event_count,project,project_path,project_name,native_id,first_ns FROM sessions "
                             "WHERE id=?", (sid,)).fetchone()
@@ -465,6 +504,8 @@ def analyse_session(db: ConsoleDB, sid: str, cfg: dict[str, Any], feedback: dict
     requests = request_rows(events)
     calls = call_rows(view, sid)
     lanes, sections["lanes"] = lane_items(view, calls, requests)
+    if outside:
+        sections["lanes"]["partial"] = f"{outside['calls']} appel(s) les plus anciens hors de l'analyse bornee"
     agents = agent_rows(report.get("agent_tree"), view)
     found = finding_rows(report, findings, view)
     totals = token_totals(report.get("tokens"), requests, view)
@@ -472,13 +513,7 @@ def analyse_session(db: ConsoleDB, sid: str, cfg: dict[str, Any], feedback: dict
     models.update(c.model_observed for c in view.calls if c.model_observed)
     if view.model and view.model not in models:
         models[view.model] += 1
-    kept = [f for f in found if not f["false_positive"]]
-    low = sum(f["savings_low"] or 0 for f in kept) if any(f["savings_low"] is not None for f in kept) else None
-    high = sum(f["savings_high"] or 0 for f in kept) if any(f["savings_high"] is not None for f in kept) else None
-    ceiling = (totals["uncached_input"] or 0) + (totals["output_tokens"] or 0) if totals["uncached_input"] is not None else None
-    if ceiling is not None:
-        # * Les signalements se recouvrent : la somme est plafonnee par les tokens non caches + sortie de la session.
-        low, high = (min(v, ceiling) if v is not None else None for v in (low, high))
+    low, high = union_savings(report, findings, found, view, cfg)
     truncated = meta["event_count"] > len(events)
     first_ns = view.first_ns
     if truncated and meta["first_ns"]:
@@ -488,14 +523,16 @@ def analyse_session(db: ConsoleDB, sid: str, cfg: dict[str, Any], feedback: dict
     report["console_scope"] = {"project": meta["project"], "project_path": meta["project_path"],
                                "events_retained": meta["event_count"], "events_analysed": len(events),
                                "truncated": truncated, "revision": revision,
-                               "truncation": ("derniers evenements d'appel ; marqueurs de session et releves de tokens "
-                                              "tous gardes") if truncated else None,
-                               "savings_note": "Potentiel = somme des estimations des signalements (hors faux positifs), "
-                                               "plafonnee par les tokens non caches + sortie de la session ; estimation."}
+                               "truncation": ("derniers appels, chacun entier ; marqueurs de session et releves de "
+                                              "tokens tous gardes") if truncated else None,
+                               # * Appels hors fenetre : comptes dans les totaux de la session (appels, erreurs).
+                               "calls_outside_window": outside or None,
+                               "savings_note": SAVINGS_NOTE}
     summary = {"label": session_label(meta["project_name"], meta["native_id"]),
                "start_ms": ms(first_ns), "end_ms": ms(view.last_ns),
-               "models": encode([m for m, _ in models.most_common()]), "calls": len(view.calls),
-               "agents": len(agents), "errors": sum(1 for c in view.calls if c.status in FAILED_STATUSES),
+               "models": encode([m for m, _ in models.most_common()]),
+               "calls": len(view.calls) + outside.get("calls", 0), "agents": len(agents),
+               "errors": sum(1 for c in view.calls if c.status in FAILED_STATUSES) + outside.get("errors", 0),
                "requests": len(requests), **totals, "savings_low": low, "savings_high": high,
                "sections": encode(sections), "analysis_ms": round((time.monotonic() - started) * 1000)}
     publish(db, sid, revision, summary, report, {
@@ -567,7 +604,7 @@ def publish(db: ConsoleDB, sid: str, revision: int, summary: dict[str, Any], rep
                       f["savings_high"], encode(brief_finding(f["data"]))) for f in findings]
     detail_rows = [(sid, f["id"], pack(f["data"])) for f in findings]
     blob = pack(report)
-    with db.connect() as conn:
+    with db.connect(background=True) as conn:
         row = conn.execute("SELECT project FROM sessions WHERE id=?", (sid,)).fetchone()
         if not row:
             return False
@@ -617,9 +654,31 @@ class AnalysisWorker:
         # * Par boucle (max_size) : date ou la prochaine session en attente sera due (plan).
         self.upcoming: dict[int | None, int | None] = {}
         self.feedback_cache: tuple[int, dict[str, Any]] = (-1, {})
+        # * Erreurs en cours par origine : une session en echec (son id) ou une boucle d'analyse ("boucle", max_size).
+        self.errors: dict[Any, tuple[int, str]] = {}
         self.status: dict[str, Any] = {"analysed": 0, "failed": 0, "last_session": None, "last_ms": None,
-                                       "last_error": None, "pending": 0, "requeued": self.requeue_if_outdated(),
+                                       "last_error": None, "last_error_ns": None, "past_error": None, "pending": 0,
+                                       "requeued": self.requeue_if_outdated(),
                                        "settings_warnings": list(self.settings["warnings"])}
+
+    def _error(self, source: Any, message: str | None = None) -> None:
+        """Erreur en cours d'une origine (`message`), ou resolue (None) : `last_error` montre la plus recente des
+        erreurs encore en cours, rien sinon. Une erreur resolue reste lisible dans `past_error` (message, heure de
+        l'erreur et de sa resolution), jamais comme une erreur en cours.
+
+        # ! Constate sur le store complet : un « database is locked » de la boucle pendant le rattrapage restait affiche
+        #   dans la sante (`failed` a 0) bien apres la reprise de l'analyse, comme une panne en cours.
+        """
+        with self.lock:
+            if message is not None:
+                self.errors[source] = (time.time_ns(), message)
+            else:
+                gone = self.errors.pop(source, None)
+                if gone is None:
+                    return
+                self.status["past_error"] = {"error": gone[1], "at_ns": gone[0], "cleared_ns": time.time_ns()}
+            current = max(self.errors.values(), default=None)
+            self.status.update(last_error=current[1] if current else None, last_error_ns=current[0] if current else None)
 
     def requeue_if_outdated(self) -> int:
         """Nouvelle version d'AgentWatch ou API d'analyse apparue : les resultats deja publies sont recalcules en
@@ -673,6 +732,7 @@ class AnalysisWorker:
             busy = set(self.busy)
         live_window = int(float(self.settings["live_window_s"]) * 1e9)
         settle = int(float(self.settings["settle_s"]) * 1e9)
+        read_ns = time.time_ns()
         with self.db.connect() as conn:
             rows = conn.execute("SELECT id,last_ns,changed_ns,analysed_ns,retry_ns,calls,event_count FROM sessions "
                                 "WHERE revision!=analysed_revision").fetchall()
@@ -699,6 +759,13 @@ class AnalysisWorker:
         with self.lock:
             self.status["pending"] = len(rows)
             self.upcoming[max_size] = upcoming
+            pending = {r["id"] for r in rows}
+            # * Session en echec qui n'attend plus d'analyse (retiree du store) : son erreur n'est plus en cours. Une
+            #   erreur posee pendant la lecture de la file (autre boucle) attend la lecture suivante.
+            resolved = [k for k, (at, _) in self.errors.items()
+                        if isinstance(k, str) and k not in pending and at < read_ns]
+        for sid in resolved:
+            self._error(sid)
         return [sid for *_, sid in sorted(ready)], upcoming
 
     def wait_s(self, max_size: int | None = None) -> float:
@@ -733,13 +800,14 @@ class AnalysisWorker:
             return False
         with self.lock:
             self.status.update(analysed=self.status["analysed"] + 1, last_session=sid, last_ms=summary["analysis_ms"])
+        self._error(sid)
         return True
 
     def _failed(self, sid: str, revision: int, attempts: int, exc: Exception) -> None:
         delay = min(float(self.settings["retry_max_s"]), float(self.settings["retry_base_s"]) * 2 ** attempts)
         now = time.time_ns()
         message = f"{type(exc).__name__}: {exc}"[:500]
-        with self.db.connect() as conn:
+        with self.db.connect(background=True) as conn:
             # * L'essai compte pour le debounce d'une session vivante, meme si sa revision a change entre-temps.
             conn.execute("UPDATE sessions SET analysed_ns=? WHERE id=?", (now, sid))
             # * Erreur rattachee a la revision essayee : si de nouvelles observations sont arrivees entre-temps,
@@ -747,7 +815,8 @@ class AnalysisWorker:
             conn.execute("UPDATE sessions SET error=?,attempts=attempts+1,retry_ns=? WHERE id=? AND revision=?",
                          (message, now + int(delay * 1e9), sid, revision))
         with self.lock:
-            self.status.update(failed=self.status["failed"] + 1, last_error=f"{sid} : {message}")
+            self.status["failed"] += 1
+        self._error(sid, f"{sid} : {message}")
 
     def step(self, max_size: int | None = None) -> int:
         """Analyse la session la plus prioritaire (de moins de `max_size` appels si donne), s'il y en a une et
@@ -775,6 +844,7 @@ class AnalysisWorker:
         de nouvelles observations sont lues, ou par un recalcul demande) interrompt l'attente au lieu d'attendre le
         prochain tour : sans travail, la boucle dort jusqu'a la prochaine session due (debounce, nouvel essai),
         IDLE_WAIT_S au plus (wait_s). `max_size` : boucle des petites sessions seulement."""
+        loop = ("boucle", max_size)
         while not stop.is_set():
             worked = 0
             try:
@@ -782,8 +852,9 @@ class AnalysisWorker:
                 if worked and after_step:
                     after_step()
             except Exception as exc:  # noqa: BLE001 - la boucle d'analyse ne s'arrete jamais sur une erreur
-                with self.lock:
-                    self.status["last_error"] = f"{type(exc).__name__}: {exc}"[:500]
+                self._error(loop, f"{type(exc).__name__}: {exc}"[:500])
+            else:
+                self._error(loop)       # * tour sans erreur : l'erreur precedente de cette boucle est passee
             if worked:
                 stop.wait(0.02)
             elif wake is None:

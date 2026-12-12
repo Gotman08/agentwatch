@@ -32,13 +32,20 @@ from agentwatch import CLIENT_CODEX
 from agentwatch.collector import privacy as P
 from agentwatch.collector import rollout_io as RIO
 from agentwatch.collector.rollout_io import ZstdUnavailable, iso_to_ns, open_rollout, state_key, zstd_support  # noqa: F401
-from agentwatch.collector.store import EventStore, atomic_write_json, longpath
+from agentwatch.collector.store import EventStore, atomic_write_json, longpath, session_key
 from agentwatch.core import normalize as N
 from agentwatch.core import schema as S
 
 SOURCE = "codex:rollout"
 STATE_DIRNAME = "import"
 STATE_FILENAME = "codex-rollouts.json"
+# * Version du lecteur, gardee dans l'etat de chaque fichier lu depuis son debut (`reader`). Un fichier lu par une
+#   version anterieure (etat sans `reader`) garde ses anciens evenements : le dedoublonnage garde le PREMIER evenement
+#   d'un identifiant, une relecture sur place ne corrige rien. `agentwatch reimport` met ses segments de cote et le
+#   relit (collector/reimport.py). A augmenter quand une correction change les evenements de lignes deja lues.
+#   2 : pages d'un long fil, echecs d'exec, ancien format (`shell`, `apply_patch`), origine du fil, messages JSON,
+#   liens des sous-agents.
+READER_VERSION = 2
 TOOL_ITEMS = ("CommandExecution", "McpToolCall", "FileChange", "ImageView", "Extension", "WebSearch", "FunctionCallOutput")
 MESSAGE_ARGS = ("message", "task", "prompt", "instructions")
 _PARAGRAPH_MIN_CHARS = 40
@@ -93,9 +100,30 @@ def _duration_ms(d: Any) -> int | None:
     return None
 
 
+# * Nom d'un rollout : `rollout-<date>-<fil>.jsonl[.zst]`, ou `rollout-<date>-<fil>_<page>.jsonl[.zst]` pour une PAGE.
+#   Constate le 2026-12-11 (3 fichiers sur 251) : Codex continue un long fil dans un nouveau fichier dont le session_meta
+#   porte `history_mode: paginated` et `history_base` (fil ou page de base, `end_ordinal_exclusive`) ; son `id` et son
+#   `session_id` sont ceux du FIL, et ses ordinaux reprennent a `end_ordinal_exclusive` (rien n'est recopie). Le second
+#   identifiant ne nomme que le fichier : pris pour le fil, il faisait de chaque page une session fantome.
+_UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+_IDS_RE = re.compile(rf"({_UUID})(?:_({_UUID}))?\.jsonl(?:\.zst)?$")
+
+
+def rollout_ids(path: str) -> tuple[str | None, str | None]:
+    """(fil, page) lus dans le nom d'un rollout : le premier identifiant apres la date, puis celui de la page (None pour
+    le premier fichier d'un fil)."""
+    m = _IDS_RE.search(path)
+    return (m.group(1), m.group(2)) if m else (None, None)
+
+
 def _thread_id_from_path(path: str) -> str | None:
-    m = re.search(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl(?:\.zst)?$", path)
-    return m.group(1) if m else None
+    return rollout_ids(path)[0]
+
+
+def _file_identity(path: str) -> str | None:
+    """Identite d'un fichier de rollout (fil, et page s'il y en a une) : stable quand le fichier change de dossier."""
+    tid, page = rollout_ids(path)
+    return f"{tid}_{page}" if tid and page else tid
 
 
 # * Signature de similarite d'un paragraphe (detecteur F, consignes reformulees) : MinHash sur l'ensemble de ses
@@ -123,17 +151,63 @@ def signature_params(key: bytes) -> tuple[bytes, list[tuple[int, int]]]:
     return wkey, params
 
 
+# * Les 32 valeurs permutees d'un mot ne dependent que de (cle, mot) : gardees par cle, bornees a `_SIG_CACHE_WORDS`
+#   mots (les premiers rencontres ; au-dela, calculees sans etre gardees). array('Q') : 32 x 8 octets par mot, environ
+#   8 Mo pour 20 000 mots (30 Mo en tuples d'entiers). Mesure sur 334 paragraphes reels : 2,30 -> 1,33 s, memes signatures.
+_SIG_CACHE_WORDS = 20_000
+_SIG_CACHE_KEYS = 4
+_SIG_CACHE: dict[bytes, tuple[list[tuple[int, int]], dict[str, Any]]] = {}
+
+
+def _word_rows(wkey: bytes, params: list[tuple[int, int]]) -> dict[str, Any]:
+    """Cache des valeurs permutees des mots pour une cle (vide de nouveau si les permutations different)."""
+    entry = _SIG_CACHE.get(wkey)
+    if entry is not None and (entry[0] is params or entry[0] == params):
+        return entry[1]
+    if len(_SIG_CACHE) >= _SIG_CACHE_KEYS:
+        _SIG_CACHE.clear()
+    rows: dict[str, Any] = {}
+    _SIG_CACHE[wkey] = (params, rows)
+    return rows
+
+
 def paragraph_signature(norm: str, sig: tuple[bytes, list[tuple[int, int]]]) -> str | None:
     """Signature MinHash (128 caracteres hexadecimaux) d'un paragraphe normalise ; None s'il a moins de 4 mots utiles."""
     import hashlib
-    import unicodedata
-    plain = "".join(ch for ch in unicodedata.normalize("NFKD", norm) if not unicodedata.combining(ch))
+    from array import array
+    if norm.isascii():
+        plain = norm                # * NFKD laisse l'ASCII inchange et n'y trouve aucun accent a retirer
+    else:
+        import unicodedata
+        plain = "".join(ch for ch in unicodedata.normalize("NFKD", norm) if not unicodedata.combining(ch))
     words = {w[:6] for w in _WORD_RE.findall(plain) if w not in _STOP}
     if len(words) < 4:
         return None
     wkey, params = sig
-    hs = [int.from_bytes(hashlib.blake2b(w.encode("utf-8"), key=wkey, digest_size=8).digest(), "big") for w in words]
-    return "".join(f"{min((a * h + b) % _SIG_P for h in hs) & 0xFFFF:04x}" for a, b in params)
+    cache = _word_rows(wkey, params)
+    rows = []
+    for w in words:
+        row = cache.get(w)
+        if row is None:
+            h = int.from_bytes(hashlib.blake2b(w.encode("utf-8"), key=wkey, digest_size=8).digest(), "big")
+            row = array("Q", [(a * h + b) % _SIG_P for a, b in params])
+            if len(cache) < _SIG_CACHE_WORDS:
+                cache[w] = row
+        rows.append(row)
+    # * Minimum par permutation (colonne) sur les mots, puis ses 16 bits de poids faible : comme avant le cache.
+    return "".join(f"{min(col) & 0xFFFF:04x}" for col in zip(*rows))
+
+
+def is_json_object(text: str) -> bool:
+    """Message fait d'un seul objet JSON : un etat structure envoye par un programme (pilote d'agents, `codex exec`),
+    pas une consigne ecrite. Seul le resultat est garde (un drapeau), jamais le texte."""
+    t = text.strip() if isinstance(text, str) else ""
+    if not (t.startswith("{") and t.endswith("}")):
+        return False
+    try:
+        return isinstance(json.loads(t), dict)
+    except ValueError:
+        return False
 
 
 def signature_similarity(s1: str, s2: str) -> float:
@@ -494,13 +568,184 @@ def discover_rollouts(cfg: dict[str, Any]) -> list[str]:
 def file_changed(st: dict[str, Any] | None, path: str, sig: list[int] | None = None) -> bool:
     """Le rollout a-t-il change depuis sa derniere lecture complete ? Signature (taille, date) enregistree a la lecture ;
     a defaut (etat d'une version precedente), un `.jsonl` dont la taille differe de l'octet lu, et un `.jsonl.zst`
-    toujours (une fois : la lecture enregistre sa signature)."""
-    if st is None:
+    toujours (une fois : la lecture enregistre sa signature). Une page lue par une version anterieure comme un fil a
+    part (`phantom_of`) est a relire."""
+    if st is None or phantom_of(path, st):
         return True
     sig = sig or RIO.signature(path)
     if st.get("sig"):
         return list(st["sig"]) != sig
     return RIO.is_compressed(path) or sig[0] != int(st.get("offset", -1))
+
+
+def phantom_of(path: str, st: dict[str, Any] | None) -> str | None:
+    """Session fantome d'une page de fil lue par une version anterieure (son etat prend la page pour le fil) :
+    l'identifiant de cette session, sinon None."""
+    _tid, page = rollout_ids(path)
+    meta = st.get("meta") if isinstance(st, dict) else None
+    if not page or not isinstance(meta, dict) or meta.get("thread_id") != page:
+        return None
+    return str(meta.get("root_id") or page)
+
+
+def _page_base(path: str) -> str | None:
+    """Fichier dont une page continue le fil (`history_base.thread_id` : le fil, ou la page precedente) ; None sinon."""
+    base = (((read_thread_meta(path) or {}).get("page")) or {}).get("base_thread_id")
+    return base if isinstance(base, str) and base else None
+
+
+def _page_seed(files: dict[str, Any], path: str) -> tuple[bool, dict[str, Any] | None]:
+    """(prete, etat initial) d'une page jamais lue : la numerotation de sa base (fichier ou page nommee par
+    `history_base`) continue. Rangs des reponses (`index_base`) et fenetre de contexte en cours : Codex numerote ses
+    fenetres pour le fil entier (`window_number` 3, 4, 5 dans la page dont la base finit a 2, constate le 2026-12-11),
+    pas ses reponses ; sans cela les releves de la page reprenaient au rang 0 de la fenetre 0, ceux de la base.
+    Base en cours de lecture (par tranches) : pas prete, la page attend le passage suivant."""
+    tid, page = rollout_ids(path)
+    base = _page_base(path) if tid and page else None
+    if not base:
+        return True, None
+    for k, st in files.items():
+        t, p = rollout_ids(k)
+        if t != tid or (p or t) != base or not isinstance(st, dict) or phantom_of(k, st):
+            continue
+        if st.get("sig"):
+            window = _as_int(st.get("window"))
+            return True, {"index_base": _as_int(st.get("responses")) + _as_int(st.get("index_base")),
+                          "window": window, "window_base": window}
+        return RIO.existing(k) is None, None    # * base encore lisible et lue en partie : attendre sa fin
+    return True, None     # ? base jamais lue (hors fenetre) : la page numerote depuis 0, comme avant
+
+
+def _needs_seed(st: dict[str, Any] | None) -> bool:
+    """Page sans rang de depart et sans reponse lue : jamais lue, relue depuis le debut (`reimport`), ou vue avant que
+    son session_meta soit ecrit (fichier cree vide : sa base etait alors inconnue)."""
+    return st is None or (isinstance(st, dict) and "index_base" not in st and not _as_int(st.get("responses")))
+
+
+def _with_seed(st: dict[str, Any] | None, seed: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Etat de depart d'une page : sa numerotation (`_page_seed`) tant qu'aucune reponse n'est lue."""
+    if not seed or not _needs_seed(st):
+        return st
+    return {**(st or {}), **seed}
+
+
+def _restart_state(st: dict[str, Any]) -> dict[str, Any]:
+    """Etat d'un fichier relu depuis le debut parce qu'il a ete tronque ou remplace : seuls restent le rang de depart
+    d'une page (`index_base`, fenetre `window_base`) et la version du lecteur qui a ecrit ses premiers evenements (le
+    premier evenement d'un identifiant gagne : une relecture sur place ne les remplace pas)."""
+    out = {k: st[k] for k in ("index_base", "window_base", "reader") if k in st}
+    if "window_base" in out:
+        out["window"] = out["window_base"]
+    return out
+
+
+def _bases_first(paths: list[str]) -> list[str]:
+    """Ordre de lecture ou chaque page suit sa base quand les deux sont a lire (le rattrapage lit le plus recent
+    d'abord) : la page reprend alors la numerotation de sa base (`_page_seed`). Autres fichiers : ordre inchange."""
+    if not any(rollout_ids(p)[1] for p in paths):
+        return paths
+    where: dict[tuple[str, str], int] = {}
+    for i, p in enumerate(paths):
+        t, pg = rollout_ids(p)
+        if t:
+            where[(t, pg or t)] = i
+    out: list[str] = []
+    waiting: dict[tuple[str, str], list[str]] = {}
+    done: set[tuple[str, str]] = set()
+
+    def emit(p: str) -> None:
+        out.append(p)
+        t, pg = rollout_ids(p)
+        if t:
+            ident = (t, pg or t)
+            done.add(ident)
+            for q in waiting.pop(ident, []):
+                emit(q)
+
+    for i, p in enumerate(paths):
+        t, pg = rollout_ids(p)
+        if t and pg:
+            base = _page_base(p)
+            b = (t, base) if base else None
+            if b is not None and b not in done and where.get(b, -1) > i:
+                waiting.setdefault(b, []).append(p)
+                continue
+        emit(p)
+    for qs in waiting.values():
+        out.extend(qs)     # ? base jamais rencontree : ordre d'origine
+    return out
+
+
+RETIRED_DIRNAME = "retired-sessions"
+_ROLLOUT_SEGMENT_RE = re.compile(r"\Asegment-[0-9]+-[0-9]+-rollout\.jsonl\Z")
+
+
+def retire_phantom_session(store: EventStore, session_id: str) -> tuple[str, str | None]:
+    """Retire du store la session fantome d'une page, juste avant que la page soit relue sous son fil : son dossier de
+    segments est DEPLACE (jamais supprime) sous `<home>/import/retired-sessions/codex/`. Rend (issue, chemin) : `moved`,
+    `absent` (rien a deplacer), `kept` (le dossier contient autre chose que des segments d'import de rollout : laisse en
+    place), `failed` (deplacement impossible pour l'instant : la page attend, retente au prochain import)."""
+    skey = session_key(session_id)
+    seg = os.path.join(store.segments_s, CLIENT_CODEX, skey)
+    spool = os.path.join(store.spool_s, CLIENT_CODEX, skey)
+    try:
+        names = os.listdir(longpath(seg))
+    except FileNotFoundError:
+        names = None
+    except OSError:
+        return "failed", None
+    try:
+        spooled = os.listdir(longpath(spool))
+    except FileNotFoundError:
+        spooled = []
+    except OSError:
+        return "failed", None
+    if spooled or (names is not None and any(n != "_index.json" and not _ROLLOUT_SEGMENT_RE.match(n) for n in names)):
+        return "kept", seg        # ! autre chose qu'un import de cette page (evenement de hook...) : rien n'est touche
+    dest = None
+    if names is not None:
+        root = os.path.join(store.home_s, STATE_DIRNAME, RETIRED_DIRNAME, CLIENT_CODEX)
+        dest = os.path.join(root, skey)
+        if os.path.exists(longpath(dest)):
+            dest = f"{dest}-{time.time_ns()}"
+        try:
+            os.makedirs(longpath(root), exist_ok=True)
+            os.replace(longpath(seg), longpath(dest))
+        except OSError:
+            return "failed", None
+    try:
+        os.rmdir(longpath(spool))     # * dossier du spool VIDE : sinon la session resterait listee
+    except OSError:
+        pass
+    return ("moved", dest) if dest else ("absent", None)
+
+
+def unretire_phantom_session(store: EventStore, session_id: str) -> str | None:
+    """Annulation d'une relecture (`undo_reimport`) : la session fantome d'une page, retiree avant que la page soit relue
+    sous son fil (`retire_phantom_session`), est remise en place (son dernier dossier retire), avec l'etat de la page
+    d'avant la marque. Deja en place, ou rien de retire : rien a faire. Rend None, ou le motif d'un echec."""
+    skey = session_key(session_id)
+    seg = os.path.join(store.segments_s, CLIENT_CODEX, skey)
+    if os.path.isdir(longpath(seg)):
+        return None
+    root = os.path.join(store.home_s, STATE_DIRNAME, RETIRED_DIRNAME, CLIENT_CODEX)
+    try:
+        names = [n for n in os.listdir(longpath(root))
+                 if n == skey or (n.startswith(skey + "-") and n[len(skey) + 1:].isdigit())]
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return f"{type(exc).__name__}: {exc}"
+    if not names:
+        return None
+    # * nom sans suffixe : le premier retrait ; les suivants portent leur heure (`retire_phantom_session`)
+    last = max(names, key=lambda n: (n != skey, int(n[len(skey) + 1:] or 0) if n != skey else 0))
+    try:
+        os.makedirs(longpath(os.path.dirname(seg)), exist_ok=True)
+        os.replace(longpath(os.path.join(root, last)), longpath(seg))
+    except OSError as exc:
+        return f"{type(exc).__name__}: {exc}"
+    return None
 
 
 def first_seen_active(path: str, sig: list[int], cutoff_ns: int) -> tuple[bool, int | None]:
@@ -567,17 +812,35 @@ def _root_of(path: str, state: dict[str, Any] | None = None) -> str | None:
     """Session (fil racine) d'un rollout : connue de l'etat d'import, sinon lue dans son session_meta ; a defaut, le
     fil du nom de fichier."""
     k = state_key(path)
-    known = (((state or {}).get("files") or {}).get(k) or {}).get("meta") or {}
+    st = ((state or {}).get("files") or {}).get(k)
+    # * page lue par une version anterieure comme un fil a part : son etat nomme une session fantome
+    known = ((st or {}).get("meta") or {}) if not phantom_of(path, st) else {}
     root = known.get("root_id") or (((state or {}).get("seen") or {}).get(k) or {}).get("root")
     if root:
         return str(root)
     meta = read_thread_meta(path) or {}
-    return meta.get("root_id") or _thread_id_from_path(path)
+    if meta.get("root_id"):
+        return meta["root_id"]
+    tid = _thread_id_from_path(path)
+    # * page illisible (fantome : son etat ne dit rien) : session du fil d'apres un autre fichier du meme fil
+    return _thread_roots((state or {}).get("files") or {}).get(str(tid), tid) if tid else tid
+
+
+def _thread_roots(files: dict[str, Any]) -> dict[str, str]:
+    """{fil: session} d'apres les etats de lecture qui ne sont pas ceux d'une page fantome (meta.root_id)."""
+    out: dict[str, str] = {}
+    for k, st in files.items():
+        if isinstance(st, dict) and not phantom_of(k, st):
+            root = (st.get("meta") or {}).get("root_id")
+            if root:
+                out.setdefault(str(rollout_ids(k)[0]), str(root))
+    return out
 
 
 def read_thread_meta(path: str, max_lines: int = 40) -> dict[str, Any] | None:
-    """Premier session_meta du fil lui-meme (un sous-agent recopie aussi celui de son parent)."""
-    tid = _thread_id_from_path(path)
+    """Premier session_meta du fil lui-meme (un sous-agent recopie aussi celui de son parent). Page d'un fil : son
+    session_meta porte l'identifiant du fil, jamais celui de la page."""
+    tid, page = rollout_ids(path)
     try:
         with open_rollout(path) as fh:
             for i, line in enumerate(fh):
@@ -591,14 +854,31 @@ def read_thread_meta(path: str, max_lines: int = 40) -> dict[str, Any] | None:
                     continue
                 p = o.get("payload") if isinstance(o.get("payload"), dict) else {}
                 if o.get("type") == "session_meta" and (tid is None or p.get("id") == tid):
-                    return _meta_from_payload(p, tid)
+                    return _meta_from_payload(p, tid, page, o.get("ordinal"))
     except OSError:
         return None
     return None
 
 
-def _meta_from_payload(p: dict[str, Any], tid: str | None) -> dict[str, Any]:
+def _page_of(p: dict[str, Any], page: str, ordinal: Any) -> dict[str, Any]:
+    """Page d'un fil (`history_mode: paginated`) : identifiant du fichier, page ou fil de base, et premier ordinal propre.
+
+    # * `history_start_ordinal` seulement si le session_meta de la page porte lui-meme `end_ordinal_exclusive` (constate
+    #   sur les 3 pages : les ordinaux continuent ceux de la base). Une ligne ulterieure d'ordinal inferieur serait alors
+    #   recopiee de la base (deja lue dans son propre fichier) : `_replayed`. Autre numerotation : rien n'est presume.
+    """
+    hb = p.get("history_base") if isinstance(p.get("history_base"), dict) else {}
+    end = hb.get("end_ordinal_exclusive")
+    known = isinstance(end, int) and not isinstance(end, bool) and isinstance(ordinal, int) and ordinal == end
+    return {"page_id": page, "base_thread_id": str(hb["thread_id"])[:80] if isinstance(hb.get("thread_id"), str) else None,
+            "base_end_ordinal": end if isinstance(end, int) and not isinstance(end, bool) else None,
+            "history_start_ordinal": end if known else None}
+
+
+def _meta_from_payload(p: dict[str, Any], tid: str | None, page: str | None = None, ordinal: Any = None) -> dict[str, Any]:
     src = p.get("source")
+    # * Origine du fil en clair (`exec` : `codex exec`, non interactif ; `vscode`, `cli`...) ; un sous-agent porte un objet.
+    session_source = src if isinstance(src, str) and not src.startswith("{") else None
     spawn: dict[str, Any] = {}
     if isinstance(src, str) and src.startswith("{"):
         try:
@@ -620,7 +900,12 @@ def _meta_from_payload(p: dict[str, Any], tid: str | None) -> dict[str, Any]:
             "cwd": clean_path(p.get("cwd")), "cli_version": p.get("cli_version") if isinstance(p.get("cli_version"), str) else None,
             "originator": p.get("originator") if isinstance(p.get("originator"), str) else None,
             "thread_source": p.get("thread_source") if isinstance(p.get("thread_source"), str) else None,
+            "session_source": session_source[:40] if session_source else None,
             "started": p.get("timestamp") if isinstance(p.get("timestamp"), str) else None}
+    if page:
+        # * Une page continue un fil : l'historique rejoue d'un fil fourche est en tete de son PREMIER fichier.
+        meta["page"] = _page_of(p, page, ordinal)
+        return meta
     fork = _fork_of(p)
     if fork:
         meta["fork"] = fork
@@ -695,6 +980,8 @@ class RolloutReader:
         self._args_cache: dict[str, Any] = {}
         self._sig: tuple[bytes, list[tuple[int, int]]] | None = None
         self.new_bad_lines = 0                  # * lignes au format inattendu sautees pendant cette lecture
+        self._page = rollout_ids(path)[1]       # * page d'un fil (fichier `<fil>_<page>`), None pour son premier fichier
+        self._last_end: dict[str, Any] | None = None   # * dernier evenement de fin fabrique (statut d'une action d'exec)
 
     # ------------------------------------------------------------------ identite du fil
     @property
@@ -723,7 +1010,16 @@ class RolloutReader:
 
     # ------------------------------------------------------------------ fabrication d'evenements
     def _event_id(self, *parts: Any) -> str:
-        return P.sha256_hex("|".join(["rollout", str(self.meta.get("thread_id")), *[str(x) for x in parts]]).encode("utf-8"))[:32]
+        head = ["rollout", str(self.meta.get("thread_id"))]
+        if self._page:
+            # * Page d'un fil : ses rangs de reponse et ses octets repartent de zero ; l'identifiant de la page evite qu'un
+            #   evenement de la page prenne celui d'un evenement d'une autre page du meme fil (doublon ecarte a tort).
+            head.append(f"page:{self._page}")
+        return P.sha256_hex("|".join([*head, *[str(x) for x in parts]]).encode("utf-8"))[:32]
+
+    def _rank_id(self, prefix: str, idx: int) -> str:
+        """Identifiant fabrique d'une reponse sans identifiant ecrit : son rang dans le fichier (et la page)."""
+        return f"{prefix}-{self._page}-{idx}" if self._page else f"{prefix}-{idx}"
 
     def _finish(self, ev: dict[str, Any], ns: int | None, eid: str) -> None:
         from agentwatch.collector.ingest import sanitize_event
@@ -789,6 +1085,7 @@ class RolloutReader:
                 ev["evidence"].pop("state_fp", None)
             self._finish(ev, end_ns, self._event_id("end", call_id))
             end_ev = ev
+        self._last_end = end_ev
         return end_ev
 
     # ------------------------------------------------------------------ lecture
@@ -800,7 +1097,14 @@ class RolloutReader:
         self.st["duplicates"][key] = self.st["duplicates"].get(key, 0) + 1
 
     def _replayed(self, o: dict[str, Any], ns: int | None) -> bool:
-        """La ligne vient-elle de l'historique du parent, rejoue en tete du rollout d'un fil fourche (`_fork_of`) ?"""
+        """La ligne vient-elle de l'historique du parent, rejoue en tete du rollout d'un fil fourche (`_fork_of`), ou de
+        la base d'une page (`_page_of`) ?"""
+        page = self.meta.get("page")
+        if isinstance(page, dict):
+            start, ordinal = page.get("history_start_ordinal"), o.get("ordinal")
+            # * Ordinal ecrit seulement (jamais le rang de la ligne : une page ne commence pas a l'ordinal 0).
+            return (isinstance(start, int) and isinstance(ordinal, int) and not isinstance(ordinal, bool)
+                    and ordinal < start)
         fork = self.meta.get("fork")
         if not isinstance(fork, dict):
             return False
@@ -883,12 +1187,15 @@ class RolloutReader:
         ns = iso_to_ns(o.get("timestamp"))
         if ns is not None:
             self.st["last_ns"] = ns
+            if pt != "thread_settings_applied":
+                # * Reglages de fil appliques apres coup (jusqu'a 1 226 h plus tard) : ils ne datent pas l'activite.
+                self.st["activity_ns"] = ns
         self._inherited = self._replayed(o, ns)
         if self._inherited:
             inh = self.st.setdefault("inherited", {"lines": 0, "usage_records": 0})
             inh["lines"] += 1
         if t == "session_meta":
-            self._on_session_meta(p, ns)
+            self._on_session_meta(p, ns, o.get("ordinal"))
         elif t == "turn_context":
             self.st["turn_id"] = p.get("turn_id") if isinstance(p.get("turn_id"), str) else self.st.get("turn_id")
             self.st["model"] = p.get("model") if isinstance(p.get("model"), str) else self.st.get("model")
@@ -898,7 +1205,8 @@ class RolloutReader:
         elif t == "compacted":
             self.st["window"] = _as_int(p.get("window_number")) or _as_int(self.st.get("window")) + 1
             self._marker(S.PHASE_COMPACT_END, ns, ("compacted", offset),
-                         {"compact_type": "codex", "window": self.st["window"], "response_index": self.st["responses"],
+                         {"compact_type": "codex", "window": self.st["window"],
+                          "response_index": self.st["responses"] + _as_int(self.st.get("index_base")),
                           "input_tokens_before": self.st.get("last_input"),
                           "replacement_items": len(p["replacement_history"]) if isinstance(p.get("replacement_history"), list) else None,
                           # * messages d'autres agents que la compaction GARDE tels quels (constate le 2026-09-21 : un
@@ -928,17 +1236,25 @@ class RolloutReader:
         else:
             self._skip(f"ligne {t}")
 
-    def _on_session_meta(self, p: dict[str, Any], ns: int | None) -> None:
+    def _on_session_meta(self, p: dict[str, Any], ns: int | None, ordinal: Any = None) -> None:
         tid = _thread_id_from_path(self.path)
         if self.st.get("meta_seen") or (tid and p.get("id") != tid):
             return    # * copie du session_meta du parent dans un sous-agent : ignoree
-        self.st["meta"] = _meta_from_payload(p, tid)
+        self.st["meta"] = _meta_from_payload(p, tid, self._page, ordinal)
         self.st["meta_seen"] = True
         m = self.meta
         if isinstance(m.get("fork"), dict):
             m["fork"]["burst_ns"] = ns     # * le bloc rejoue du parent suit immediatement ce session_meta
         self.st["cwd"] = self.st.get("cwd") or m.get("cwd")
-        info = {k: m.get(k) for k in ("cli_version", "originator", "thread_source")}
+        info = {k: m.get(k) for k in ("cli_version", "originator", "thread_source", "session_source")}
+        if isinstance(m.get("page"), dict):
+            # * Page : le fil continue (meme contexte, meme agent) ; ni debut de session ni nouveau debut de sous-agent,
+            #   qui compteraient une epoque de contexte ou une reprise de plus.
+            page = m["page"]
+            self._activity(ns, ("page_meta",), "history_page",
+                           {**info, "page_id": page.get("page_id"), "base_thread_id": page.get("base_thread_id"),
+                            "base_end_ordinal": page.get("base_end_ordinal")})
+            return
         if self.agent_id:
             info.update({"agent_id": self.agent_id, "agent_type": self.agent_type, "agent_nickname": m.get("agent_nickname"),
                          "agent_path": m.get("agent_path"), "parent_thread_id": m.get("parent_id"), "depth": m.get("depth")})
@@ -1056,14 +1372,30 @@ class RolloutReader:
     def _on_response_item(self, p: dict[str, Any], pt: Any, ns: int | None, offset: int) -> None:
         if pt == "custom_tool_call":
             cid = p.get("call_id")
-            if isinstance(cid, str):
-                self.st["open_execs"][cid] = {"emitter": None, "actions": [], "tool": p.get("name") or "exec",
-                                             "source": self._src, "source_identity": self._src_identity}
+            name = p.get("name") if isinstance(p.get("name"), str) and p.get("name") else "exec"
+            if isinstance(cid, str) and name != "exec":
+                # * Outil personnalise autre qu'`exec` (constate : `apply_patch` des rollouts de 2025, 16 appels) : un
+                #   appel ordinaire, ferme par sa sortie. Seul `exec` est un conteneur d'actions imbriquees.
+                inp = p.get("input")
+                self._on_function_call({"call_id": cid, "name": name,
+                                        "arguments": json.dumps({"input": inp} if isinstance(inp, str) else {})}, ns)
+            elif isinstance(cid, str):
+                script = p.get("input") if isinstance(p.get("input"), str) else None
+                self.st["open_execs"][cid] = {"emitter": None, "actions": [], "tool": name,
+                                             "source": self._src, "source_identity": self._src_identity, "start_ns": ns,
+                                             # * empreinte et taille du script (jamais le texte) : entree d'un echec d'exec
+                                             "script_fp": self.fp(script)[:16] if script else None,
+                                             "script_chars": len(script) if script is not None else None}
                 self._note_inherited_call(cid)
                 if not self._inherited:
                     self.st["pending_emit"].append(cid)     # * un appel rejoue a ete emis par le parent, pas par ce fil
         elif pt == "custom_tool_call_output":
             cid = p.get("call_id")
+            if isinstance(cid, str) and cid in self.st["open_calls"]:
+                out = p.get("output")
+                self._on_function_output({"call_id": cid, "output": out if isinstance(out, str) else _content_text(out)}, ns,
+                                         extra={"rollout_item": "custom_tool_call"})
+                return
             ex = self.st["open_execs"].pop(cid, None) if isinstance(cid, str) else None
             text = _content_text(p.get("output"))
             size = len(text)
@@ -1071,6 +1403,9 @@ class RolloutReader:
                 ex["output_provenance"] = {"source": self._src, "source_identity": self._src_identity}
                 if not ex["actions"]:
                     self.st["execs_without_actions"] += 1
+                failure = exec_failure(text)
+                if failure is not None and not ex.get("failed_actions"):
+                    self._exec_failure_call(cid, ex, failure, text, ns)
                 # * Ce que le modele recoit de l'exec entier : taille livree, images, et coupe au milieu par Codex.
                 out = p.get("output")
                 cut = _EXEC_TRUNC_RE.search(text)
@@ -1178,6 +1513,8 @@ class RolloutReader:
                 **{k: v for k, v in extra.items() if v is not None}}
         if with_sig and any(sigs):
             meta["paragraph_sigs"] = sigs
+        if with_sig and is_json_object(text):
+            meta["json_object"] = True
         if role == "assistant" and text:
             meta["declared"] = declared_intents(text)
         return meta
@@ -1295,10 +1632,19 @@ class RolloutReader:
         ids.append(iid)
         del ids[:-50]
 
+    def _add_action(self, parent: str, iid: str, size: int) -> None:
+        """Action imbriquee d'un exec ouvert ; une action en echec (ou interrompue) porte l'echec de l'exec."""
+        ex = self.st["open_execs"][parent]
+        ex["actions"].append([iid, size])
+        end = self._last_end
+        if end is not None and end.get("call_id") == iid and end.get("status") in (S.STATUS_ERROR, S.STATUS_INTERRUPTED):
+            ex["failed_actions"] = _as_int(ex.get("failed_actions")) + 1
+
     def _on_tool_item(self, item: dict[str, Any], p: dict[str, Any], ns: int | None) -> None:
         iid = item.get("id")
         if not isinstance(iid, str):
             return
+        self._last_end = None
         self._note_inherited_call(iid)
         start_ns = _ms_to_ns(p.get("started_at_ms")) or ns
         end_ns = _ms_to_ns(p.get("completed_at_ms")) or ns
@@ -1449,7 +1795,7 @@ class RolloutReader:
         if fn is not None:
             return     # * consommation comptee a la sortie de la fonction
         if parent is not None and parent in self.st["open_execs"]:
-            self.st["open_execs"][parent]["actions"].append([iid, size])
+            self._add_action(parent, iid, size)
         elif parent is None:
             # * Action sans exec ouvert (fin differee d'un processus, appel direct) : consommee avec la reponse suivante.
             self._consume(iid, size, "item")
@@ -1478,6 +1824,7 @@ class RolloutReader:
                 "success": item.get("status") in (None, "completed")}
         tin = {"receiver_thread_ids": receivers, **{k: item.get(k) for k in ("model", "reasoning_effort", "prompt")
                                                     if isinstance(item.get(k), str)}}
+        self._last_end = None
         self._tool_events(iid, tool, tin, resp, ns, ns, None,
                           {"rollout_item": "CollabAgentToolCall", "exec_call_id": parent, "collab_receivers": receivers,
                            "collab_sender": item.get("sender_thread_id"), "collab_status": str(item.get("status") or "")[:40] or None})
@@ -1486,7 +1833,7 @@ class RolloutReader:
                           {"message_id": iid, "tool": tool, "target": ",".join(receivers)[:120] or None,
                            **payload_facts(item["prompt"], self.fp)})
         if parent is not None and parent in self.st["open_execs"]:
-            self.st["open_execs"][parent]["actions"].append([iid, len(resp["output"])])
+            self._add_action(parent, iid, len(resp["output"]))
         elif parent is None:
             self._consume(iid, len(resp["output"]), "item")
 
@@ -1532,14 +1879,55 @@ class RolloutReader:
         # * Fonctions de collaboration et d'attente : sortie vide ou JSON, aucun code de sortie. Sans indice
         #   d'erreur, l'appel a abouti ; un texte d'erreur court (agent inconnu, cible invalide) en est un.
         err, j = _function_error(text, info["tool"])
-        resp: dict[str, Any] = {"output": text, "success": err is None}
-        if err is not None:
-            resp["error"] = err
-        evidence: dict[str, Any] = {"rollout_item": "function_call", "status_basis": "function output (no exit status): error text or none"}
+        meta = j.get("metadata") if isinstance(j, dict) and isinstance(j.get("metadata"), dict) else {}
+        code = meta.get("exit_code")
+        evidence: dict[str, Any]
+        resp: dict[str, Any]
+        if isinstance(code, int) and not isinstance(code, bool) and info["tool"] != "wait":
+            # * Ancien format (rollouts de 2025 : fonction `shell`, `apply_patch` personnalise) : la sortie est
+            #   {"output": ..., "metadata": {"exit_code": N, "duration_seconds": x}}. Le code de sortie decide du statut
+            #   et la duree vient du client ; l'appel et sa sortie y portent le meme horodatage (duree reconstruite nulle).
+            resp = {"output": j["output"] if isinstance(j.get("output"), str) else text, "exit_code": code}
+            secs = meta.get("duration_seconds")
+            if isinstance(secs, (int, float)) and not isinstance(secs, bool) and math.isfinite(secs) and secs >= 0:
+                resp["duration_ms"] = int(round(secs * 1000))
+            evidence = {"rollout_item": "function_call", "status_basis": "function output metadata.exit_code"}
+        else:
+            resp = {"output": text, "success": err is None}
+            if err is not None:
+                resp["error"] = err
+            evidence = {"rollout_item": "function_call", "status_basis": "function output (no exit status): error text or none"}
         if isinstance(j, dict) and j.get("timed_out") is True:
             evidence["timed_out"] = True   # * attente arrivee a echeance : normal, pas un echec
         evidence.update(extra or {})
         self._tool_events(cid, info["tool"], self._args_cache.pop(cid, None), resp, None, ns, None, evidence, with_start=False)
+
+    def _exec_failure_call(self, cid: str, ex: dict[str, Any], failure: tuple[str, str], text: str, ns: int | None) -> None:
+        """Exec en echec ou interrompu dont aucune action imbriquee ne porte l'echec : un appel `exec` (debut a sa ligne
+        d'appel, fin a sa sortie, statut lu en tete de la sortie : `status_basis` = `exec_output`). Sans lui, l'echec
+        n'apparaissait nulle part (appels, erreurs, detecteurs). Un exec qui aboutit, ou dont une action porte l'echec,
+        reste un conteneur : ses actions sont les appels, rien n'est compte deux fois."""
+        status, outcome = failure
+        resp: dict[str, Any] = {"output": text}
+        if status == S.STATUS_INTERRUPTED:
+            resp["interrupted"] = True
+        else:
+            max_err = _as_int(self.cfg.get("max_error_chars"), 400) or 400
+            resp.update(success=False, error=text.strip()[-max_err:])    # * la fin de la sortie porte le diagnostic
+        # * Entree : l'empreinte du script seulement (sa taille va dans l'evidence ; un parametre non autorise y serait
+        #   remplace par une empreinte).
+        tin = {"script_fp": ex["script_fp"]} if ex.get("script_fp") else {}
+        saved = self._src, self._src_identity
+        self._src, self._src_identity = ex.get("source"), ex.get("source_identity")     # * debut : ligne de l'appel
+        try:
+            self._tool_events(cid, "exec", tin, _NO_END, ex.get("start_ns"), None, None, {})
+        finally:
+            self._src, self._src_identity = saved
+        self._tool_events(cid, "exec", tin, resp, None, ns, None,
+                          {"rollout_item": "custom_tool_call", "status_basis": "exec_output", "exec_outcome": outcome,
+                           "exec_actions": len(ex.get("actions") or []), "exec_script_chars": ex.get("script_chars")},
+                          with_start=False)
+        ex["failure_call"] = True
 
     # ------------------------------------------------------------------ tokens
     def _on_token_count(self, p: dict[str, Any], ns: int | None) -> None:
@@ -1565,7 +1953,8 @@ class RolloutReader:
             return
         self.st["tc_last_total"] = key
         self.st["usage_format"] = "token_count"
-        self._on_usage({"usage": info.get("last_token_usage"), "response_id": f"tc-{self.st['responses']}"}, ns, fmt="token_count")
+        self._on_usage({"usage": info.get("last_token_usage"), "response_id": self._rank_id("tc", self.st["responses"])}, ns,
+                       fmt="token_count")
 
     def _on_quota(self, limits: Any, ns: int | None) -> None:
         """Quota du compte ecrit par Codex a chaque reponse (`rate_limits.primary`) : un marqueur quand le pourcentage
@@ -1594,11 +1983,13 @@ class RolloutReader:
                 #   commencent par un token_usage_record) ; le total du fil est marque "mixte" pour verification.
                 self.st["usage_format"] = "mixte"
         u = _usage_numbers(p.get("usage"))
-        rid = p.get("response_id") if isinstance(p.get("response_id"), str) else f"resp-{self.st['responses']}"
+        rid = p.get("response_id") if isinstance(p.get("response_id"), str) else self._rank_id("resp", self.st["responses"])
         response_ref = {"response_id": rid, "source": self._src, "source_identity": self._src_identity,
                         "id_origin": "source_field" if (self._src_identity or {}).get("response_id") == rid else "generated"}
         idx = self.st["responses"]
         self.st["responses"] += 1
+        # * Rang dans le FIL : une page continue la numerotation de sa base (`index_base`, `_page_seed`).
+        gidx = idx + _as_int(self.st.get("index_base"))
         self.st["last_input"] = u["input_tokens"]
         # * Une ligne par reponse du modele : entree (dont cache), sortie, fenetre de contexte. Chaque reponse relit
         #   tout le contexte : c'est ce qui permet d'attribuer ce cout aux sorties d'outils qui y resident.
@@ -1606,7 +1997,7 @@ class RolloutReader:
         rev.update({"client": CLIENT_CODEX, "phase": S.PHASE_USAGE, "session_id": self.session_id, "turn_id": self.st.get("turn_id"),
                     "hook_event_name": "rollout_response_usage", "model": self.st.get("model"),
                     "usage": {"scope": "response", "source": SOURCE, "thread_id": self.meta.get("thread_id"), "agent_id": self.agent_id,
-                              "format": fmt, "index": idx, "response_id": rid, "window": self.st.get("window", 0),
+                              "format": fmt, "index": gidx, "response_id": rid, "window": self.st.get("window", 0),
                               "consumed_outputs": len(self.st["to_consume"]), "emitted_calls": len(self.st["pending_emit"]),
                               **{k: u[k] for k in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens")},
                               # * contrat C1 : ecriture en cache quand Codex la donne (codex-cli 0.16x), sinon None
@@ -1625,23 +2016,28 @@ class RolloutReader:
         for (cid, _size, kind), share in zip(consumed, shares):
             if kind == "exec":
                 # * Un exec n'est pas un appel AgentWatch : sa part (entree consommee, sortie emettrice) est repartie
-                #   sur ses actions imbriquees au prorata de la taille de leurs sorties.
+                #   sur ses actions imbriquees au prorata de la taille de leurs sorties. Exception : un exec en echec sans
+                #   action (`_exec_failure_call`) est lui-meme un appel.
                 ex = self.st["done_execs"].pop(cid, None) or {"actions": [], "emitter": None, "out_tokens": None}
                 acts = ex.get("actions") or []
+                alone = not acts and bool(ex.get("failure_call"))
+                if alone:
+                    acts = [[cid, _size]]     # * exec en echec sans action : l'appel `exec` lui-meme recoit sa part
                 aw = [max(1, int(s)) for _, s in acts]
                 out_tok = ex.get("out_tokens")
                 in_parts = split_exact(share, aw)
                 out_parts = split_exact(out_tok, aw) if isinstance(out_tok, int) else [None] * len(acts)
                 for (iid, _s), a_in, a_out in zip(acts, in_parts, out_parts):
-                    self._usage_obs(iid, a_in, a_out, ex.get("emitter"), rid, idx, ns, len(acts), ex.get("in_tokens"),
-                                    ex.get("delivery"), {"operation_to_emitter": "last_open_exec_in_log",
-                                    "parent_call_id": cid, "parent_source": ex.get("source"),
+                    self._usage_obs(iid, a_in, a_out, ex.get("emitter"), rid, gidx, ns, len(acts), ex.get("in_tokens"),
+                                    ex.get("delivery"), {"operation_to_emitter": "custom_tool_call_id" if alone else
+                                    "last_open_exec_in_log", "parent_call_id": None if alone else cid,
+                                    "parent_source": ex.get("source"),
                                     "parent_source_identity": ex.get("source_identity"),
                                     "emitter": ex.get("emitter_provenance"), "consumer": response_ref,
                                     "output": ex.get("output_provenance")})
             else:
                 self._usage_obs(cid, share, self.st["emit_tokens"].pop(cid, None), self.st["emitters"].pop(cid, None),
-                                rid, idx, ns, 1, self.st.setdefault("emit_input", {}).pop(cid, None),
+                                rid, gidx, ns, 1, self.st.setdefault("emit_input", {}).pop(cid, None),
                                 correlation={"operation_to_emitter": "function_call_id" if kind == "fn" else "unlinked_item",
                                              "emitter": self.st["emit_provenance"].pop(cid, None), "consumer": response_ref,
                                              "output": self.st["output_provenance"].pop(cid, None)})
@@ -1699,13 +2095,16 @@ class RolloutReader:
                              "requests": self.st["responses"], "windows": self.st.get("window", 0) + 1,
                              "messages": self.st.get("messages", 0), "execs_without_actions": self.st.get("execs_without_actions", 0),
                              **t}})
+        if self._page:
+            # * Total de CE fichier seulement : celui du fil entier vient de ses releves par reponse, toutes pages comprises.
+            ev["usage"]["page_id"] = self._page
         if self.st.get("inherited"):
             ev["usage"]["inherited"] = dict(self.st["inherited"])     # * lignes rejouees du parent, hors totaux
         eid = self._event_id("thread-usage", self.st["responses"], t.get("total_tokens"), self.st.get("messages", 0))
         if eid == self.st.get("usage_eid"):
             return      # * rien de nouveau depuis le dernier releve : pas de doublon
         self.st["usage_eid"] = eid
-        self._finish(ev, None, eid)
+        self._finish(ev, self.st.get("activity_ns"), eid)
 
 
 _NO_END = object()
@@ -1720,6 +2119,23 @@ def _raw_int(usage: Any, key: str) -> int | None:
     """Nombre ecrit tel quel par Codex dans un releve d'usage ; None s'il n'y figure pas (jamais un zero suppose)."""
     v = usage.get(key) if isinstance(usage, dict) else None
     return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+# * Echec d'un `exec` entier, lu en tete de sa sortie. Constate le 2026-12-11 sur 251 rollouts (17 512 execs) : "Script
+#   failed" 151 fois (104 sans action imbriquee), "code-mode host is disabled" 70 fois (aucune action), "aborted by user
+#   after N s" 4 fois. "Script running with cell ID N" (exec rendu avant sa fin, suivi par `wait`) n'est pas un echec.
+_EXEC_FAILURES = ((re.compile(r"\AScript failed\b"), S.STATUS_ERROR, "script_failed"),
+                  (re.compile(r"\Acode-mode host is disabled\b"), S.STATUS_ERROR, "code_mode_disabled"),
+                  (re.compile(r"\A(?:Script aborted|aborted by user)\b"), S.STATUS_INTERRUPTED, "aborted"))
+
+
+def exec_failure(text: str) -> tuple[str, str] | None:
+    """(statut, issue) d'un exec en echec ou interrompu d'apres la tete de sa sortie ; None sinon."""
+    head = text.lstrip()[:80]
+    for rx, status, outcome in _EXEC_FAILURES:
+        if rx.match(head):
+            return status, outcome
+    return None
 
 
 def _function_error(text: str, tool: str) -> tuple[str | None, Any]:
@@ -1742,7 +2158,27 @@ def state_path(home: str) -> str:
     return os.path.join(home, STATE_DIRNAME, STATE_FILENAME)
 
 
-def load_state(home: str) -> dict[str, Any]:
+# * Etat garde en memoire par le collecteur continu entre deux passages (`import_changed_rollouts(reuse_state=True)`) :
+#   relu seulement si le fichier a change sur disque (date, taille, inode) depuis. A pleine echelle (251 rollouts
+#   suivis, 1 Mo de JSON), la relecture coutait 25 a 40 ms a chaque passage, meme sans rien a lire.
+_KEPT_STATE: dict[str, tuple[tuple[int, int, int] | None, dict[str, Any]]] = {}
+
+
+def _state_stamp(home: str) -> tuple[int, int, int] | None:
+    try:
+        st = os.stat(longpath(state_path(home)))
+    except OSError:
+        return None
+    return st.st_mtime_ns, st.st_size, st.st_ino
+
+
+def load_state(home: str, reuse: bool = False) -> dict[str, Any]:
+    """Etat de l'import. `reuse` : l'etat garde par `keep_state` s'il n'a pas change sur disque depuis ; il est retire
+    de la memoire (un passage interrompu par une exception ne laisse pas un etat a moitie modifie)."""
+    if reuse:
+        kept = _KEPT_STATE.pop(home, None)
+        if kept is not None and kept[0] is not None and kept[0] == _state_stamp(home):
+            return kept[1]
     try:
         with open(longpath(state_path(home)), encoding="utf-8") as fh:
             obj = json.load(fh)
@@ -1751,9 +2187,16 @@ def load_state(home: str) -> dict[str, Any]:
         return {}
 
 
+def keep_state(home: str, state: dict[str, Any]) -> None:
+    """Garde `state`, identique au fichier sur disque, pour le prochain `load_state(home, reuse=True)`."""
+    _KEPT_STATE[home] = (_state_stamp(home), state)
+
+
 def save_state(home: str, state: dict[str, Any]) -> None:
     os.makedirs(longpath(os.path.join(home, STATE_DIRNAME)), exist_ok=True)
     atomic_write_json(state_path(home), state)
+    from agentwatch.collector import reimport as RI
+    RI.note(home, CLIENT_CODEX, RI.codex_readers(state))     # * sessions lues par un lecteur anterieur (`sessions`)
 
 
 def import_rollout(store: EventStore, cfg: dict[str, Any], key: bytes, path: str, prev: dict[str, Any] | None,
@@ -1768,6 +2211,8 @@ def import_rollout(store: EventStore, cfg: dict[str, Any], key: bytes, path: str
         summary["error"] = f"{type(exc).__name__}: {exc}"
         return prev or {}, [], summary
     state = dict(prev or {})
+    state.pop("reimport", None)          # * marque de relecture (`reimport`) : l'etat repart de l'octet 0
+    state.pop("prev", None)
     complete = True
     if state.get("sig") and list(state["sig"]) == sig:
         reader = RolloutReader(path, store, cfg, key, state)
@@ -1826,7 +2271,9 @@ def _read_new_lines(store: EventStore, cfg: dict[str, Any], key: bytes, path: st
     start = int(state.get("offset", 0) or 0)
     fh, begin = _open_from(path, start, sig, summary)
     if begin != start:
-        state, start = {}, begin
+        state, start = _restart_state(state), begin
+    elif not start:
+        state = {**state, "reader": READER_VERSION}     # * lu depuis son debut par ce lecteur
     pos, complete, partial, damaged = start, True, False, None
     try:
         reader = RolloutReader(path, store, cfg, key, state)
@@ -1957,6 +2404,10 @@ class background_priority:
                 pass
 
 
+def _token_key(thread_id: str, page: Any) -> str:
+    return f"{thread_id}_{page}" if isinstance(page, str) and page else thread_id
+
+
 class LiveDigest:
     """Resume de ce que Codex vient de faire, a partir des evenements d'une lecture (suivi en direct)."""
 
@@ -1966,12 +2417,14 @@ class LiveDigest:
             m = (st or {}).get("meta") or {}
             if m.get("thread_id"):
                 self.names[m["thread_id"]] = (m.get("agent_nickname") or "principal") if m.get("parent_id") else "principal"
-        # * Base des tokens : totaux deja lus de chaque fil (seul l'accroissement est ensuite affiche).
+        # * Base des tokens : totaux deja lus de chaque fichier de fil (seul l'accroissement est ensuite affiche). Les
+        #   pages d'un fil ont chacune leur total : la cle porte la page.
         self.tokens: dict[str, int] = {}
         for st in (load_state(home).get("files") or {}).values():
             m = (st or {}).get("meta") or {}
             if m.get("thread_id"):
-                self.tokens[m["thread_id"]] = int(((st or {}).get("totals") or {}).get("total_tokens") or 0)
+                page = (m.get("page") or {}).get("page_id") if isinstance(m.get("page"), dict) else None
+                self.tokens[_token_key(m["thread_id"], page)] = int(((st or {}).get("totals") or {}).get("total_tokens") or 0)
         self.reset()
 
     def reset(self) -> None:
@@ -2013,7 +2466,7 @@ class LiveDigest:
                 self.user_messages += 1
             elif ph == S.PHASE_USAGE and (ev.get("usage") or {}).get("scope") != "response":
                 u = ev.get("usage") or {}
-                tid = str(u.get("thread_id") or "?")
+                tid = _token_key(str(u.get("thread_id") or "?"), u.get("page_id"))
                 total = int(u.get("total_tokens") or 0)
                 if tid in self.tokens:
                     self.token_delta += max(0, total - self.tokens[tid])
@@ -2040,19 +2493,20 @@ class LiveDigest:
 
 def adopt_moved(files: dict[str, Any], found: list[str]) -> int:
     """Etat d'un fil suivi dont le fichier a change de chemin (meme fil, autre dossier) : repris sous sa nouvelle cle,
-    au meme octet. La compression par Codex ne change pas la cle (`state_key`) ; un deplacement, si."""
+    au meme octet. La compression par Codex ne change pas la cle (`state_key`) ; un deplacement, si. Le fichier est
+    reconnu a son nom (fil, et page : les pages d'un fil partagent son identifiant)."""
     keys = {state_key(p): p for p in found}
     lost: dict[str, str] = {}
     for k, st in files.items():
         if k not in keys:
-            tid = ((st or {}).get("meta") or {}).get("thread_id") or _thread_id_from_path(k)
-            if tid:
-                lost[tid] = k
+            fid = _file_identity(k) or ((st or {}).get("meta") or {}).get("thread_id")
+            if fid:
+                lost[fid] = k
     moved = 0
     for k, p in keys.items():
-        tid = _thread_id_from_path(p) if lost and k not in files else None
-        if tid and tid in lost:
-            files[k] = files.pop(lost.pop(tid))
+        fid = _file_identity(p) if lost and k not in files else None
+        if fid and fid in lost:
+            files[k] = files.pop(lost.pop(fid))
             moved += 1
     return moved
 
@@ -2145,27 +2599,269 @@ def live_first(paths: list[str], state: dict[str, Any], now_ns: int | None = Non
 
 
 def import_changed_rollouts(store: EventStore, cfg: dict[str, Any], days: float | None = None, sink: Any = None,
-                            deadline: float | None = None, max_bytes: int | None = None) -> dict[str, Any]:
+                            deadline: float | None = None, max_bytes: int | None = None,
+                            reuse_state: bool = False) -> dict[str, Any]:
     """Passage incremental : rollouts nouveaux ou modifies seulement (`plan_rollouts`), dans l'ordre `live_first`, puis
     import. Un passage sans changement n'ouvre aucun rollout et ne reecrit pas l'etat. `deadline` et `max_bytes` :
-    voir `import_rollouts`. Resultat : celui d'`import_rollouts`, plus files_checked, skipped_unchanged,
+    voir `import_rollouts`. `reuse_state` (collecteur continu) : l'etat reste en memoire d'un passage au suivant, relu
+    seulement s'il a change sur disque. Resultat : celui d'`import_rollouts`, plus files_checked, skipped_unchanged,
     outside_window, skipped_zstd, duration_ms."""
     t0 = time.perf_counter()
     home = store.home_s
-    state = load_state(home)
+    state = load_state(home, reuse=reuse_state)
     todo, stats = plan_rollouts(cfg, state, days)
+    settled: dict[str, Any] = {"errors": []}
+    if state.get("reimport") and _settle_reimports(store, state, cfg, settled):
+        stats["seen_changed"] = True     # * relecture annulee (deja enregistree) : rien d'autre a noter
     if todo:
         out = import_rollouts(store, cfg, live_first(todo, state), sink=sink, state=state, deadline=deadline,
                               max_bytes=max_bytes)
     else:
         out = {"files": 0, "lines": 0, "events": 0, "bytes": 0, "sessions": {}, "errors": [], "skipped_zstd": 0,
                "deferred": 0, "more": 0, "read_paths": []}
-        if stats["seen_changed"] or stats["moved"]:
+        # * Session fantome d'une page deja relue, dont le deplacement a echoue (ou laissee en attente par une version
+        #   precedente) : retentee meme si aucun rollout n'a change. Sans attente, rien n'est ouvert ni reecrit.
+        retired = _retire_pending(store, state, out) if state.get("phantom_pages") else False
+        if stats["seen_changed"] or stats["moved"] or retired:
             save_state(home, state)
+        else:
+            from agentwatch.collector import reimport as RI
+            RI.note_once(home, CLIENT_CODEX, lambda: RI.codex_readers(state))    # * store d'une version anterieure
     stats.pop("seen_changed")
+    out["errors"] = settled["errors"] + out["errors"]
     out.update(stats, skipped_zstd=stats["skipped_zstd"] + out.get("skipped_zstd", 0), files_read=out["files"],
                duration_ms=round((time.perf_counter() - t0) * 1000, 1))
+    if reuse_state and not out["errors"]:
+        keep_state(home, state)     # * passage sans erreur : l'etat en memoire est celui du disque
     return out
+
+
+def _retire(store: EventStore, state: dict[str, Any], norm: str, out: dict[str, Any], root: str | None = None) -> bool:
+    """Retire la session fantome en attente de la page `norm` (`state["phantom_pages"]`) : False si le deplacement est
+    refuse pour l'instant (la page attend), True sinon (deplacee, rien a deplacer, ou dossier garde en place parce
+    qu'il contient d'autres evenements). `root` : session de la page lue dans son session_meta."""
+    pending = state.get("phantom_pages") or {}
+    phantom = pending.get(norm)
+    if phantom is None:
+        return True
+    if phantom == root:
+        pending.pop(norm)          # ? jamais vu : la page porte l'identifiant de sa propre session, rien a retirer
+        if not pending:
+            state.pop("phantom_pages", None)
+        return True
+    outcome, where = retire_phantom_session(store, phantom)
+    if outcome == "failed":
+        return False
+    pending.pop(norm)
+    if not pending:
+        state.pop("phantom_pages", None)
+    out.setdefault("retired_sessions", []).append(phantom)
+    store.write_diagnostic("rollout_page_session_retired", {
+        "client": CLIENT_CODEX, "source": SOURCE, "session": phantom, "outcome": outcome,
+        "file": RIO.logical_name(os.path.basename(norm)), "moved_to": where,
+        "note": ("page d'un fil lue par une version anterieure comme une session a part ; relue sous son fil"
+                 + (" ; dossier laisse en place : il contient d'autres evenements" if outcome == "kept" else ""))})
+    return True
+
+
+def _retire_pending(store: EventStore, state: dict[str, Any], out: dict[str, Any]) -> bool:
+    """Sessions fantomes en attente dont la page est deja relue sous son fil (son etat n'est plus celui d'une version
+    anterieure) : retirees maintenant. Une page encore a relire retire la sienne juste avant sa relecture
+    (`import_rollouts`). True si l'attente a change (etat a enregistrer)."""
+    files = state.get("files") or {}
+    before = dict(state.get("phantom_pages") or {})
+    for norm in list(before):
+        st = files.get(norm)
+        # * page marquee (`reimport`) : pas encore relue, sa session fantome reste jusqu'a sa relecture
+        if isinstance(st, dict) and not st.get("reimport") and not phantom_of(norm, st):
+            _retire(store, state, norm, out, (st.get("meta") or {}).get("root_id"))
+    if not state.get("phantom_pages"):
+        state.pop("phantom_pages", None)
+    return before != (state.get("phantom_pages") or {})
+
+
+def _waiting_jobs(state: dict[str, Any]) -> bool:
+    """Relecture dont les anciens segments ne sont pas encore mis de cote, ou dont l'annulation n'est pas finie."""
+    return any(isinstance(j, dict) and (not j.get("moved") or j.get("undo")) for j in (state.get("reimport") or {}).values())
+
+
+def _marked(files: dict[str, Any], sid: str) -> list[str]:
+    return [k for k, st in files.items() if isinstance(st, dict) and st.get("reimport") and str(st["reimport"]) == sid]
+
+
+def _unreadable_marked(files: dict[str, Any], sid: str) -> list[str]:
+    """Fichiers marques d'une session qui ne pourront pas etre relus ici : disparus, ou compresses par Codex (fil
+    inactif) sans decompresseur (Python 3.11 a 3.13 sans le paquet zstandard, collecteur lance par un autre
+    interpreteur). L'import les saute : la relecture attendrait pour toujours, leurs anciens evenements absents du
+    store actif. A n'appeler que si le dossier des rollouts existe."""
+    zst_ok = None
+    out = []
+    for k in _marked(files, sid):
+        path = RIO.existing(k)
+        if path is not None and RIO.is_compressed(path):
+            zst_ok = zstd_support()[0] if zst_ok is None else zst_ok
+            if zst_ok:
+                continue
+        elif path is not None:
+            continue
+        out.append(k)
+    return out
+
+
+def _set_aside_for(store: EventStore, state: dict[str, Any], sid: str, out: dict[str, Any], cfg: dict[str, Any]) -> bool:
+    """Session marquee pour relecture (`reimport`) : ses segments d'import de rollout sont mis de cote (deplaces, jamais
+    supprimes) UNE fois, avant la lecture du PREMIER fichier de la session (marque ou non : sous-agent ne depuis la
+    marque, fil jamais lu, base d'une page), dans le dossier fixe du travail, et l'etat est enregistre aussitot : les
+    segments ecrits ensuite sont ceux de la relecture, jamais deplaces a leur tour. Juste avant : chaque fichier marque
+    doit encore exister et pouvoir etre lu ici (`_unreadable_marked`), sinon la relecture est annulee
+    (`undo_reimport`). False : rien n'est relu (deplacement refuse pour l'instant, ou relecture annulee)."""
+    from agentwatch.collector import reimport as RI
+    job = state.setdefault("reimport", {}).setdefault(sid, {})
+    if job.get("moved"):
+        return True
+    if os.path.isdir(longpath(sessions_dir(cfg))):        # ! dossier absent (disque non monte) : rien n'a disparu
+        if _unreadable_marked(state.get("files") or {}, sid):
+            undo_reimport(store, state, sid, out)       # * gardee telle quelle (comptee, `doctor`)
+            return False
+    if not job.get("id"):
+        job["id"] = time.time_ns()       # * travail d'une version precedente : dossier fixe enregistre d'abord
+        try:
+            save_state(store.home_s, state)
+        except OSError as exc:
+            out["errors"].append(f"etat des rollouts non enregistre ({exc}) ; session {sid} relue au prochain passage")
+            return False
+    outcome, dest = RI.set_aside(store, CLIENT_CODEX, sid, "-rollout", RI.job_dest(store.home_s, CLIENT_CODEX, sid, job["id"]))
+    if outcome == "failed":
+        out["errors"].append(f"session {sid} : anciens segments non deplaces ({dest}) ; relue au prochain passage")
+        return False
+    job.update(moved=True, moved_to=dest, time=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+    out.setdefault("reimported_sessions", []).append(sid)
+    try:
+        save_state(store.home_s, state)
+    except OSError as exc:
+        # * Etat non enregistre : le fichier attend. Un nouveau processus deplacerait au plus les segments de cette
+        #   relecture, dans le meme dossier, et relirait le fichier de zero (marque gardee) : rien de compte deux fois.
+        out["errors"].append(f"etat des rollouts non enregistre ({exc}) ; session {sid} relue au prochain passage")
+        return False
+    return True
+
+
+def undo_reimport(store: EventStore, state: dict[str, Any], sid: str, out: dict[str, Any]) -> bool:
+    """Relecture d'une session annulee (un de ses fichiers a disparu depuis la marque : fil archive, nettoyage) : la
+    session redevient ce qu'elle etait avant, gardee telle quelle (`reimport_kept`) ; rien n'est supprime. Etapes,
+    chacune reprise telle quelle apres une interruption : 1. relecture deja commencee : ses segments mis de cote
+    (`<dossier>-relecture`), enregistre (`undo`) avant 2. anciens segments remis depuis le dossier du travail, puis
+    3. etat de chaque fichier d'avant la marque (marque, ou `prev` du travail pour un fichier deja relu) ; un fil lu
+    depuis la mise de cote (sous-agent ne depuis, fil jamais lu) est oublie : ses evenements sont dans la relecture
+    mise de cote, il sera lu de nouveau. False : etape refusee, retentee au passage suivant."""
+    from agentwatch.collector import reimport as RI
+    jobs = state.get("reimport") or {}
+    job = jobs.get(sid)
+    if not isinstance(job, dict):
+        return True
+    home = store.home_s
+    dest = RI.job_dest(home, CLIENT_CODEX, sid, job["id"]) if job.get("id") else job.get("moved_to")
+    if job.get("moved") and job.get("undo") is not True:
+        if not job.get("undo"):
+            # ! Intention enregistree AVANT le premier deplacement : coupee juste apres (Ctrl-C, coupure de courant),
+            #   l'annulation est finie au passage suivant meme si le fichier est revenu, au lieu d'une relecture
+            #   terminee sans les segments deja mis de cote.
+            job["undo"] = "aside"
+            try:
+                save_state(home, state)
+            except OSError as exc:
+                job.pop("undo", None)
+                out["errors"].append(f"etat des rollouts non enregistre ({exc}) ; annulation de {sid} reprise au "
+                                     "prochain passage")
+                return False
+        err = RI.move_new_aside(store, CLIENT_CODEX, sid, "-rollout",
+                                dest or RI.job_dest(home, CLIENT_CODEX, sid, f"annule-{time.time_ns()}"))
+        if err:
+            out["errors"].append(f"session {sid} : relecture non annulee ({err}) ; retentee au prochain passage")
+            return False
+        job["undo"] = True
+        try:
+            save_state(home, state)
+        except OSError as exc:
+            out["errors"].append(f"etat des rollouts non enregistre ({exc}) ; annulation de {sid} reprise au prochain passage")
+            return False
+    err = RI.move_back(store, CLIENT_CODEX, sid, "-rollout", dest) if dest else None
+    if err:
+        out["errors"].append(f"session {sid} : anciens segments non remis ({err}) ; retente au prochain passage")
+        return False
+    files = state.setdefault("files", {})
+    done = job.get("prev") or {}
+    pages = state.get("phantom_pages") or {}
+    restore: dict[str, Any] = {}
+    for k, st in list(files.items()):
+        if not isinstance(st, dict):
+            continue
+        if st.get("reimport") and str(st["reimport"]) == sid:
+            restore[k] = st.get("prev")
+        elif k in done:
+            restore[k] = done[k]
+        elif job.get("moved") and RI._codex_root(k, st) == sid:
+            restore[k] = None
+    for k, prev in restore.items():
+        phantom = phantom_of(k, prev) if isinstance(prev, dict) else None
+        if phantom:
+            # ! page dont la session fantome a ete retiree avant sa relecture : remise avec l'etat d'avant, sinon ses
+            #   evenements ne seraient plus que dans les dossiers mis de cote
+            err = unretire_phantom_session(store, str(phantom))
+            if err:
+                out["errors"].append(f"session {phantom} : session de page non remise ({err}) ; retente au prochain passage")
+                return False
+    for k, prev in restore.items():
+        if isinstance(prev, dict):
+            files[k] = prev
+        else:
+            files.pop(k)
+        pages.pop(k, None)               # * page remise comme avant : sa session fantome reste (ou sera relue)
+    if not pages:
+        state.pop("phantom_pages", None)
+    jobs.pop(sid, None)
+    if not jobs:
+        state.pop("reimport", None)
+    state["reimport_kept"] = sorted(set(state.get("reimport_kept") or []) | {sid})
+    out.setdefault("undone_sessions", []).append(sid)
+    try:
+        save_state(home, state)
+    except OSError as exc:
+        out["errors"].append(f"etat des rollouts non enregistre ({exc}) ; annulation de {sid} reprise au prochain passage")
+        return False
+    return True
+
+
+def _settle_reimports(store: EventStore, state: dict[str, Any], cfg: dict[str, Any], out: dict[str, Any]) -> bool:
+    """Relectures commencees dont un fichier a disparu depuis la marque, ou dont un fichier encore marque ne peut plus
+    etre lu ici (`_unreadable_marked` : compresse sans decompresseur) : annulees (`undo_reimport`), meme si plus aucun
+    fichier de la session n'est a lire (sinon le travail ne finirait jamais). Seulement s'il y a un travail en cours."""
+    jobs = state.get("reimport") or {}
+    if not jobs or not os.path.isdir(longpath(sessions_dir(cfg))):
+        return False
+    files = state.get("files") or {}
+    changed = False
+    for sid in list(jobs):
+        done = [k for k in ((jobs[sid] or {}).get("prev") or {}) if k in files]
+        # * annulation commencee (1re etape faite) : terminee meme si le fichier est revenu depuis
+        if ((jobs[sid] or {}).get("undo") or any(RIO.existing(k) is None for k in done)
+                or _unreadable_marked(files, str(sid))):
+            changed = undo_reimport(store, state, str(sid), out) or changed
+    return changed
+
+
+def _end_reimports(state: dict[str, Any]) -> bool:
+    """Relectures dont plus aucun fichier ne porte la marque (tous relus au moins en partie) : retirees de l'etat."""
+    jobs = state.get("reimport")
+    if not jobs:
+        return False
+    marked = {str(st.get("reimport")) for st in (state.get("files") or {}).values() if isinstance(st, dict) and st.get("reimport")}
+    gone = [sid for sid in jobs if sid not in marked]
+    for sid in gone:
+        jobs.pop(sid)
+    if not jobs:
+        state.pop("reimport", None)
+    return bool(gone)
 
 
 def import_rollouts(store: EventStore, cfg: dict[str, Any], paths: list[str], sink: Any = None,
@@ -2193,19 +2889,91 @@ def import_rollouts(store: EventStore, cfg: dict[str, Any], paths: list[str], si
     #   sans borne (`budget` 0, import complet), un rollout de 600 Mo gardait tous ses evenements en memoire.
     step = min(budget, CHUNK_BYTES) if budget else CHUNK_BYTES
     zst_ok = zstd_support()[0]
+    paths = _bases_first(list(paths))
+    saved: tuple[dict[str, Any], dict[str, Any] | None] | None = None
+    # * Relecture dont les anciens segments ne sont pas encore mis de cote (ou dont l'annulation n'est pas finie) : la
+    #   session de CHAQUE fichier est cherchee (sinon aucune lecture d'en-tete : un passage sans travail en attente
+    #   reste sans cout).
+    waiting = _waiting_jobs(state)
+    # * Sessions dont la relecture est annulee (`undone` : fichier marque disparu ou illisible ; `undone_keys` : ses
+    #   fichiers, connus par leur cle, pas par leur session relue dans le fichier : une page fantome disparue se
+    #   rattacherait a un autre fil) ou dont la mise de cote est refusee (`refused`) dans ce passage : leurs autres
+    #   fichiers ne sont pas lus avant le passage suivant.
+    undone: set[str] = set()
+    undone_keys: set[str] = set()
+    refused: set[str] = set()
     for i, path in enumerate(paths):
         if deadline is not None and i and time.monotonic() >= deadline:
-            out["deferred"] = len(paths) - i
+            out["deferred"] += len(paths) - i
             break
         if not zst_ok and RIO.is_compressed(path):
             out["skipped_zstd"] += 1
             continue
         norm = state_key(path)
+        if norm in undone_keys:
+            out["deferred"] += 1
+            continue
         done = {"lines": 0, "events": 0, "bytes": 0}
         summ: dict[str, Any] = {}
+        st = files.get(norm)
+        phantom = phantom_of(path, st)
+        seed = None
+        if rollout_ids(path)[1] and (phantom or _needs_seed(st)):
+            # * Page sans rang de depart (jamais lue, fantome, relue, ou vue vide) : sa base donne sa numerotation.
+            ready, seed = _page_seed(files, path)
+            if not ready:
+                out["deferred"] += 1      # * page dont la base est lue par tranches : au passage suivant
+                continue
+        mark = st.get("reimport") if isinstance(st, dict) else None
+        root = str(mark) if mark else (_root_of(path, state) if waiting or undone or refused else None)
+        if root and (str(root) in undone or str(root) in refused):
+            out["deferred"] += 1          # * relecture annulee ou mise de cote refusee : fichier lu au passage suivant
+            continue
+        job = (state.get("reimport") or {}).get(str(root)) if root else None
+        if isinstance(job, dict) and job.get("undo"):
+            out["deferred"] += 1          # * annulation commencee, etape refusee : rien n'est relu avant sa fin
+            continue
+        if mark or (isinstance(job, dict) and not job.get("moved")):
+            # ! AVANT la lecture de tout fichier de la session, marque ou non (sous-agent ne depuis la marque, base
+            #   d'une page, fil jamais lu) : ses segments ecrits plus tot seraient deplaces avec les anciens et perdus.
+            keys = (set() if isinstance(job, dict) and job.get("moved")       # * deja mise de cote : jamais annulee ici
+                    else set(_marked(files, str(root))) | set(((job or {}).get("prev") or {}) if isinstance(job, dict) else ()))
+            if not _set_aside_for(store, state, str(root), out, cfg):
+                out["deferred"] += 1      # * segments de la session pas encore mis de cote, ou relecture annulee
+                if str(root) not in (state.get("reimport") or {}):
+                    # * annulee (fichier marque disparu ou illisible) : etats d'avant la marque remis ; ses autres
+                    #   fichiers ne sont pas lus dans ce passage (celui qui a disparu ferait une erreur de collecte)
+                    undone.add(str(root))
+                    undone_keys |= keys
+                else:
+                    refused.add(str(root))    # * une erreur, pas une par fichier : retentee au passage suivant
+                continue
+            waiting = _waiting_jobs(state)
+            if mark:
+                # * etat d'avant la marque garde par le travail jusqu'a sa fin (annulation : tout remettre)
+                state["reimport"][str(mark)].setdefault("prev", {})[norm] = st.get("prev")
+        if phantom:
+            # * Page lue par une version anterieure comme un fil a part (session fantome) : relue en entier sous son fil
+            #   (identifiants d'evenement propres a la page : aucun doublon). La session fantome est retiree (deplacee)
+            #   AVANT la relecture : un passage borne ne compte jamais les memes appels deux fois. Deplacement refuse
+            #   (fichier ouvert sous Windows) : la page garde son ancien etat et attend le passage suivant.
+            state.setdefault("phantom_pages", {})[norm] = phantom
+        if norm in (state.get("phantom_pages") or {}):
+            from agentwatch.collector import reimport as RI
+            src = RIO.existing(path)
+            if src is None or not RI._readable(src):
+                # ! Page absente ou illisible ici : sa session fantome n'est jamais retiree sans relecture de la page
+                #   (ses evenements ne seraient plus que dans le dossier des sessions retirees).
+                out["deferred"] += 1
+                continue
+            if not _retire(store, state, norm, out, _root_of(path)):
+                out["deferred"] += 1
+                continue
+            if phantom:
+                files[norm] = st = {}     # * etat vide (pas d'etat : la fenetre `days` pourrait l'ecarter) : relu de zero
         while True:
             try:
-                new_state, events, summ = import_rollout(store, cfg, key, path, files.get(norm), step)
+                new_state, events, summ = import_rollout(store, cfg, key, path, _with_seed(files.get(norm), seed), step)
             except Exception as exc:  # noqa: BLE001 - un rollout illisible ne bloque pas les autres
                 out["errors"].append(f"{os.path.basename(path)} : {type(exc).__name__}: {exc}")
                 break                 # * tranches deja ecrites : comptees ci-dessous
@@ -2217,13 +2985,17 @@ def import_rollouts(store: EventStore, cfg: dict[str, Any], paths: list[str], si
                 merge_segments(store, summ.get("session_id"), int(rcfg.get("max_segments", 30) or 30))
             files[norm] = new_state
             seen.pop(norm, None)
+            for k in done:
+                done[k] += summ[k]
+            # * La trace du passage part avec la tranche : si rien ne change ensuite, la fin du passage ne reecrit pas
+            #   l'etat une seconde fois (1 Mo a pleine echelle, avec fsync, a chaque passage du suivi en direct).
+            saved = _run_trace(len(paths), out, done)
+            _stamp_run(state, saved)
             save_state(home, state)
             if sink is not None and events:
                 sink(summ, events)
             if summ.get("warning"):
                 out["errors"].append(f"{os.path.basename(path)} : {summ['warning']}")
-            for k in done:
-                done[k] += summ[k]
             if (not summ.get("more") or (budget and done["bytes"] >= budget)
                     or (deadline is not None and time.monotonic() >= deadline)):
                 break
@@ -2238,19 +3010,42 @@ def import_rollouts(store: EventStore, cfg: dict[str, Any], paths: list[str], si
             sess = out["sessions"].setdefault(summ.get("session_id") or "?", {"threads": 0, "events": 0})
             sess["threads"] += 1
             sess["events"] += done["events"]
+    phantoms_changed = _retire_pending(store, state, out) if state.get("phantom_pages") else False
+    phantoms_changed = _end_reimports(state) or phantoms_changed
     # * Trace du passage, pour verifier apres coup la derniere collecte et ses erreurs (`doctor`). Les erreurs des
     #   passages precedents sont gardees (20 au plus) avec leur date : une erreur passee ne disparait pas en silence.
-    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    state["last_run"] = {"time": now, "files_checked": len(paths), "files_read": out["files"], "lines": out["lines"],
-                         "events": out["events"], "errors": len(out["errors"])}
-    if out["skipped_zstd"]:
-        state["last_run"]["skipped_zstd"] = out["skipped_zstd"]
-    if out["events"]:
-        state["last_import"] = {"time": now, "files": out["files"], "events": out["events"]}
-    if out["errors"]:
-        state["errors"] = ([{"time": now, "error": e[:300]} for e in out["errors"]] + list(state.get("errors") or []))[:20]
-    try:
-        save_state(home, state)
-    except OSError as exc:
-        out["errors"].append(f"etat de l'import non enregistre : {type(exc).__name__}: {exc}")
+    #   Deja enregistree avec la derniere tranche si rien n'a change depuis : un seul enregistrement par passage.
+    trace = _run_trace(len(paths), out)
+    if out["errors"] or trace != saved or phantoms_changed:   # * fantomes retires, relecture finie : a enregistrer
+        now = _stamp_run(state, trace)
+        if out["errors"]:
+            state["errors"] = ([{"time": now, "error": e[:300]} for e in out["errors"]] + list(state.get("errors") or []))[:20]
+        try:
+            save_state(home, state)
+        except OSError as exc:
+            out["errors"].append(f"etat de l'import non enregistre : {type(exc).__name__}: {exc}")
     return out
+
+
+def _run_trace(files_checked: int, out: dict[str, Any],
+               done: dict[str, int] | None = None) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """(last_run, last_import) d'un passage, sans leur heure. `done` : tranches deja lues du fichier en cours, pas encore
+    comptees dans `out`."""
+    d = done or {}
+    files = out["files"] + bool(d.get("lines"))
+    lines, events = out["lines"] + d.get("lines", 0), out["events"] + d.get("events", 0)
+    run = {"files_checked": files_checked, "files_read": files, "lines": lines, "events": events,
+           "errors": len(out["errors"])}
+    if out["skipped_zstd"]:
+        run["skipped_zstd"] = out["skipped_zstd"]
+    return run, ({"files": files, "events": events} if events else None)
+
+
+def _stamp_run(state: dict[str, Any], trace: tuple[dict[str, Any], dict[str, Any] | None]) -> str:
+    """Ecrit la trace `_run_trace` dans l'etat, a l'heure presente ; rend cette heure."""
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    run, imported = trace
+    state["last_run"] = {"time": now, **run}
+    if imported:
+        state["last_import"] = {"time": now, **imported}
+    return now

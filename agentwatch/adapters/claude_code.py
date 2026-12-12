@@ -137,6 +137,28 @@ class ClaudeCodeAdapter:
             ev["session_meta"]["effort"] = effort
         return ev
 
+    def parse_tool_end(self, start: dict[str, Any], payload: dict[str, Any], ctx: Any) -> dict[str, Any]:
+        """Fin d'appel (PostToolUse, PostToolUseFailure) sans relire l'entree : `start` est l'evenement rendu par
+        `parse_hook_payload` pour le debut du MEME appel (payload identique hors `hook_event_name`, `tool_input` compris,
+        meme contexte), non modifie depuis ; il est repris (et modifie) puis seule la reponse de `payload` est lue.
+
+        # * Meme resultat que `parse_hook_payload(payload)` : l'entete et la partie entree de `_parse_tool` ne lisent
+        #   que des champs communs aux deux payloads. Sert a l'import des transcripts, ou la fin suit son debut."""
+        fresh = S.empty_event()
+        ev = start
+        for k in ("event_id", "received_time", "received_time_ns"):
+            ev[k] = fresh[k]
+        name = payload.get("hook_event_name")
+        ev["hook_event_name"] = name if isinstance(name, str) else None
+        ev["phase"] = _PHASES.get(ev["hook_event_name"] or "", S.PHASE_UNKNOWN)
+        ev["evidence"] = {"payload_keys": sorted(str(k) for k in list(payload)[:40]),     # * en tete, comme a la lecture
+                          **{k: v for k, v in ev["evidence"].items() if k != "payload_keys"}}
+        if ev["phase"] == S.PHASE_END:
+            self._parse_response(ev, payload, ctx)
+        elif ev["phase"] == S.PHASE_FAILURE:
+            self._parse_failure(ev, payload, ctx)
+        return ev
+
     # ------------------------------------------------------------------ attentes
     def _parse_activity(self, ev: dict[str, Any], payload: dict[str, Any], ctx: Any) -> None:
         """Notification et PermissionRequest : marqueurs d'attente, sans aucun texte.
@@ -321,15 +343,22 @@ class ClaudeCodeAdapter:
         if err:
             ev["error_summary"] = err
         if ev["tool_category"] == S.CAT_MCP and status == S.STATUS_SUCCESS and not err:
-            hint = base.mcp_error_hint(resp)
+            hint, failed_state = base.mcp_result_hints(resp)
             if hint:
                 # * Le statut reste celui du client (succes) ; l'indice permet a l'analyse de
                 #   traiter l'appel comme un echec probable et d'en tirer une signature.
                 ev["evidence"]["error_hint"] = "mcp response text looks like an error although isError=false (heuristic)"
                 ev["error_summary"] = hint[: int(cfg.get("max_error_chars", 400))]
+            elif failed_state:
+                ev["evidence"]["payload_failed_state"] = failed_state[:200]   # * etat de l'objet decrit, pas un echec
         _client_duration(ev, payload, resp)
         if isinstance(resp, dict) and ev["tool_name"] in ("Agent", "Task"):
             self._parse_agent_response(ev, resp)
+        if (isinstance(resp, dict) and (ev["tool_name"] == "Workflow" or resp.get("taskType") == "local_workflow")
+                and isinstance(resp.get("runId"), str) and resp["runId"]):
+            # * Outil Workflow : identifiant de l'execution, nom du dossier `subagents/workflows/<runId>/` de ses agents
+            #   (lien exact entre l'appel et les sous-agents qu'il lance).
+            ev["evidence"]["workflow_run_id"] = resp["runId"][:80]
         if isinstance(resp, dict):
             ev["output_truncated"] = resp.get("truncated") if isinstance(resp.get("truncated"), bool) else None
             if ev["tool_category"] == S.CAT_SHELL:

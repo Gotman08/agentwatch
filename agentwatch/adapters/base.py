@@ -201,9 +201,24 @@ def mcp_error_hint(resp: Any) -> str | None:
     #   `{"erreur": null, ...}` quand tout va bien ; le mot "erreur" de la CLE faisait passer 188 attentes
     #   d'un job SLURM en file pour 188 pannes. Il faut un champ d'erreur non vide ou un statut d'echec.
     """
+    return mcp_result_hints(resp)[0]
+
+
+def mcp_result_hints(resp: Any) -> tuple[str | None, str | None]:
+    """(indice d'erreur de l'appel, etat d'echec decrit par une reponse qui se dit reussie) d'une reponse MCP.
+
+    # ! Constate le 2026-12-11 : `{"ok": true, "etat": "FAILED", ...}` (diagnose_job), `{"found": true, "state":
+    #   "FAILED"}` (job_efficiency), `{"ok": true, "errors": [...]}` (recherche dont une source a echoue). L'outil a
+    #   marche ; l'echec est celui de l'objet decrit (job SLURM) ou il est partiel. Ces reponses passaient pour des
+    #   echecs de l'appel (boucles d'erreurs, taux d'echec MCP). Avec un drapeau de reussite au premier niveau (`ok`,
+    #   `success` ou `found` vrai, aucun faux), seul un champ d'erreur non vide de ce niveau reste une erreur ; le
+    #   reste est rendu a part (`payload_failed_state`).
+    # ! `isError` faux n'exempte de rien : romeo rend ses pannes SSH avec isError=false, cas pour lequel cet indice
+    #   existe.
+    """
     text = primary_text(resp)
     if not text:
-        return None
+        return None, None
     stripped = text.strip()
     if stripped[:1] in "{[" and len(stripped) <= 500_000:   # * borne : le hook doit rester rapide
         import json
@@ -212,14 +227,38 @@ def mcp_error_hint(resp: Any) -> str | None:
         except (ValueError, RecursionError):
             obj = None
         if obj is not None:
-            return _json_error_hint(obj, 0)
+            return _json_hints(obj)
     m = MCP_ERROR_TEXT_RE.search(text[:2000])
-    return m.group(0).strip() if m else None
+    return (m.group(0).strip() if m else None), None
 
 
 _ERROR_KEYS = {"error", "errors", "erreur", "erreurs", "exception", "traceback", "failure", "echec", "stderr_error"}
-_STATUS_KEYS = {"status", "state", "statut", "etat", "result", "outcome"}
+# * Erreur de l'appel lui-meme, meme dans une reponse qui se dit reussie (une liste `errors` y est un echec partiel).
+_CALL_ERROR_KEYS = _ERROR_KEYS - {"errors", "erreurs"}
+# ! Nom distinct de `_STATUS_KEYS` (phases du detecteur G, plus bas) : le meme nom remplacait ce jeu-ci en silence.
+_ERROR_STATUS_KEYS = {"status", "state", "statut", "etat", "result", "outcome"}
 _FAILED_VALUES = {"failed", "failure", "error", "erreur", "echec", "fatal", "crashed"}
+_SUCCESS_FLAGS = {"ok", "success", "found"}
+_EMPTY_VALUES = (None, "", [], {}, False, 0)
+
+
+def _declares_success(obj: Any) -> bool:
+    """Drapeau de reussite au premier niveau : au moins un `ok` / `success` / `found` vrai et aucun faux."""
+    if not isinstance(obj, dict):
+        return False
+    flags = [v for k, v in list(obj.items())[:60] if str(k).lower() in _SUCCESS_FLAGS]
+    return any(v is True for v in flags) and not any(v is False for v in flags)
+
+
+def _json_hints(obj: Any) -> tuple[str | None, str | None]:
+    """(indice d'erreur, etat d'echec decrit) d'une reponse JSON ; voir `mcp_result_hints`."""
+    hint = _json_error_hint(obj, 0)
+    if hint is None or not _declares_success(obj):
+        return hint, None
+    for k, v in list(obj.items())[:60]:
+        if str(k).lower() in _CALL_ERROR_KEYS and v not in _EMPTY_VALUES:
+            return f"{k}: {str(v)[:200]}", None
+    return None, hint
 
 
 def _json_error_hint(obj: Any, depth: int) -> str | None:
@@ -229,9 +268,9 @@ def _json_error_hint(obj: Any, depth: int) -> str | None:
     if isinstance(obj, dict):
         for k, v in list(obj.items())[:60]:
             lk = str(k).lower()
-            if lk in _ERROR_KEYS and v not in (None, "", [], {}, False, 0):
+            if lk in _ERROR_KEYS and v not in _EMPTY_VALUES:
                 return f"{k}: {str(v)[:200]}"
-            if lk in _STATUS_KEYS and isinstance(v, str) and v.strip().lower() in _FAILED_VALUES:
+            if lk in _ERROR_STATUS_KEYS and isinstance(v, str) and v.strip().lower() in _FAILED_VALUES:
                 return f"{k}: {v}"
         for v in list(obj.values())[:60]:
             if isinstance(v, (dict, list)):
@@ -252,10 +291,14 @@ def _json_error_hint(obj: Any, depth: int) -> str | None:
 #   - `state_fp` : empreinte de l'ETAT, calculee apres avoir neutralise heures, durees et compteurs de temps ecoule
 #     (une reponse d'attente change a chaque appel par son horodatage, pas par son etat) ;
 #   - `result_phase` : unavailable | in_progress | failed | done | unknown.
-_TS_RE = _re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{1,2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?"
-                     r"|\b\d{1,2}:\d{2}:\d{2}(?:[.,]\d+)?\b|\b\d{10,13}(?:\.\d+)?\b")
-_DUR_RE = _re.compile(r"(?i)\b\d+(?:[.,]\d+)?\s?(?:ms|us|ns|s|sec|secs|second|seconds|seconde|secondes|min|mins|minute|minutes"
-                      r"|h|hr|hrs|hour|hours|heure|heures|d|day|days|jour|jours)\b")
+# * Motifs commencant par un chiffre : sre saute directement d'un chiffre au suivant au lieu d'essayer chaque position
+#   des 50 000 caracteres d'un resultat (-67 % sur de vrais resultats d'outils). `\d(?<!\w\d)` equivaut a `\b\d` : le
+#   caractere avant le chiffre n'est pas un caractere de mot. Memes correspondances, dans le meme ordre, qu'avec :
+#   r"\d{4}-...|\b\d{1,2}:\d{2}:\d{2}...|\b\d{10,13}..." et r"(?i)\b\d+(?:[.,]\d+)?\s?(?:ms|...)\b".
+_TS_RE = _re.compile(r"\d(?:\d{3}-\d{2}-\d{2}[T ]\d{1,2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?"
+                     r"|(?<!\w\d)\d?:\d{2}:\d{2}(?:[.,]\d+)?\b|(?<!\w\d)\d{9,12}(?:\.\d+)?\b)")
+_DUR_RE = _re.compile(r"(?i)\d(?<!\w\d)\d*(?:[.,]\d+)?\s?(?:ms|us|ns|s|sec|secs|second|seconds|seconde|secondes|min|mins"
+                      r"|minute|minutes|h|hr|hrs|hour|hours|heure|heures|d|day|days|jour|jours)\b")
 _VOLATILE_KEY_RE = _re.compile(r"(?i)(?:^|[_\-.])(?:time|timestamp|ts|date|elapsed|duration|uptime|age|since|until|updated|created|"
                                r"modified|now|eta|ttl|expires?|expiry|checked|polled|heartbeat|waited|latency|"
                                r"ms|secs?|seconds|minutes|at)(?:$|[_\-.])")

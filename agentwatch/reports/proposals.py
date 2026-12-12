@@ -19,6 +19,11 @@ ecraser un fichier ; `build_proposals` et `render_proposals_markdown` servent la
 #   variable (branchement). Le texte n'est jamais garde : empreintes courtes seulement.
 # * Consignes : signatures MinHash des paragraphes (cle locale, contrat C4), regroupees par similarite (0,6 par defaut,
 #   estimation a +/- 0,09 pres) ; delegations : empreinte exacte de la consigne transmise.
+# ! Constate le 2026-12-11 : les rangs 2 a 4 (sur 50) etaient des instantanes JSON (snapshot_id, plan_revision differents a
+#   chaque tour) envoyes comme messages « utilisateur » par un pilote d'agents a des sessions `codex exec`, presentes comme
+#   « texte long redonne par l'utilisateur » (~970 000 tokens). Un message fait d'un objet JSON n'est plus une consigne ;
+#   le message « utilisateur » d'une session non interactive vient de l'orchestrateur, et seules ses reprises EXACTES
+#   comptent (ses quasi-doublons sont des instances d'un modele dont changent les identifiants ou les revisions).
 # * Gains (estimations) : suites et chaines = reponses du modele evitees si les etapes partent d'un bloc (fusion : le
 #   contenu reste lu) ; commandes et delegations = sortie pour ecrire le texte (longueur / 4 en bas, part de sortie de
 #   la requete emettrice en haut) ; consignes = texte redonne (longueur / 4 en haut, 0 en bas : le fichier
@@ -48,8 +53,10 @@ from agentwatch.detectors import base as B
 from agentwatch.detectors.repeated_guidance import instructions_file
 from agentwatch.reports import savings as SV
 
-SHAPES_VERSION = 1
-PROPOSALS_VERSION = "1.0"
+# * 2 : paragraphes des sessions non interactives sous le role de l'orchestrateur, avec leur empreinte exacte (`fp`) ;
+#   messages faits d'un objet JSON ecartes.
+SHAPES_VERSION = 2
+PROPOSALS_VERSION = "1.1"
 KINDS = ("call_sequence", "mcp_chain", "command", "guidance", "delegation")
 ARTIFACTS = ("skill", "mcp_tool", "script", "rule")
 DEFAULTS: dict[str, Any] = {
@@ -76,6 +83,8 @@ _SETTING_RE = re.compile(r"(?i)(?:^|_)(?:max|min|limit|offset|page|cursor|count|
                          r"language|encoding|verbose|force|recursive|results)(?:_|$)")
 _VOLATILE = {"timeout", "timeout_ms", "yield_time_ms", "max_output_tokens", "run_in_background", "description"}
 _SIG_HEX = 128          # * 32 valeurs de 16 bits (collector/rollouts.py, paragraph_signature)
+# * Origine d'un fil Codex (session_meta.source) sans utilisateur au clavier : `codex exec`, Codex appele comme serveur MCP.
+NON_INTERACTIVE_SOURCES = {"exec", "mcp"}
 _SIG_BANDS = 16         # * bandes de 2 valeurs : paires candidates, verifiees ensuite sur la signature entiere
 _BUCKET_COMPARE = 8
 
@@ -335,7 +344,21 @@ def _command_label(c: Call, op_key: str) -> str:
     return f"{_short(shown or c.op or 'commande', 50)} #{_digest(op_key)}"
 
 
-def _commands(view: SessionView, st: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
+# * Methode d'une estimation rendue vide par un echec interne (savings._empty, ne leve jamais).
+_INTERNAL_FAILURE = "non chiffrable : erreur interne"
+
+
+def _composition(view: SessionView, items: list[tuple[Call, int | None]], basis: str, failures: list[str]) -> list[Any]:
+    """Gain de composition reduit a ses champs numeriques. Un echec interne (MemoryError...) est note dans `failures` :
+    `session_shapes` le dit dans `error`, et ces formes ne sont pas gardees (reports/derived_cache.py)."""
+    est = SV.estimate_composition(view, items, basis=basis)
+    method = str(est.get("method") or "")
+    if method.startswith(_INTERNAL_FAILURE):
+        failures.append(method.split(" : ", 1)[1])
+    return _pack(est)
+
+
+def _commands(view: SessionView, st: dict[str, Any], failures: list[str]) -> tuple[list[dict[str, Any]], int]:
     """Commandes shell normalisees assez longues pour valoir un script (hors simples lectures), par `op_key`. Le libelle
     ne reprend pas la commande (programmes appeles et empreinte seulement)."""
     groups: dict[str, list[Call]] = defaultdict(list)
@@ -350,10 +373,10 @@ def _commands(view: SessionView, st: dict[str, Any]) -> tuple[list[dict[str, Any
         bits = 0
         for c in calls:
             bits |= _STATUS_BITS.get(c.status, 4)
-        est = SV.estimate_composition(view, [(c, _text_tokens(len(c.target or ""), "command")) for c in calls],
-                                      basis="commande ecrite par le modele a chaque fois")
+        sv = _composition(view, [(c, _text_tokens(len(c.target or ""), "command")) for c in calls],
+                          "commande ecrite par le modele a chaque fois", failures)
         out.append({"h": _digest(op_key, 16), "op": calls[0].op, "label": _command_label(calls[0], op_key),
-                    "n": len(calls), "chars": round(median(len(c.target or "") for c in calls)), "st": bits, "sv": _pack(est)})
+                    "n": len(calls), "chars": round(median(len(c.target or "") for c in calls)), "st": bits, "sv": sv})
     return out, max(0, len(ranked) - int(st["max_commands"]))
 
 
@@ -367,7 +390,7 @@ def _prompt_fp(c: Call, instructions: dict[str, dict[str, Any]]) -> tuple[str | 
     return (str(fp)[:16] if fp else None), (chars if isinstance(chars, int) and not isinstance(chars, bool) else None)
 
 
-def _delegations(view: SessionView, st: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
+def _delegations(view: SessionView, st: dict[str, Any], failures: list[str]) -> tuple[list[dict[str, Any]], int]:
     instructions = {str(m.meta["message_id"]): m.meta for m in view.markers
                     if m.phase == S.PHASE_MESSAGE and m.meta.get("role") == "agent_instruction" and m.meta.get("message_id")}
     groups: dict[tuple[str, str | None], list[tuple[Call, int | None]]] = defaultdict(list)
@@ -382,37 +405,59 @@ def _delegations(view: SessionView, st: dict[str, Any]) -> tuple[list[dict[str, 
     out = []
     for (fp, agent_type), items in ranked[: int(st["max_delegations"])]:
         sizes = [ch for _c, ch in items if ch is not None]
-        est = SV.estimate_composition(view, [(c, _text_tokens(ch, "delegation")) for c, ch in items],
-                                      basis="consigne de delegation ecrite par le modele a chaque fois")
+        sv = _composition(view, [(c, _text_tokens(ch, "delegation")) for c, ch in items],
+                          "consigne de delegation ecrite par le modele a chaque fois", failures)
         out.append({"fp": fp, "type": agent_type, "tool": items[0][0].tool_name, "n": len(items),
-                    "chars": round(median(sizes)) if sizes else None, "sv": _pack(est)})
+                    "chars": round(median(sizes)) if sizes else None, "sv": sv})
     return out, max(0, len(ranked) - int(st["max_delegations"]))
 
 
+def non_interactive(view: SessionView) -> bool:
+    """Session sans utilisateur au clavier (fil Codex lance par `codex exec` ou comme serveur MCP) : ses messages
+    « utilisateur » sont ecrits par le programme qui la pilote."""
+    return any(m.phase == S.PHASE_SESSION_START and not m.agent_id and m.meta.get("session_source") in NON_INTERACTIVE_SOURCES
+               for m in view.markers)
+
+
 def _paragraphs(view: SessionView, st: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
-    """Paragraphes signes des messages de l'utilisateur (fil principal) et des consignes aux sous-agents."""
-    counts: Counter[str] = Counter()
-    chars: dict[str, int] = {}
-    role: dict[str, str] = {}
+    """Paragraphes signes des messages de l'utilisateur (fil principal) et des consignes aux sous-agents.
+
+    Un message fait d'un objet JSON (etat structure envoye par un programme) est ecarte. Dans une session non interactive,
+    le message « utilisateur » est une consigne de l'orchestrateur : son paragraphe garde son empreinte exacte (`fp`),
+    seules ses reprises exactes seront reunies."""
+    counts: Counter[tuple[str, str]] = Counter()
+    chars: dict[tuple[str, str], int] = {}
+    role: dict[tuple[str, str], str] = {}
     seen: set[str] = set()
+    program = non_interactive(view)
     for m in view.markers:
         r = m.meta.get("role")
         if m.phase != S.PHASE_MESSAGE or r not in ("user", "agent_instruction") or (r == "user" and m.agent_id):
+            continue
+        if m.meta.get("json_object"):
             continue
         mid = str(m.meta.get("message_id") or f"{m.ns}|{m.agent_id}")
         if mid in seen:
             continue
         seen.add(mid)
+        exact = program and r == "user"
+        if exact:
+            r = "agent_instruction"
         sizes = m.meta.get("paragraph_chars") or []
+        fps = m.meta.get("paragraphs") or []
         for i, sig in enumerate(m.meta.get("paragraph_sigs") or []):
             size = sizes[i] if i < len(sizes) and isinstance(sizes[i], int) else 0
             if isinstance(sig, str) and len(sig) == _SIG_HEX and size >= int(st["guidance_min_chars"]):
-                counts[sig] += 1
-                chars[sig] = size
-                role.setdefault(sig, str(r))
-    ranked = sorted(counts, key=lambda s: (counts[s] * chars[s], chars[s], s), reverse=True)
+                fp = fps[i] if exact and i < len(fps) and isinstance(fps[i], str) else ""
+                if exact and not fp:
+                    continue    # ? empreinte exacte absente : une quasi-copie d'un modele ne se distingue pas d'une reprise
+                key = (sig, fp)
+                counts[key] += 1
+                chars[key] = size
+                role.setdefault(key, str(r))
+    ranked = sorted(counts, key=lambda k: (counts[k] * chars[k], chars[k], k), reverse=True)
     kept = ranked[: int(st["max_paragraphs"])]
-    return ([{"sig": s, "chars": chars[s], "role": role[s], "n": counts[s]} for s in kept],
+    return ([{"sig": k[0], "chars": chars[k], "role": role[k], "n": counts[k], **({"fp": k[1]} if k[1] else {})} for k in kept],
             max(0, len(ranked) - len(kept)))
 
 
@@ -435,7 +480,7 @@ def _unpack(vals: Any) -> dict[str, Any] | None:
 
 def session_shapes(view: SessionView, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     """Donnees compactes d'une session pour la recherche de motifs entre sessions (contrat A1). Ne leve jamais : une
-    partie qui echoue reste vide et `error` le dit."""
+    partie qui echoue reste vide et `error` le dit (gain de composition non chiffre par un echec interne compris)."""
     st = settings(cfg)
     gap = _gap_ms(cfg)
     out: dict[str, Any] = {
@@ -443,6 +488,7 @@ def session_shapes(view: SessionView, cfg: dict[str, Any] | None = None) -> dict
         "model": view.model, "first_ns": view.first_ns, "last_ns": view.last_ns, "first_time": view.first_time,
         "last_time": view.last_time, "calls": len(view.calls), "shapes": [], "tools": {}, "sequences": [], "chains": [],
         "commands": [], "paragraphs": [], "delegations": [], "dropped": {}, "error": None}
+    failures: list[str] = []
     try:
         facts = {c.key: _fact(c) for c in view.calls}
         out["shapes"], out["sequences"], out["dropped"]["sequences"] = _sequences(view, facts, st, gap, cfg)
@@ -450,12 +496,21 @@ def session_shapes(view: SessionView, cfg: dict[str, Any] | None = None) -> dict
         names = {f"{e['srv']}/{t}" for e in out["chains"] for t in e["g"]}
         names |= {label for label, family in map(_shape_label, out["shapes"]) if family == "mcp"}
         out["tools"] = _tools(view, names)
-        out["commands"], out["dropped"]["commands"] = _commands(view, st)
-        out["delegations"], out["dropped"]["delegations"] = _delegations(view, st)
+        out["commands"], out["dropped"]["commands"] = _commands(view, st, failures)
+        out["delegations"], out["dropped"]["delegations"] = _delegations(view, st, failures)
         out["paragraphs"], out["dropped"]["paragraphs"] = _paragraphs(view, st)
     except Exception as exc:  # ! une session illisible ne doit pas bloquer la recherche sur les autres
         out["error"] = f"erreur interne ({type(exc).__name__})"
+    if failures and not out["error"]:
+        out["error"] = failures[0]
     return out
+
+
+def stable_shapes(_name: str, shapes: Any) -> bool:
+    """Formes a garder sous `<home>/index/derived` : sans echec interne. Un echec (MemoryError d'une grosse session,
+    peut-etre passager) restait sinon fige : formes vides et session comptee en erreur jusqu'au prochain changement
+    de la session, du code ou de la configuration. Il est recalcule a l'appel suivant, comme avant le cache."""
+    return not (isinstance(shapes, dict) and shapes.get("error"))
 
 
 # ---------------------------------------------------------------------------------------------- recherche entre sessions
@@ -629,13 +684,19 @@ def _collect(shapes_iter: Iterable[dict[str, Any]], st: dict[str, Any], case_ins
                 t["seen"][k] += 1
                 if t["keys"].get(k) in (None, "?"):
                     t["keys"][k] = typ
-    roots = _cluster([e["sig"] for _m, e in paragraphs], float(st["similarity"]))
-    for (meta, e), root in zip(paragraphs, roots):
+    # * Paragraphes d'un orchestrateur (empreinte exacte `fp`) : reunis par reprise exacte seulement ; les autres par
+    #   similarite.
+    similar = [(m, e) for m, e in paragraphs if not isinstance(e.get("fp"), str)]
+    exact = [((m, e), "fp:" + e["fp"]) for m, e in paragraphs if isinstance(e.get("fp"), str)]
+    roots = _cluster([e["sig"] for _m, e in similar], float(st["similarity"]))
+    for (meta, e), root in [*zip(similar, roots), *exact]:
         a = acc(("guidance", root), "guidance", "")
         a.add(meta, e)
         role = e.get("role")
         a.extra.setdefault("roles", set()).add(role if role is None or isinstance(role, str) else str(role))
-        a.raw = min(a.raw or e["sig"], e["sig"])
+        # * Cle distincte pour une reprise exacte : le meme paragraphe peut aussi former un groupe par similarite.
+        raw = e["sig"] if isinstance(root, int) else e["sig"] + "|exact"
+        a.raw = min(a.raw or raw, raw)
     return accs, tools, len(seen)
 
 
@@ -919,35 +980,32 @@ def mine_patterns(shapes_iter: Iterable[dict[str, Any]], min_sessions: int = 3,
     patterns.sort(key=_rank_key, reverse=True)
     for rank, p in enumerate(patterns, 1):
         p["rank"] = rank
-    return patterns[: int(st["max_patterns"])]
+    kept_patterns = patterns[: int(st["max_patterns"])]
+    # * Deux motifs differents au meme libelle (deux consignes de meme longueur...) : debut de leur cle ajoute, celui
+    #   qu'accepte `--draft`.
+    same = Counter(p["label"] for p in kept_patterns)
+    for p in kept_patterns:
+        if same[p["label"]] > 1:
+            p["label"] = f"{p['label']} [{p['key'].split(':', 1)[-1][:6]}]"
+    return kept_patterns
 
 
 # ---------------------------------------------------------------------------------------------- rapport multi-sessions
 def collect_shapes(store: Any, cfg: dict[str, Any], *, client: str | None = None, project: str | None = None,
-                   since_ns: int | None = None) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """Formes de chaque session du magasin dans la fenetre (dernier evenement apres `since_ns`), filtrees."""
-    from agentwatch.core.session import load_session, project_matches
-    rows: list[dict[str, Any]] = []
+                   since_ns: int | None = None, cache: bool = True) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Formes de chaque session du magasin dans la fenetre (dernier evenement apres `since_ns`), filtrees.
+
+    # * Formes gardees par session sous `<home>/index/derived` (reports/derived_cache.py) : une session inchangee
+    #   n'est pas rechargee ; la fenetre et `--project` se jugent avant tout chargement quand c'est sur."""
+    from agentwatch.reports import derived_cache as DC
     skipped = {"client_filter": 0, "empty": 0, "out_of_window": 0, "project_filter": 0}
-    from agentwatch.collector import session_index as SI
-    # * Fenetre : les sessions dont le dernier evenement est surement trop ancien ne sont pas ouvertes.
-    summaries = SI.store_summaries(store.home_s) if since_ns is not None else {}
-    for c, skey, _ in store.iter_sessions():
-        if client and c != client:
-            skipped["client_filter"] += 1
-            continue
-        if SI.outside_window(summaries, c, skey, since_ns):
-            skipped["out_of_window"] += 1
-            continue
-        view = load_session(store, c, skey, cfg)
-        if not view.calls and not view.markers:
-            skipped["empty"] += 1
-        elif since_ns is not None and (view.last_ns or 0) < since_ns:
-            skipped["out_of_window"] += 1
-        elif not project_matches(project, view.project_dir):
-            skipped["project_filter"] += 1
-        else:
-            rows.append(session_shapes(view, cfg))
+
+    def build(view: SessionView, _parts: tuple[str, ...], _client: str, _skey: str) -> dict[str, Any]:
+        return {"shapes": session_shapes(view, cfg)}
+
+    rows = [values["shapes"] for _c, _k, _base, values in
+            DC.collect(store, cfg, ("shapes",), build, client=client, project=project, since_ns=since_ns,
+                       skipped=skipped, keep=stable_shapes, cache=cache)]
     return rows, skipped
 
 

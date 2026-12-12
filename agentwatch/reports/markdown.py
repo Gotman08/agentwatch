@@ -20,6 +20,31 @@ def _fmt(v: Any) -> str:
     return str(v)
 
 
+def _q(v: Any) -> str:
+    """Valeur affichee telle quelle, « ? » si elle manque (jamais « None »)."""
+    return "?" if v is None else str(v)
+
+
+# * Compteurs de correlation de la session (core.correlate.build_session), en clair.
+_CORRELATION_FR = {"events": "evenements", "duplicate_events": "doublons ecartes", "invalid_events": "invalides ecartes",
+                   "orphan_ends": "fins sans debut", "duplicate_phases": "phases en double", "open_calls": "appels ouverts",
+                   "heuristic_pairs": "paires par heuristique", "unmapped_events": "evenements non reconnus",
+                   "inherited_events": "herites du fil parent (exclus)"}
+
+
+def counts_text(counts: dict[str, Any] | None, labels: dict[str, str] | None = None) -> str:
+    """« success 37, error 3 » plutot que la representation Python d'un dict ; « aucun » si vide."""
+    return ", ".join(f"{(labels or {}).get(str(k), str(k))} {_q(v)}" for k, v in (counts or {}).items()) or "aucun"
+
+
+def hook_overhead_text(ho: dict[str, Any] | None) -> str:
+    """Surcharge mesuree des hooks, comme la vue Rich : mediane, p90 et max en ms, sur n evenements."""
+    ho = ho or {}
+    if not ho.get("n"):
+        return "aucune mesure (temps du hook absent des evenements)"
+    return f"mediane {_q(ho.get('median'))} ms, p90 {_q(ho.get('p90'))} ms, max {_q(ho.get('max'))} ms sur {ho['n']} evenements"
+
+
 def _short(value: Any, limit: int = 100) -> str:
     """Cible bornee pour l'affichage : une commande longue reste lisible dans le JSON."""
     if value is None:
@@ -168,8 +193,9 @@ def _render_errors(st: dict[str, Any]) -> list[str]:
         out += [f"Natures, sur la totalite des {err['failed_calls']} appels en erreur (le tableau ci-dessous est borne aux "
                 f"{len(err.get('groups') or [])} premiers groupes) : {natures}.", ""]
     if err.get("recovered_from_source"):
-        out += [f"{err['recovered_from_source']} cause(s) ont ete retrouvees en relisant le debut de la sortie dans le rollout "
-                "source : le resume conserve la fin de la sortie, or l'echec peut s'y afficher avant des lignes normales. "
+        out += [f"{err['recovered_from_source']} cause(s) ont ete retrouvees en relisant le debut de la sortie dans la source "
+                "de l'appel (rollout Codex ou transcript Claude Code) : le resume conserve la fin de la sortie, or l'echec "
+                "peut s'y afficher avant des lignes normales. "
                 "Ces lignes portent la mention « relu dans la source ».", ""]
     out += [
            "| Fois | Outil (commande) | Statut de l'outil | Code de sortie de la commande | Ce que le script ecrit de son "
@@ -332,12 +358,14 @@ def _render_tokens(tok: dict[str, Any] | None, report: dict[str, Any], families_
     cache = tok.get("cache") or {}
     if cache.get("hit_ratio") is not None:
         out.append(f"- Cache : {_pct(cache['hit_ratio'])} de l'entree lue en cache ({cache.get('basis')}) ; "
-                   f"{cache.get('rebuilds_total', 0)} reconstruction(s) (ecriture > 50 % de l'entree hors debut de fenetre), "
-                   f"{cache.get('rebuild_write_tokens', 0)} tokens ecrits, surcout estime {_usd(cache.get('rebuild_extra_cost_usd_est'))}.")
+                   f"{cache.get('rebuilds_total', 0)} reconstruction(s) (hors debut de fenetre : ecriture > 50 % de l'entree, "
+                   "ou, sans ecriture rapportee par le client, lecture en cache < 50 % de l'entree precedente), "
+                   f"{cache.get('rebuild_write_tokens', 0)} tokens reecrits, surcout estime {_usd(cache.get('rebuild_extra_cost_usd_est'))}.")
         for r in (cache.get("rebuilds") or [])[:5]:
             gap = "inconnu" if r.get("idle_gap_ms") is None else f"{r['idle_gap_ms'] / 1000:.0f} s"
+            how = "renvoyes hors cache" if r.get("kind") == "read_drop" else "ecrits"
             out.append(f"  - {_agent(report, r['agent_id'])}, requete {r.get('index')} ({r.get('time') or '?'}) : "
-                       f"{r['cache_write_tokens']} tokens ecrits sur {r['input_tokens']} ; pause avant : {gap}")
+                       f"{r['cache_write_tokens']} tokens {how} sur {r['input_tokens']} ; pause avant : {gap}")
         out.append("")
     top = tok.get("top_outputs") or []
     if top:
@@ -671,7 +699,7 @@ def render_markdown(report: dict[str, Any]) -> str:
                         f"aux hooks) ; AgentWatch {report['agentwatch_version']} ; schema {report['schema_version']}")
     lines = [f"# AgentWatch - rapport de session", "",
              f"- Client : `{s['client']}` ; session `{s['session_id']}` ; modele : `{s['model'] or 'non observe'}` ({s['model_source']})",
-             f"- Projet : `{s['project_dir'] or 'inconnu'}` ; periode : {s['first_time']} -> {s['last_time']}",
+             f"- Projet : `{s['project_dir'] or 'inconnu'}` ; periode : {_q(s['first_time'])} -> {_q(s['last_time'])}",
              f"- Tours : {s['turns']} ; epoques de contexte : {s['context_epochs']} ; agents : "
              f"{', '.join(_agent(report, a) for a in s['agents']) or 'aucun'}",
              version_line]
@@ -735,14 +763,15 @@ def render_markdown(report: dict[str, Any]) -> str:
                 lines.append("")
     st = report["stats"]
     lines += ["## Statistiques descriptives", "",
-              f"- Evenements : {st['events']} ; appels correles : {st['calls']} ; statuts : {st['status']}",
-              f"- Correlation : {st['correlation']}"]
+              f"- Evenements : {st['events']} ; appels correles : {st['calls']} ; statuts : {counts_text(st['status'])}",
+              f"- Correlation : {counts_text(st['correlation'], _CORRELATION_FR)}"]
     passive = ("lecture passive des transcripts Claude Code" if prov.get("collection") == "transcript"
                else "lecture passive des rollouts Codex")
     if rollout_only and not (st.get("hook_overhead_ms") or {}).get("n"):
         lines.append(f"- Surcharge des hooks : sans objet, aucun hook dans cette session ({passive})")
     else:
-        lines.append(f"- Surcharge des hooks (dans le processus, hors demarrage de l'interpreteur) : {st['hook_overhead_ms']}")
+        lines.append(f"- Surcharge des hooks (dans le processus, hors demarrage de l'interpreteur) : "
+                     f"{hook_overhead_text(st['hook_overhead_ms'])}")
     lines.append(f"- Tokens, releves mesures : {st['usage']['status']} ({st['usage']['note']})")
     kinds = st["usage"].get("kinds") or {}
     if kinds:

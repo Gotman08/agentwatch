@@ -9,6 +9,8 @@
 #   dedoublonnee par (client, event_id) avant toute compression ; un fichier supprime perd seulement son curseur.
 # * Les dossiers modifies le plus recemment passent d'abord : une session vivante est lue pendant le rattrapage.
 # * Une session dont plus aucun dossier n'existe (prune, purge manuelle) est retiree de la base de la console.
+# * Session relue par `agentwatch reimport` (marqueur `_reimport.json` nouveau ou change dans son dossier de segments) :
+#   ses anciens evenements gagneraient le dedoublonnage ; elle est retiree de la base puis relue en entier.
 # ! Aucune ecriture dans le store ni dans un dossier de projet ; aucune compaction declenchee ici.
 """
 from __future__ import annotations
@@ -22,7 +24,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from agentwatch.collector.store import ORIGIN_IMPORT, event_origin
-from agentwatch.core.schema import PHASE_SESSION_START, validate_event
+from agentwatch.core.schema import PHASE_SESSION_START, dates_activity, validate_event
 
 from .storage import ConsoleDB, NO_PROJECT, compress_event, drop_sessions, normalize_project, session_key
 
@@ -35,6 +37,7 @@ SETTLE_NS = 2_000_000_000
 STALE_TAIL_NS = 30_000_000_000
 # * Fichiers par transaction : curseurs, observations et compteurs de session avancent ensemble.
 BATCH_FILES = 256
+REIMPORT_MARKER = "_reimport.json"     # * voir collector/reimport.py
 
 
 class SessionDir(NamedTuple):
@@ -69,6 +72,19 @@ def project_basis(ev: dict[str, Any]) -> tuple[int, Any]:
     return -1, None
 
 
+def dates_session(ev: dict[str, Any]) -> bool:
+    """L'evenement date-t-il la session (premiere et derniere heure : tri, filtre de periode, session « en direct ») ?
+    Meme regle que session_index.add_event, donc que `sessions` : ni un import date du moment de l'import
+    (`import-usage`), ni un marqueur sans activite (`schema.dates_activity` : reglages de fil appliques apres coup,
+    total d'un fil Codex). L'evenement reste compte et analyse.
+
+    # ! Constate le 2026-12-12 : 01a19b14 finissait le 2026-11-26 a 08:57 dans la console (une ligne de reglages ajoutee
+    #   au rollout trois semaines apres), en tete de liste et « en direct » 10 min, contre 2026-11-02 07:16 dans
+    #   `sessions`.
+    """
+    return event_origin(ev) != ORIGIN_IMPORT and dates_activity(ev.get("phase"), ev.get("session_meta"), ev.get("usage"))
+
+
 class SessionDelta:
     """Ce qu'un lot de lecture ajoute a une session (fusionne ensuite en une seule mise a jour SQL)."""
 
@@ -85,9 +101,10 @@ class SessionDelta:
         self.count += 1
         if self.native is None and isinstance(ev.get("session_id"), str):
             self.native = ev["session_id"]
-        # * Comme session_index : un import date au moment de l'import (`import-usage`) ne prouve aucune activite ; il
-        #   ne date pas la session (sinon classee en tete et dite « en direct »).
-        if ns > 0 and event_origin(ev) != ORIGIN_IMPORT:
+        # * Comme session_index : un import date au moment de l'import (`import-usage`) ou des reglages de fil appliques
+        #   apres coup ne prouvent aucune activite ; ils ne datent pas la session (sinon classee en tete et dite
+        #   « en direct »).
+        if ns > 0 and dates_session(ev):
             self.first = ns if self.first is None else min(self.first, ns)
             self.last = ns if self.last is None else max(self.last, ns)
         rank, path = project_basis(ev)
@@ -153,7 +170,7 @@ class Reader:
         errors: list[str] = []
         dirs, listed = self._session_dirs()
         removed = 0
-        with self.db.connect() as conn:
+        with self.db.connect(background=True) as conn:
             known = dict(conn.execute("SELECT path,mtime_ns FROM dirs").fetchall())
             todo = [d for d in dirs if known.get(d.rel) != d.mtime or (full and d.rel not in self.full_seen)]
             done = 0
@@ -218,6 +235,8 @@ class Reader:
                            and e.is_file(follow_symlinks=False))
         cursors = {r["path"]: r for r in conn.execute("SELECT path,size,mtime_ns,offset,complete FROM sources "
                                                       "WHERE dir=?", (d.rel,))}
+        if d.extension == ".jsonl" and self._reimported(conn, d, cursors.pop(f"{d.rel}/{REIMPORT_MARKER}", None)):
+            cursors = {}
         names = {f"{d.rel}/{name}" for name, _ in files}
         gone = [(p,) for p in cursors if p not in names]
         if gone:
@@ -252,6 +271,24 @@ class Reader:
                 delta, pending = SessionDelta(d.client, d.skey), 0
         self._commit(conn, sid, delta, budget.counts)
         return complete
+
+    def _reimported(self, conn: sqlite3.Connection, d: SessionDir, cursor: Any) -> bool:
+        """Session relue par `agentwatch reimport` depuis la derniere lecture (marqueur nouveau ou change) : retiree de la
+        base, curseurs de ses dossiers (segments et spool) oublies ; ses fichiers sont relus depuis le debut. Dans la
+        transaction du dossier : un lot annule garde l'ancien etat et recommence au passage suivant."""
+        try:
+            st = os.stat(os.path.join(d.path, REIMPORT_MARKER))
+        except OSError:
+            return False
+        if cursor is not None and cursor["size"] == st.st_size and cursor["mtime_ns"] == st.st_mtime_ns:
+            return False
+        drop_sessions(conn, [session_key(d.client, d.skey)])
+        spool = f"spool/{d.client}/{d.skey}"
+        conn.executemany("DELETE FROM sources WHERE dir=?", [(d.rel,), (spool,)])
+        conn.execute("DELETE FROM dirs WHERE path=?", (spool,))
+        conn.execute("INSERT OR REPLACE INTO sources VALUES(?,?,?,?,?,?)",
+                     (f"{d.rel}/{REIMPORT_MARKER}", d.rel, st.st_size, st.st_mtime_ns, 0, 1))
+        return True
 
     def _commit(self, conn: sqlite3.Connection, sid: str, delta: SessionDelta, counts: dict[str, int]) -> None:
         if delta.count:

@@ -17,7 +17,7 @@ from agentwatch.collector import privacy as P
 from agentwatch.collector import transcripts as T
 from agentwatch.collector.rollouts import iso_to_ns
 from agentwatch.collector.store import longpath, shortpath
-from agentwatch.reports.inspect import Exporter, FLAGS
+from agentwatch.reports.inspect import Exporter, FLAGS, period_text
 
 EXPORT_VERSION = "1.0"
 _LINK_KEYS = ("uuid", "parentUuid", "agentId", "parentToolUseID", "requestId", "isSidechain")
@@ -427,7 +427,7 @@ def export_session(cfg: dict[str, Any], home: str, session: str, out: IO[str], *
              "les compteurs examined/selected/excluded sont dans `summary.selection`. "
              "Les mesures de tokens et totaux restent dans la portee complete de la periode et sont omis de cet export filtre.")
     if since is not None or until is not None:
-        ex.w(f"- Periode [{since}, {until}) en ns UTC; requetes datees au premier bloc. "
+        ex.w(f"- Periode : {period_text(since, until)} ; heures des evenements ci-dessous en UTC ; requetes datees au premier bloc. "
              "Evenements sans date affiches et signales; mesures sans date exclues du total de periode.")
     summary: dict[str, Any] = {"session": root, "client": "claude-code", "threads": [], "flags": {}, "kinds": {},
                                "selection": {"active": ex.filter_active, "scope": "evenements_transcript_canonique",

@@ -198,6 +198,26 @@ et par session, et marqueurs d'inventaire du contexte. Etat de lecture : `<home>
 - Chaque observation a un identifiant derive de son contenu : reimporter un transcript qui
   a grandi n'ajoute que le nouveau. Les evenements importes ne changent pas les dates de
   debut et de fin de la session.
+- Transcript lu par une version precedente des regles de lecture (pas de `reader` dans son entree d'index) : ses
+  evenements restent ceux de l'ancienne lecture (reprise lue a l'envers, liens de sous-agents, champs de
+  signalement). `agentwatch reimport` relit ensemble tous les transcripts d'un groupe de reprises (meme projet et meme
+  premiere requete, ou copie declaree) ; un groupe dont un transcript a disparu est garde tel quel (relu seul, il
+  compterait autrement l'historique recopie, et les evenements du fichier disparu seraient perdus). Un transcript
+  disparu est repere de trois facons : entree d'index dont le fichier manque ; fichier oublie par l'index (compte dans
+  la session, `forgotten`, avec la premiere requete d'un transcript principal, `forgotten_head`, qui garde la session
+  dans son groupe), quelle que soit la version du lecteur qui l'avait lu ; store d'une version qui n'en gardait pas
+  trace : fichier source (`evidence.source.file`) ou sous-agent d'un evenement des segments qu'aucun transcript
+  present ne porte (lecture des segments par le plan de `reimport` seulement, jamais par l'import ni `sessions` ; ce
+  qu'il y trouve est garde par segment, `import/reimport-sources.json`). Un transcript efface APRES la marque
+  (relecture interrompue) annule la relecture du groupe : chaque session redevient ce qu'elle etait (voir
+  [installation.md](installation.md#mise-a-jour-dun-store-reimport)) ; un groupe dont une session a perdu un fichier
+  (`forgotten`, `stale_lost`) n'est jamais marque. Dossier des projets absent en entier : rien n'est relu ni garde,
+  les sessions restent a relire. Voir la section des rollouts plus bas.
+- Version du lecteur d'un transcript : dans son entree d'index et dans son etat de lecture
+  (`import/claude-transcripts/<empreinte>.json`), ecrit juste apres les segments ; l'index n'est enregistre que toutes
+  les 30 s pendant un rattrapage. Un arret entre les deux (coupure) laisse un etat sans entree : la version est celle
+  de l'etat, et une session lue par ce lecteur n'est pas annoncee comme ancienne. Un etat d'une version precedente
+  n'en porte pas : la session reste a relire.
 - Rien d'autre que des nombres, des identifiants, des empreintes et des signatures MinHash n'est garde : ni
   prompt, ni reponse, ni resultat d'outil en clair.
 
@@ -244,22 +264,66 @@ fichiers plus anciens (constate le 2026-09-19 : 41 fils sur 71 d'une session com
 Format observe (codex-cli 0.153.4 a 0.155.0-alpha.9.2, rollouts du 2026-09-14 au 2026-09-19) : une
 ligne JSON `{timestamp, ordinal, type, payload}`.
 
+**Pages d'un long fil.** Constate le 2026-12-11 (3 fichiers sur 251) : Codex continue un long fil dans un nouveau
+fichier `rollout-<date>-<fil>_<page>.jsonl[.zst]`. Son `session_meta` porte `history_mode: paginated` et
+`history_base` (`thread_id` : le fil ou la page precedente, `end_ordinal_exclusive`) ; son `id` et son `session_id`
+sont ceux du FIL, et ses ordinaux reprennent a `end_ordinal_exclusive` (rien n'est recopie : les lignes de la base
+apres ce point restent dans la base). Le fil est le PREMIER identifiant apres la date ; le second ne nomme que le
+fichier. La page rejoint la session du fil : ni `session_start` ni `subagent_start` de plus (ni epoque de contexte,
+ni reprise), mais un marqueur `activity` de sorte `history_page` (`page_id`, `base_thread_id`, `base_end_ordinal`).
+Ses identifiants d'evenement portent l'identifiant de la page (rangs de reponse et octets repartent de zero dans
+chaque fichier). Ses releves par reponse continuent les rangs de sa base (`index`, `response_index`) et la fenetre
+de contexte en cours (Codex numerote ses fenetres pour le fil entier) : la base est lue d'abord quand les deux sont
+a lire ; une base lue en partie fait attendre la page au passage suivant. Une ligne d'ordinal inferieur au debut de
+la page viendrait de la base : marquee `inherited_from_parent` (deja lue), hors des appels et des totaux. Le total
+du fil (`usage` de portee `thread`) est celui du FICHIER, avec `page_id` : `stats` somme les fichiers d'un fil ;
+le rapport des tokens somme les releves par reponse, toutes pages comprises.
+
+Store construit par une version anterieure : chaque page y etait une session a part (session fantome au nom de la
+page, avec ses appels et ses tokens, absents de la vraie session). Le passage suivant (`collect`, `import-rollouts`)
+reconnait l'etat d'une telle page (son fil y est la page) et la relit en entier sous son fil. Le dossier de segments
+de la session fantome est DEPLACE (jamais supprime) dans `<home>/import/retired-sessions/codex/` AVANT la relecture
+de la page, et un diagnostic `rollout_page_session_retired` le dit (ligne a part dans `doctor`, pas une perte) : un
+passage borne qui ne relit qu'une partie de la page ne compte jamais ses appels deux fois. Si le deplacement est
+refuse (dossier ouvert sous Windows), la page garde son ancien etat et attend : le deplacement est retente a chaque
+passage, meme sans rollout modifie. Une relecture interrompue apres le deplacement reprend a sa position enregistree
+(le dossier deplace reste a part : le restaurer recompterait les appels deja relus). Un dossier qui contient autre
+chose que des segments d'import de rollout est laisse en place (diagnostic `outcome: kept`).
+
+Version du lecteur : l'etat de chaque fichier (`import/codex-rollouts.json`, et l'index des transcripts Claude Code)
+porte `reader`, la version des regles de lecture qui l'ont lu depuis son debut (2 depuis les echecs d'exec, l'ancien
+format Codex, l'heure du total du fil, et pour Claude Code le sens des reprises, les liens de sous-agents et les
+champs de signalement). Un fichier sans cette version a ete lu par une version precedente : la lecture incrementale
+ne le relit pas (ses evenements gardent leurs identifiants et le premier evenement garde gagne), donc ses erreurs
+restent. `doctor` et les commandes d'analyse le disent en une ligne, avec le remede : `agentwatch reimport` (voir
+[installation.md](installation.md#mise-a-jour-dun-store-reimport)). Elle met de cote (deplace) les seuls segments
+d'IMPORT de la session (`-rollout`, `-transcript`) sous `<home>/import/retired-sessions/reimport/<client>/`, remet a
+zero l'etat de ses fichiers et les relit depuis le debut ; les segments des hooks restent en place. Le deplacement a
+lieu avant la lecture du PREMIER fichier de la session, marque ou non (sous-agent ne depuis la marque, base d'une
+page jamais lue) : des segments ecrits avant lui partiraient avec les anciens. Un fichier de la session efface apres
+la marque annule la relecture (Codex : fil archive ou efface ; l'etat d'avant la marque est garde dans la marque,
+`prev` ; la session fantome d'une page deja relue revient avec l'ancien etat de la page), de meme qu'un rollout encore
+marque devenu illisible ici (compresse en `.jsonl.zst` sans decompresseur) : saute a chaque passage, il ferait
+attendre la relecture pour toujours, ses anciens evenements hors du store actif. Une annulation commencee
+est terminee avant toute lecture, meme si le fichier revient. Un import dans un `--home` neuf applique aussi tout.
+
 | Ligne du rollout | Evenement AgentWatch |
 |---|---|
-| `session_meta` du fil (le premier ; un sous-agent recopie ensuite celui de son parent) | `session_start` (fil principal) ou `subagent_start` (parent, role, surnom, `agent_path`, profondeur) |
+| `session_meta` du fil (le premier ; un sous-agent recopie ensuite celui de son parent) | `session_start` (fil principal) ou `subagent_start` (parent, role, surnom, `agent_path`, profondeur) ; page d'un fil (`history_mode: paginated`) : marqueur `activity` de sorte `history_page` (voir plus haut) |
 | `turn_context` | modele, dossier et `turn_id` courants |
 | `event_msg/task_started`, `task_complete`, `turn_aborted` | `turn_start`, `turn_end` (duree, delai du premier token), `interrupt` (raison). Un `task_complete` qui porte une erreur (`error.codex_error_info` : `usage_limit_exceeded`, `server_overloaded`, `cyber_policy`, `other` ; 19 tours sur 4 386 au 2026-09-21) est un tour COUPE par le client, pas un travail termine : `turn_end` garde la categorie dans `error_kind` (jamais le message) ; `compare` le compte comme une INTERRUPTION par le client, nommee a part de celles de l'utilisateur et gardee au denominateur du taux de taches terminees : ni tache terminee, ni ligne qui disparait du bilan |
 | `compacted` | `compact_end` (numero de fenetre, rang de la reponse ou elle tombe `response_index`, entree de la derniere reponse avant elle `input_tokens_before`, `compaction_response_id`, taille de l'historique de remplacement `replacement_items`) : Codex a remplace l'historique ; nouvelle epoque de contexte de CET agent (les epoques sont propres a chaque agent : la compaction d'un sous-agent ne vide pas le contexte du fil principal). Seule cette ligne etablit le remplacement de l'historique |
 | `event_msg/item_completed` : `CommandExecution`, `McpToolCall`, `FileChange`, `ImageView`, `Extension`, `WebSearch` | un appel (debut a `started_at_ms`, fin a `completed_at_ms`) : `Bash`, `mcp__<serveur>__<outil>`, `apply_patch`, `view_image`, `web_search` (requete jamais conservee ; `evidence.web_action` : `search`, `open_page`, `find_in_page`, `other` ; resultats : taille et empreinte). Un element `WebSearch` de meme identifiant qu'un appel de fonction `web.run` (210 fois sur 210, avant ou apres sa sortie) ne fait pas un second appel : il le complete (`web_action`, nombre de resultats `web_results`) sans changer son debut, sa fin ni son statut, qui viennent de la fonction |
 | `event_msg/item_completed:FunctionCallOutput` | un appel `codex_app.<nom>` (`send_message_to_thread`, `automation_update`, `create_thread` : fonctions de l'application Codex sans ligne `function_call`) : sortie seulement (taille, empreinte, statut par texte d'erreur), pas d'arguments |
 | `event_msg/item_completed:CollabAgentToolCall` | meme identifiant qu'un appel de fonction deja lu (818 fois sur 831 au 2026-09-19) : le complete (`evidence.collab_receivers`, `collab_status`, `collab_sender`), pas de second appel ; sinon (appel fait depuis un script `exec`) : un appel `collaboration.<outil>` et, s'il porte une consigne (`prompt`), un marqueur `message` de role `agent_instruction` |
-| `response_item/function_call` et `function_call_output` | un appel : `collaboration.send_message`, `collaboration.spawn_agent`, `wait`, ... ; un appel de fonction MCP et son item `McpToolCall` de meme identifiant forment un seul appel |
+| `response_item/function_call` et `function_call_output` | un appel : `collaboration.send_message`, `collaboration.spawn_agent`, `wait`, ... ; un appel de fonction MCP et son item `McpToolCall` de meme identifiant forment un seul appel. Ancien format (rollouts de 2025, fonction `shell`) : sortie `{output, metadata: {exit_code, duration_seconds}}` ; le code de sortie decide du statut (`evidence.status_basis` = `function output metadata.exit_code`) et `duration_seconds` donne la duree (source `client` : l'appel et sa sortie y portent le meme horodatage). Constate le 2026-12-11 : 145 appels `shell` (23 en echec) et 15 `apply_patch` |
+| `response_item/custom_tool_call` et `custom_tool_call_output` | `exec` : conteneur des actions imbriquees (voir plus bas). Autre outil (`apply_patch` des rollouts de 2025, 16 appels) : un appel ordinaire, ferme par sa sortie (meme lecture qu'une fonction, ancien format compris) |
 | `response_item/tool_search_call` et `tool_search_output` | un appel `tool_search` (requete jamais conservee ; `evidence.result_count` : groupes d'outils rendus, `result_tools` : outils qu'ils contiennent ; la taille entiere des definitions rendues compte pour la consommation) |
 | `response_item/web_search_call`, `image_generation_call` | meme identifiant que l'element `WebSearch` ou `Extension` (`image_gen.generation`) ecrit juste avant (32 fois sur 32 au 2026-09-19) : doublon reconnu, pas un second appel ; sinon un appel `web_search` (`web_action`, adresse et requete en empreinte seulement) ou `image_generation` (taille de l'image `image_chars`) ; outils heberges par le fournisseur du modele : resultat consomme dans la meme reponse, sans part de tokens ; statut `generating` d'une image rendue : pas un echec |
 | `token_usage_record` | usage de la reponse (voir ci-dessous) ; plus un releve `usage` de portee `response` par reponse : rang, identifiant, fenetre de contexte, entree (dont cache), sortie (dont raisonnement), sorties consommees et appels emis, `format`, et `reasoning` (voir plus bas). Ce releve n'entre pas dans les totaux (ceux des fils font foi) : il sert au cout de residence en contexte. Le releve designe par `compaction_response_id` d'une ligne `compacted` est une DEMANDE de compaction (requete au modele pour resumer l'historique : des tokens reels, pas une reponse a la conversation), comptee a part par les rapports ; la ligne `compacted`, et elle seule, etablit que l'historique a ete remplace |
 | `event_msg/token_count` | fil sans aucun `token_usage_record` (rollouts de juin a aout) : seule mesure, releve `usage` de portee `response` au `format` `token_count` (`last_token_usage`) ; un releve dont le cumul du fil n'a pas bouge (quota seulement : 822 fois) n'est pas une reponse. Fil avec des `token_usage_record` (qui viennent toujours en premier : 189 fichiers sur 189) : meme mesure, doublon reconnu. Les demandes de compaction ne sont pas mesurees dans ce format. Quota du compte (`rate_limits.primary`), lu sur chaque releve, doublon ou non : marqueur `activity` de sorte `quota` (`used_percent`, `window_minutes`, `resets_at`, `limit_id` ; des nombres) quand le pourcentage consomme change d'au moins un point (constate le 2026-09-21 : une session de 12 h 27 a porte le quota hebdomadaire de 19 a 100 %, puis Codex a coupe ses 4 fils) |
 | `response_item/reasoning` et `event_msg/item_completed:Reasoning` | pas d'evenement par bloc (100 000 blocs) : tailles rattachees au releve `usage` de la reponse qui suit, `usage.reasoning` = `blocks`, `summary_chars`, `encrypted_chars` (lignes response_item), `item_blocks`, `item_summary_chars`, `item_raw_chars` (elements), `lines` (lignes sources, 20 au plus, puis `lines_more`). Un raisonnement sans releve apres lui dans le tour : marqueur `activity` de sorte `reasoning` a la fin du tour. Jamais le texte |
-| `event_msg/thread_settings_applied` | marqueur `activity` de sorte `settings` : modele, fournisseur, niveau de service, effort et resume du raisonnement, politique d'approbation, relecteur, personnalite, mode de collaboration (valeurs courtes, en clair) ; le modele devient le modele courant |
+| `event_msg/thread_settings_applied` | marqueur `activity` de sorte `settings` : modele, fournisseur, niveau de service, effort et resume du raisonnement, politique d'approbation, relecteur, personnalite, mode de collaboration (valeurs courtes, en clair) ; le modele devient le modele courant. Ce marqueur ne DATE pas la session (`schema.dates_activity`) : constate le 2026-12-11, 25 rollouts sur 251 finissent par une telle ligne ecrite plus d'une heure apres leur derniere activite (jusqu'a 1 226 h), sans tour ni appel. Il reste dans la vue et dans `inspect`, a son heure, mais ne deplace ni le debut ni la fin de la session (ligne de `sessions`, tri, `--latest`, fenetre `--days`, retention, couloirs du minutage, tranches) |
 | `inter_agent_communication_metadata` | `trigger_turn` (le message suivant entre agents declenche-t-il un tour) sur le marqueur `message` de role `agent` qui suit |
 | `realtime_item` | marqueur `activity` de sorte `realtime` (mode vocal) : type (`transcript_segment`, `bem_item_promoted`, ouverture, fermeture), role, issue, identifiants, longueur du texte transcrit (jamais le texte) |
 | `response_item/message`, `agent_message`, arguments `message` des fonctions de collaboration | marqueur `message` : role, identifiant du message, tour, longueur, empreintes et longueurs des paragraphes ; pour un message `user`, blocs injectes par Codex (`AGENTS.md`, balises) exclus et comptes (`injected_chars`, `injected_blocks`) ; pour un message `user`, `agent` ou une consigne a un sous-agent, `paragraph_sigs` : une signature de similarite par paragraphe (MinHash, 32 valeurs de 16 bits, sur les mots sans accents tronques a 6 lettres, hachage cle), pour reconnaitre une consigne reformulee ; pour un message `assistant`, `declared` : categories de raison annoncees (`retry`, `wait`, `unavailable`, `in_progress`, `verify`, `after_change`, `fix`, `explore`), reconnues par motifs ; pour un message entre agents, des deux cotes (argument `message`/`task`/`prompt` de l'appel de collaboration a l'envoi, `encrypted_content` ou texte apres « Payload: » de la ligne `agent_message` a la reception) : `payload_fp` (empreinte du contenu transmis, identique a l'envoi et a la reception : c'est elle qui rapproche un envoi de sa reception), `payload_chars`, `encrypted` (jeton chiffre par le fournisseur : ni paragraphes ni `paragraph_sigs`, le texte n'existe pas en clair dans le rollout) ; a la reception, `message_kind` (`MESSAGE`, `NEW_TASK`, `FINAL_ANSWER`, lu dans l'en-tete) ; pour une commande en echec, `error_summary` est la fin de la sortie APRES retrait des lignes de compte rendu qu'un post-traitement y ajoute (`{"resumes_ecrits": ...}`, `Etat courant regenere` ; motifs : `error_trailer_patterns`) : constate le 2026-09-21, ces lignes prenaient la place du diagnostic (`"ExitCode": 6` juste au-dessus). `evidence.error_trailer_lines_removed` compte les lignes retirees ; s'il ne reste rien, `error_summary` est vide et `evidence.error_cause` dit « unknown » : l'echec reste un echec, de cause inconnue. Pour un import anterieur, un resume stocke qui n'est qu'une telle ligne est lu comme cause inconnue (ou partielle), avec un avertissement ; un reimport cible la retrouve ; sur le marqueur `compact_end` d'une ligne `compacted` : `replacement_items` (elements gardes) et `replacement_agent_messages` (parmi eux, messages d'autres agents gardes tels quels : des comptes, jamais leur contenu) |
@@ -284,7 +348,16 @@ meme fait deja importe sous une autre forme, ou element vide) ne sont pas des pe
 
 - Le modele appelle `exec` (du code) ou une fonction ; les actions imbriquees d'un `exec` portent un
   identifiant `exec-<uuid>`, le meme que `tool_use_id` dans les hooks Codex. `exec` lui-meme n'est pas
-  un appel AgentWatch : chaque action garde `evidence.exec_call_id`.
+  un appel AgentWatch : chaque action garde `evidence.exec_call_id`. Exception : un `exec` en echec ou
+  interrompu dont aucune action imbriquee ne porte l'echec est un appel `exec` (debut a sa ligne d'appel, fin a
+  sa sortie ; entree : empreinte du script seulement). Statut lu en tete de sa sortie : `Script failed` et
+  `code-mode host is disabled` : `error` ; `Script aborted`, `aborted by user` : `interrupted`.
+  `evidence.status_basis` = `exec_output`, `exec_outcome` (`script_failed`, `code_mode_disabled`, `aborted`),
+  `exec_actions` (actions imbriquees), `exec_script_chars`. Constate le 2026-12-11 sur 251 rollouts (17 512
+  execs) : 151 `Script failed` (104 sans action), 70 `code-mode host is disabled` (aucune action), 4 `aborted by
+  user` ; sans cela ces echecs n'apparaissaient nulle part. Un exec qui aboutit (`Script completed`), ou rendu
+  avant sa fin (`Script running with cell ID N`, suivi par `wait`), reste un conteneur : environ 1 500 execs sans
+  action ne deviennent pas des appels. Sa part de tokens va a l'appel `exec` lui-meme quand il n'a aucune action.
 - Statut : code de sortie de chaque commande (`exit_code`, `status: failed`), `isError` ou
   `status: failed` d'un appel MCP ; fonctions de collaboration : succes sans texte d'erreur, erreur
   sinon (`wait` rend la sortie d'une commande en cours : son texte ne decide pas du statut).
@@ -324,7 +397,9 @@ meme fait deja importe sous une autre forme, ou element vide) ne sont pas des pe
   (parts entieres, somme exacte). `usage.emitter_request_id` sert aussi a C.batchable (appels emis
   dans une meme reponse). `usage.emitter_input_tokens` et `emitter_cached_input_tokens` : entree totale de
   la reponse emettrice (non partagee : a compter une fois par reponse), le contexte relu pour decider
-  l'appel. Session : dernier releve de chaque fil (principal et sous-agents), sommes.
+  l'appel. Session : dernier releve de chaque fil (principal et sous-agents ; de chaque page d'un fil), sommes.
+  Le total d'un fil est date de sa derniere ligne d'activite (pas d'une ligne de reglages tardive) et, bilan du
+  fichier plutot qu'action, ne date pas la session (`schema.dates_activity`).
 - Sous-agents : rattaches a la session du fil racine (`session_id` du `session_meta`), avec
   `agent_id` = identifiant de leur fil et `agent_type` = role.
 - Identifiants d'evenement derives du contenu (fil + identifiant d'appel + phase) : un reimport ne

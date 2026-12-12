@@ -3,19 +3,21 @@
 # * Le hook ne recoit aucun compte de tokens et ne voit rien d'une session anterieure a son installation ; le
 #   transcript JSONL que le client ecrit de toute facon contient tout (voir claude_reader). Lecture seule, jamais
 #   dans le hook ; le fichier n'est jamais modifie.
-# * Decouverte : `<projets>/<slug>/<session>.jsonl` (fil principal) et `<slug>/<session>/subagents/**/agent-*.jsonl`
-#   (sous-agents, avec leur `agent-*.meta.json`). Tout chemin passe par `longpath` : 265 transcripts de sous-agents
+# * Decouverte : `<projets>/<slug>/<session>.jsonl` (fil principal), `<slug>/<session>/subagents/**/agent-*.jsonl`
+#   (sous-agents, avec leur `agent-*.meta.json`) et `<slug>/<session>/subagents/model-calls/*.record` (requetes au modele
+#   hors conversation : resumes de compaction, comptes avec le fil principal, voir CR.ModelCallsReader). Tout chemin passe par `longpath` : 265 transcripts de sous-agents
 #   sur 847 (et 1 fil principal sur 114) atteignent 260 caracteres (releve du 2026-12-07) et etaient ignores en silence.
 # * Import incremental (`import_changed`) : `<home>/import/claude-transcripts.json` (index : signature
 #   taille + date de chaque fichier, octet lu, requete encore ouverte) ; l'etat de lecture de chaque fichier est a
 #   part (`<home>/import/claude-transcripts/`), un passage sans changement ne lit que l'index et la liste des dossiers.
-#   Evenements ecrits en un segment JSONL par session et par passage (`EventStore.write_import_events`).
+#   Evenements ecrits en un segment JSONL par session et par passage (`_Writer`, `EventStore.write_import_lines`).
 # * Session deja suivie par les hooks : rien n'est double (contrat C4) ; s'ajoutent l'usage, l'inventaire du contexte,
 #   les messages, et les appels (ou la moitie d'appel), debuts de session, tours, compactions et sous-agents que les
 #   hooks n'ont pas ecrits (`CR.HookSeen`). Hooks lances en arriere-plan : un debut ou une fin d'appel qu'ils n'ont pas
 #   encore ecrit est retenu `transcripts.hook_grace_s` (30 s) puis ecrit seulement s'ils ne l'ont toujours pas.
 # * Reprise ou bifurcation : l'historique recopie au debut du transcript est marque `inherited_from_parent` et hors des
-#   totaux (contrat C7, `_lineage`).
+#   totaux (contrat C7, `_lineage`) ; le sens de la copie se lit dans le contenu (requetes, puis lignes), pas dans les
+#   dates des fichiers.
 # * `parse_transcript`, `attribute_calls`, `totals` : lecture historique de l'usage par requete (inspection,
 #   claude_context, exemples), inchangee.
 # ! Seuls des nombres, des identifiants et des empreintes sont extraits : jamais le texte des invites, des reponses ni
@@ -35,8 +37,10 @@ from agentwatch import CLIENT_CLAUDE_CODE
 from agentwatch.collector import claude_reader as CR
 from agentwatch.collector import privacy as P
 from agentwatch.collector.claude_reader import as_count as _int
+from agentwatch.collector.rollout_io import iso_to_ns
 from agentwatch.collector.store import (ORIGIN_HOOKS, SEGMENTS_DIRNAME, SPOOL_DIRNAME, EventStore, atomic_write_json,
-                                        longpath, session_key, shortpath, spool_name_info)
+                                        encode_import_event, event_origin, longpath, session_key, shortpath,
+                                        spool_name_info)
 from agentwatch.core import normalize as N
 from agentwatch.core import schema as S
 from agentwatch.core.correlate import SessionView
@@ -46,8 +50,16 @@ METHOD = ("part de l'entree non mise en cache de la requete qui a consomme le re
           "contexte au meme moment")
 STATE_DIRNAME, STATE_FILENAME, STATES_DIRNAME = "import", "claude-transcripts.json", "claude-transcripts"
 INDEX_VERSION = 1
+# * Version du lecteur, gardee dans l'entree d'index de chaque fichier (`reader`) : celle qui a ecrit ses premiers
+#   evenements. Un fichier lu par une version anterieure garde ses anciens evenements (le premier evenement d'un
+#   identifiant gagne) : `agentwatch reimport` met ses segments de cote et relit sa session (collector/reimport.py).
+#   A augmenter quand une correction change les evenements de lignes deja lues. 2 : sens d'une reprise lu dans les
+#   requetes, etat d'echec d'une reponse MCP, liens des sous-agents de workflow et des fils lances, messages JSON.
+READER_VERSION = 2
 SEGMENT_SUFFIX = "-transcript"
-FLUSH_EVENTS = 20_000                      # * evenements gardes en memoire avant d'ecrire un segment
+MODEL_CALLS_DIRNAME = "model-calls"        # * `<session>/subagents/model-calls/*.record` : requetes hors conversation
+FLUSH_EVENTS = 20_000                      # * evenements gardes en memoire (encodes) avant d'ecrire un segment
+FLUSH_BYTES = 16 * 1024 * 1024             # * ... ou octets de leurs lignes (`_Writer`)
 _SLUG_RE = re.compile(r"[^A-Za-z0-9]")
 # (cle AgentWatch, cle du transcript)
 _USAGE_KEYS: tuple[tuple[str, str], ...] = (("input_tokens", "input_tokens"), ("cache_creation_tokens", "cache_creation_input_tokens"),
@@ -61,6 +73,7 @@ _IMPORT_SUFFIXES = (SEGMENT_SUFFIX + ".jsonl", "-rollout.jsonl")
 _HOOK_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
 _HEAD_CACHE: dict[str, tuple[int, str | None]] = {}
 _UUID_CACHE: dict[tuple[tuple[str, int, int], ...], set[str]] = {}
+_PROFILE_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
 _INDEX_CACHE: dict[str, tuple[tuple[int, int] | None, dict[str, Any]]] = {}
 _SAVED_AT: dict[str, float] = {}
 _DIRTY: set[str] = set()           # * index modifie en memoire, ecriture differee (`_commit_index`) : `flush_index`
@@ -119,12 +132,15 @@ def _file_row(e: os.DirEntry[str], root: str, kind: str, session_id: str, agent_
 
 
 def _subagent_rows(sdir: str, root: str, session_id: str, out: dict[str, dict[str, Any]]) -> None:
-    """Transcripts `agent-<id>.jsonl` sous `<session>/subagents`, a toute profondeur (workflows/<wf>/...)."""
+    """Transcripts `agent-<id>.jsonl` sous `<session>/subagents`, a toute profondeur (workflows/<wf>/...), et requetes
+    au modele hors conversation (`model-calls/*.record`, genre "calls")."""
     stack = [sdir]
     while stack:
         metas: dict[str, str] = {}
         rows: list[dict[str, Any]] = []
-        for e in _entries(stack.pop()):
+        cur = stack.pop()
+        calls_dir = os.path.basename(cur) == MODEL_CALLS_DIRNAME
+        for e in _entries(cur):
             name = e.name
             if e.is_dir(follow_symlinks=False):
                 stack.append(shortpath(e.path))
@@ -134,6 +150,10 @@ def _subagent_rows(sdir: str, root: str, session_id: str, out: dict[str, dict[st
                 row = _file_row(e, root, "sub", session_id, name[len("agent-"):-len(".jsonl")])
                 if row is not None:
                     rows.append(row)
+            elif calls_dir and name.endswith(".record"):
+                row = _file_row(e, root, "calls", session_id, None)
+                if row is not None:
+                    out[row["key"]] = row
         for row in rows:
             row["meta_path"] = metas.get(row["agent_id"])
             out[row["key"]] = row
@@ -182,7 +202,65 @@ def find_transcripts(project_dir: str | None, session_id: str | None, cfg: dict[
     rows: dict[str, dict[str, Any]] = {}
     sdir = os.path.join(main[:-len(".jsonl")] if main.endswith(".jsonl") else main, "subagents")
     _subagent_rows(sdir, os.path.dirname(main), os.path.basename(main)[:-len(".jsonl")], rows)
-    return _fs_path(main), [_fs_path(r["path"]) for r in sorted(rows.values(), key=lambda r: r["path"])]
+    return _fs_path(main), [_fs_path(r["path"]) for r in sorted(rows.values(), key=lambda r: r["path"]) if r["kind"] == "sub"]
+
+
+# --------------------------------------------------------------------------- relecture du resultat d'un appel
+SOURCE_TEXT_CHARS = 200_000     # * texte entier d'un resultat (Claude Code coupe deja une sortie de commande a 30 000)
+
+
+def _session_files(cfg: dict[str, Any], session_id: str, project_dir: str | None) -> dict[str, str]:
+    """{nom de fichier: chemin} des transcripts d'une session (fil principal et sous-agents, workflows compris). Le
+    dossier du projet derive de `project_dir` ; a defaut (dossier de travail change, chemin masque), celui des dossiers
+    de projets qui contient `<session>.jsonl`."""
+    main, subs = find_transcripts(project_dir, session_id, cfg)
+    if main is None:
+        for project in _entries(os.path.abspath(str(claude_projects_dir(cfg)))):
+            cand = os.path.join(shortpath(project.path), f"{session_id}.jsonl")
+            if project.is_dir() and os.path.isfile(longpath(cand)):
+                main, subs = find_transcripts(None, session_id, cfg, stored_path=cand)
+                break
+    return {os.path.basename(str(p)): str(p) for p in ([main, *subs] if main is not None else [])}
+
+
+def read_call_source(cfg: dict[str, Any] | None, src: Any, session_id: str | None, project_dir: str | None,
+                     call_id: str | None, key: bytes | None, cache: dict[str, Any] | None = None,
+                     max_chars: int = SOURCE_TEXT_CHARS) -> tuple[str | None, bool]:
+    """Texte du resultat d'un appel Claude Code, relu dans le bloc tool_result de son transcript (`evidence.source_end`
+    : fichier et octet de la ligne), secrets masques. Rend `(texte, complet)` comme `rollouts.read_call_source`, ou
+    `(None, False)` sans jamais lever : transcript introuvable, octet perime, bloc absent.
+
+    # ! Constate le 2026-12-11 (430e9532) : la relecture ne cherchait que des rollouts Codex. Les 24 recherches Bash en
+    #   code 1 au resume tronque restaient indeterminees alors que leur texte entier etait dans le transcript.
+    # * `complet` porte sur le texte ENTIER du resultat, pas sur un debut : il est rendu jusqu'a `max_chars`.
+    """
+    if (key is None or not isinstance(src, dict) or not src.get("file") or not isinstance(src.get("offset"), int)
+            or not session_id or not call_id):
+        return None, False
+    store = cache if cache is not None else {}
+    slot = f"<transcripts claude {session_id}>"     # * cle reservee du cache : jamais un nom de fichier
+    if slot not in store:
+        try:
+            store[slot] = _session_files(cfg or {}, str(session_id), project_dir)
+        except Exception:  # noqa: BLE001 - une relecture facultative ne doit jamais faire echouer un rapport
+            store[slot] = {}
+    path = (store[slot] or {}).get(os.path.basename(str(src["file"])))
+    if not path:
+        return None, False
+    try:
+        with open(longpath(path), "rb") as fh:
+            fh.seek(int(src["offset"]))
+            o = json.loads(fh.readline(CR.MAX_LINE_BYTES))
+    except (OSError, ValueError, TypeError, RecursionError):
+        return None, False
+    msg = o.get("message") if isinstance(o, dict) and isinstance(o.get("message"), dict) else {}
+    content = msg.get("content") if isinstance(msg.get("content"), list) else []
+    block = next((b for b in content if isinstance(b, dict) and b.get("type") == "tool_result"
+                  and b.get("tool_use_id") == call_id), None)
+    if block is None:
+        return None, False
+    text = CR.result_parts(block.get("content"))[0]
+    return P.mask_secrets(text[:max_chars], key), len(text) <= max_chars
 
 
 # --------------------------------------------------------------------------- lecture historique de l'usage
@@ -441,6 +519,8 @@ def load_index(home: str) -> dict[str, Any]:
 def save_index(home: str, index: dict[str, Any]) -> None:
     os.makedirs(longpath(os.path.join(home, STATE_DIRNAME)), exist_ok=True)
     atomic_write_json(state_path(home), index)
+    from agentwatch.collector import reimport as RI
+    RI.note(home, CLIENT_CLAUDE_CODE, RI.claude_readers(index))     # * sessions lues par un lecteur anterieur
 
 
 def _index_sig(home: str) -> tuple[int, int] | None:
@@ -499,15 +579,94 @@ def flush_index(home: str | None = None) -> None:
         _INDEX_CACHE[h] = (_index_sig(h), hit[1])
 
 
-def mark_reimported(home: str, session_id: str) -> None:
+def mark_reimported(home: str, session_id: str, current: bool = False) -> None:
     """Session relue entierement hors du suivi incremental (`import_session`) : ses prochaines lectures incrementales
-    ecartent les identifiants deja ecrits, jusqu'a avoir lu chacun de ses fichiers jusqu'au bout. Sous le verrou du
+    ecartent les identifiants deja ecrits, jusqu'a avoir lu chacun de ses fichiers jusqu'au bout. `current` : la session
+    n'avait aucun evenement de transcript avant cette lecture (tous viennent de ce lecteur). Sous le verrou du
     collecteur (aucun autre processus ne reecrit l'index en meme temps)."""
     index = load_index(home)
-    index["sessions"].setdefault(session_id, {})["dedupe"] = True
+    sess = index["sessions"].setdefault(session_id, {})
+    sess["dedupe"] = True
+    if current:
+        sess["reader"] = READER_VERSION
     save_index(home, index)
     _DIRTY.discard(home)
     _INDEX_CACHE[home] = (_index_sig(home), index)
+
+
+def mark_for_reimport(home: str, session_ids: set[str], kept: set[str] = frozenset(),
+                      groups: list[list[str]] | None = None) -> int:
+    """Marque pour relecture (`agentwatch reimport`) les sessions `session_ids` : l'entree d'index de chacun de leurs
+    fichiers est remplacee par une marque (relu depuis son debut au prochain passage, quelle que soit la fenetre) et la
+    session attend que ses anciens segments soient mis de cote (`_set_aside`). Le travail de la session garde ce qu'il
+    faut pour tout remettre en place (`_undo_group`) : entrees d'index d'avant (`prev`), champs de la session (`sess`),
+    numero fixe du dossier des anciens segments (`id`), groupe de reprises relu avec elle (`group`, `groups`). Une
+    session deja en cours de relecture n'est pas marquee a nouveau (ses fichiers deja relus le restent). `kept` :
+    sessions gardees telles quelles (fichier source absent ou illisible), plus annoncees. Rend le nombre de fichiers
+    marques. Sous le verrou du collecteur.
+    ! Groupe dont une session a perdu un fichier (`forgotten`, `stale_lost` : oublie depuis le plan) : jamais marque,
+      garde tel quel. Relu sans ce fichier (absent du travail, la mise de cote ne le verrait pas manquer), ses
+      evenements ne seraient plus que dans les segments mis de cote."""
+    index = load_index(home)
+    files, sessions = index["files"], index["sessions"]
+    group_of = {m: sorted(g) for g in (groups or []) for m in g}
+    lost = {sid for sid in session_ids
+            if any((sessions.get(m) or {}).get("forgotten") or (sessions.get(m) or {}).get("stale_lost")
+                   for m in group_of.get(sid, [sid]))}
+    fresh = {sid for sid in session_ids - lost if not isinstance((sessions.get(sid) or {}).get("reimport"), dict)}
+    kept = set(kept) | {sid for sid in lost if not isinstance((sessions.get(sid) or {}).get("reimport"), dict)}
+    job_id = time.time_ns()
+    prevs: dict[str, dict[str, Any]] = {}
+    marked = 0
+    for k, e in list(files.items()):
+        sid = e.get("session_id")
+        if sid in fresh and not e.get("reimport"):
+            prevs.setdefault(sid, {})[k] = e
+            files[k] = {"reimport": True, "session_id": sid, "agent_id": e.get("agent_id"), "kind": e.get("kind")}
+            marked += 1
+    for sid in fresh:
+        sess = sessions.setdefault(sid, {})
+        saved = {n: v for n, v in sess.items() if n != "reimport"}
+        for name in ("dedupe", "reimport_kept"):
+            sess.pop(name, None)
+        sess["reimport"] = {"moved": False, "id": job_id, "group": group_of.get(sid, [sid]), "prev": prevs.get(sid, {}),
+                            "sess": saved}
+    # * Session deja en cours de relecture dont le groupe s'agrandit (reprise nee depuis) : son travail note tout le
+    #   groupe, sinon la fin de sa relecture ne terminerait pas celle de la nouvelle (annoncee commencee pour toujours).
+    for sid in session_ids - fresh - lost:
+        job = (sessions.get(sid) or {}).get("reimport")
+        if isinstance(job, dict) and sid in group_of:
+            job["group"] = sorted({str(m) for m in (job.get("group") or [sid])} | set(group_of[sid]))
+    for sid in kept:
+        sessions.setdefault(sid, {})["reimport_kept"] = True
+    save_index(home, index)
+    _DIRTY.discard(home)
+    _INDEX_CACHE[home] = (_index_sig(home), index)
+    return marked
+
+
+def settle_reimport(home: str, cfg: dict[str, Any], undo: list[list[str]] = ()) -> tuple[list[str], bool]:
+    """Avant de marquer (`agentwatch reimport`) : relectures commencees dont un fichier a disparu depuis la marque
+    annulees (`_forget_missing`, puis les groupes `undo` vus par le plan), groupes dont plus aucun fichier n'est
+    marque termines. Rend (erreurs, index change : le plan, fait avant, est a refaire). Sous le verrou du collecteur."""
+    index = load_index(home)
+    if not any(isinstance((s or {}).get("reimport"), dict) for s in index["sessions"].values()):
+        return [], False
+    store = EventStore(home, cfg)
+    errors: list[str] = []
+    before = json.dumps(index, sort_keys=True)
+    root = os.path.abspath(str(claude_projects_dir(cfg)))
+    _forget_missing(store, index, discover_transcripts(cfg), root, errors)
+    for group in undo:
+        members = sorted({m for sid in group for m in _group_of(index["sessions"], sid)})
+        if members:
+            _undo_group(store, index, members, errors, (), root)
+    for sid in list(index["sessions"]):
+        _end_group(index, sid)
+    changed = json.dumps(index, sort_keys=True) != before
+    if changed and not _save_now(home, index, errors):
+        errors.append("etat de l'import non enregistre")
+    return list(dict.fromkeys(errors)), changed     # * annulation refusee vue par `_forget_missing` puis par le plan
 
 
 def _state_file(home: str, key: str) -> str:
@@ -566,6 +725,51 @@ def _agent_entry(row: dict[str, Any], meta: dict[str, Any], summ: dict[str, Any]
             "transcript": row["key"]}
 
 
+def _sum_known(values: list[Any]) -> int | None:
+    """Somme, ou None si une valeur manque (un champ absent n'est jamais un zero)."""
+    return None if any(not isinstance(v, int) for v in values) else sum(values)
+
+
+def merge_summaries(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
+    """Resume du lecteur (`CR.TranscriptReader.summary`) de deux fichiers du meme fil : requetes ajoutees, champs sommes
+    s'ils sont connus des deux cotes (un cote sans requete n'apporte rien), couverture recalculee. Le modele, les heures
+    et la copie d'historique restent ceux de `a`, completes par `b`.
+    # ! Cles dans un ordre fixe (celles de `a`, puis celles de `b` seulement) : parcourues dans un ensemble, leur ordre
+    #   changeait d'un processus a l'autre (graine du hachage des chaines), et avec lui les octets du total de session
+    #   (C3) ecrit et des rapports JSON, a identifiant d'evenement egal."""
+    na, nb = int(a.get("requests") or 0), int(b.get("requests") or 0)
+    if not nb:
+        return a
+    if not na:
+        return {**b, "copied": a.get("copied"), "model": a.get("model") or b.get("model")}
+
+    def add(x: Any, y: Any) -> int | None:
+        return x + y if isinstance(x, int) and isinstance(y, int) else None
+
+    def merged(x: Any, y: Any) -> dict[str, int | None]:
+        x, y = x or {}, y or {}
+        return {k: add(x.get(k), y.get(k)) for k in dict.fromkeys([*x, *y])}
+    ca, cb = a.get("usage_coverage") or {}, b.get("usage_coverage") or {}
+    fa, fb = ca.get("field_requests") or {}, cb.get("field_requests") or {}
+    fields = {k: int(fa.get(k) or 0) + int(fb.get(k) or 0) for k in dict.fromkeys([*fa, *fb])}
+    complete = int(ca.get("complete_requests") or 0) + int(cb.get("complete_requests") or 0)
+    observed = [v for v in (a.get("observed_tokens"), b.get("observed_tokens")) if isinstance(v, int)]
+    n = na + nb
+    out = dict(a)
+    out.update({
+        "requests": n, "model": a.get("model") or b.get("model"),
+        "first_ns": min((v for v in (a.get("first_ns"), b.get("first_ns")) if v), default=None),
+        "last_ns": max((v for v in (a.get("last_ns"), b.get("last_ns")) if v), default=None),
+        "totals": merged(a.get("totals"), b.get("totals")),
+        "raw": merged(a.get("raw"), b.get("raw")),
+        "total_tokens": add(a.get("total_tokens"), b.get("total_tokens")),
+        "observed_tokens": sum(observed) if observed else None,
+        "usage_coverage": {"requests": n, "complete_requests": complete, "missing_requests": n - complete,
+                           "field_requests": fields,
+                           "status": "complete" if complete == n else "partial" if observed else "missing"}})
+    return out
+
+
 def session_usage_events(session_id: str, files: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]],
                          key: bytes, cfg: dict[str, Any]) -> list[dict[str, Any]]:
     """Total de la session (contrat C3) : fil principal (usage) et un total par sous-agent (`session_meta.agents`).
@@ -581,18 +785,26 @@ def session_usage_events(session_id: str, files: list[tuple[dict[str, Any], dict
     main = next(((r, s) for r, _m, s in files if r["kind"] == "main"), None)
     agents = sorted(((r["agent_id"], _agent_entry(r, m, s)) for r, m, s in files if r["kind"] == "sub" and s.get("requests")),
                     key=lambda kv: (kv[1].get("first_ns") or 0, str(kv[0])))
-    if main is None and not agents:
+    calls = [s for r, _m, s in files if r["kind"] == "calls" and s.get("requests")]
+    if main is None and not agents and not calls:
         return []
     chunks = [dict(agents[i:i + AGENTS_PER_MARKER]) for i in range(0, len(agents), AGENTS_PER_MARKER)] or [{}]
     n = len(chunks)
     summ = main[1] if main else {"requests": 0, "totals": {}, "total_tokens": None, "observed_tokens": None,
                                  "usage_coverage": {"requests": 0, "status": "missing"}, "model": None}
+    for c in calls:
+        summ = merge_summaries(summ, c)
     usage = {"scope": "session", "source": CR.SOURCE, "thread_id": session_id, "agent_id": None, "format": "claude_message",
              "requests": summ["requests"], **summ["totals"], "reasoning_output_tokens": 0,
              "total_tokens": summ["total_tokens"], "observed_tokens": summ["observed_tokens"],
              "usage_coverage": summ["usage_coverage"]}
     meta: dict[str, Any] = {"transcript": os.path.basename(main[0]["path"]) if main else None,
-                            "subagent_transcripts": len(files) - bool(main), "agents": chunks[0]}
+                            "subagent_transcripts": sum(1 for r, _m, _s in files if r["kind"] == "sub"), "agents": chunks[0]}
+    if calls:
+        # * Requetes hors conversation (resumes de compaction) : comprises dans le total ci-dessus, detaillees ici.
+        meta["model_calls"] = {"requests": sum(int(c["requests"]) for c in calls),
+                               **{k: _sum_known([c["totals"].get(k) for c in calls])
+                                  for k in ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens")}}
     if n > 1:
         meta["agents_part"] = [0, n]
     if summ.get("copied"):
@@ -631,7 +843,8 @@ def _read_one(row: dict[str, Any], info: dict[str, Any], key: bytes, cfg: dict[s
     """Un passage du lecteur sur un fichier. `hold` (suivi incremental d'une session avec hooks) : debuts et fins pas
     encore ecrits par les hooks retenus `transcripts.hook_grace_s` (voir CR.TranscriptReader._held)."""
     hold_ns = int(_setting(cfg, "hook_grace_s", CR.HOOK_GRACE_NS / 1e9) * 1e9) if hold and hooks is not None else 0
-    reader = CR.TranscriptReader(info, key, cfg, state, hooks, now_ns=now_ns, hold_ns=hold_ns)
+    cls = CR.ModelCallsReader if row["kind"] == "calls" else CR.TranscriptReader
+    reader = cls(info, key, cfg, state, hooks, now_ns=now_ns, hold_ns=hold_ns)
     got = reader.read_new_lines(int(_setting(cfg, "max_line_bytes", CR.MAX_LINE_BYTES)), max_bytes)
     reader.finish_pass(now_ns, int(_setting(cfg, "request_idle_s", CR.REQUEST_IDLE_NS / 1e9) * 1e9), row.get("mtime_ns"))
     return reader, got
@@ -640,7 +853,11 @@ def _read_one(row: dict[str, Any], info: dict[str, Any], key: bytes, cfg: dict[s
 # --------------------------------------------------------------------------- reprise ou bifurcation (contrat C7)
 # * Un transcript repris (`--resume`, `--continue`) ou bifurque recopie a son debut l'historique de la session d'origine,
 #   ligne a ligne (memes uuid et requestId). Ses lignes recopiees sont reconnues par leur uuid, cherche dans les
-#   transcripts principaux du meme dossier de projet qui commencent par la MEME requete et sont nes avant lui.
+#   transcripts principaux du meme dossier de projet qui commencent par la MEME requete et dont il est la copie.
+# ! Le sens de la copie se lit dans le contenu (`_copy_direction`), jamais dans les dates des fichiers : sous Linux,
+#   Python n'a pas de date de creation et la date de modification est celle de la copie des fichiers (sauvegarde,
+#   synchronisation). Constate le 2026-12-11 : 3 groupes de reprises sur 5 lus a l'envers, une session d'origine a 0
+#   requete et sa reprise comptee pour tout l'historique.
 def _head_rid(path: str) -> str | None:
     """Identifiant de la premiere requete d'un transcript (`HEAD_SCAN_BYTES` lus au plus) ; garde en memoire (il ne
     change plus une fois ecrit), relu seulement si le fichier a change sans en avoir."""
@@ -678,7 +895,8 @@ def _head_rid(path: str) -> str | None:
 
 
 def _birth_ns(path: str) -> int | None:
-    """Date de creation du fichier ; ? a defaut (Linux), sa date de modification, approximative."""
+    """Date de creation du fichier la ou le systeme la donne, sinon sa date de modification. ! Ne departage que deux
+    transcripts aux requetes identiques (`_lineage`) : elle ne dit rien du sens d'une copie de fichiers."""
     try:
         st = os.stat(longpath(path))
     except OSError:
@@ -687,6 +905,226 @@ def _birth_ns(path: str) -> int | None:
     if born is None and os.name == "nt":
         born = st.st_ctime_ns                 # * Windows avant Python 3.12 : date de creation
     return int(born if born is not None else st.st_mtime_ns)
+
+
+def _profile(path: str) -> dict[str, Any] | None:
+    """Requetes d'un transcript dans l'ordre du fichier : {"rids", "set", "ts" (heure de leur premiere ligne),
+    "last_ns", "path"} ; None s'il est illisible. En cache tant qu'il ne change pas (taille, date)."""
+    try:
+        st = os.stat(longpath(path))
+    except OSError:
+        return None
+    sig = (path, int(st.st_size), int(st.st_mtime_ns))
+    hit = _PROFILE_CACHE.get(sig)
+    if hit is not None:
+        return hit
+    rids: list[str] = []
+    times: list[int | None] = []
+    seen: set[str] = set()
+    try:
+        with open(longpath(path), "rb") as fh:
+            for line in iter(lambda: fh.readline(CR.MAX_LINE_BYTES + 1), b""):
+                if b'"assistant"' not in line:
+                    continue
+                try:
+                    o = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                msg = o.get("message") if isinstance(o, dict) and isinstance(o.get("message"), dict) else None
+                if msg is None or o.get("type") != "assistant" or msg.get("model") == "<synthetic>":
+                    continue
+                rid = CR._str(o.get("requestId")) or CR._str(msg.get("id"))
+                if rid and rid not in seen:
+                    seen.add(rid)
+                    rids.append(rid)
+                    times.append(iso_to_ns(o.get("timestamp")))
+    except OSError:
+        return None
+    known = [t for t in times if t is not None]
+    out = {"rids": rids, "set": seen, "ts": times, "last_ns": max(known) if known else None, "path": path}
+    if len(_PROFILE_CACHE) >= 16:
+        _PROFILE_CACHE.clear()
+    _PROFILE_CACHE[sig] = out
+    return out
+
+
+_LINES_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
+
+
+def _turn(o: dict[str, Any]) -> str | None:
+    """Place d'une ligne dans la conversation (`_line_profile`) : requete d'une reponse du modele, "" pour une autre
+    ligne de conversation, None pour une ligne hors conversation."""
+    kind = o.get("type")
+    if kind == "user":
+        return ""
+    if kind != "assistant":
+        return None
+    msg = o.get("message") if isinstance(o.get("message"), dict) else None
+    if msg is None or msg.get("model") == "<synthetic>":
+        return ""
+    return CR._str(o.get("requestId")) or CR._str(msg.get("id")) or ""
+
+
+def _line_profile(path: str) -> dict[str, Any] | None:
+    """Lignes d'un transcript qui portent un uuid, dans l'ordre du fichier : {"rids" (leurs uuid), "set", "ts" (heure
+    de chacune), "last_ns"}, meme forme que `_profile`, et "turn" : pour chacune, la requete d'une reponse du modele
+    (ligne assistant non synthetique), "" pour une autre ligne de conversation (invite, resultat d'outil, notification,
+    reponse synthetique), None pour le reste (systeme, piece jointe) ; None s'il est illisible. En cache tant qu'il ne
+    change pas.
+    # * Lu seulement quand les requetes ne tranchent pas (`_by_lines`, `_origin_by_lines`) : deux transcripts encore
+    #   jamais lus dont l'un contient toutes les requetes de l'autre."""
+    try:
+        st = os.stat(longpath(path))
+    except OSError:
+        return None
+    sig = (path, int(st.st_size), int(st.st_mtime_ns))
+    hit = _LINES_CACHE.get(sig)
+    if hit is not None:
+        return hit
+    uuids: list[str] = []
+    times: list[int | None] = []
+    turns: list[str | None] = []
+    try:
+        with open(longpath(path), "rb") as fh:
+            for line in iter(lambda: fh.readline(CR.MAX_LINE_BYTES + 1), b""):
+                if b'"uuid"' not in line:
+                    continue
+                try:
+                    o = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                uid = CR._str(o.get("uuid")) if isinstance(o, dict) else None
+                if uid:
+                    uuids.append(uid)
+                    times.append(iso_to_ns(o.get("timestamp")))
+                    turns.append(_turn(o))
+    except OSError:
+        return None
+    known = [t for t in times if t is not None]
+    out = {"rids": uuids, "set": set(uuids), "ts": times, "last_ns": max(known) if known else None, "turn": turns}
+    if len(_LINES_CACHE) >= 8:
+        _LINES_CACHE.clear()
+    _LINES_CACHE[sig] = out
+    return out
+
+
+_NO_EXTRA = object()
+
+
+def _first_extra(p: dict[str, Any], other: dict[str, Any]) -> Any:
+    """Heure de la premiere requete (ou ligne, `_line_profile`) de `p` absente de `other` (None si non datee) ;
+    `_NO_EXTRA` s'il n'y en a pas."""
+    theirs = other["set"]
+    return next((t for r, t in zip(p["rids"], p["ts"]) if r not in theirs), _NO_EXTRA)
+
+
+def _by_lines(a: dict[str, Any], b: dict[str, Any]) -> bool | None:
+    """Sens de la copie d'apres les lignes (uuid) de deux transcripts aux memes requetes : True si `b` recopie `a`,
+    False si `a` recopie `b`, None si les lignes ne tranchent pas (memes lignes, heures absentes).
+
+    # * Chacun a des lignes propres (invite de la reprise, lignes de l'origine non recopiees : resume de fin de tour,
+    #   branche abandonnee) : l'origine est celui dont la premiere ligne propre est la plus ancienne, la reprise n'ecrit
+    #   les siennes qu'au moment de la copie.
+    # * L'un contient toutes les lignes de l'autre : si le plus grand a une ligne propre anterieure a la derniere du plus
+    #   petit, c'est l'origine (branche sautee, puis lignes recopiees). Sinon rien ne tranche (None) : le plus grand a
+    #   continue le plus petit, ou le plus petit est une reprise encore sans ligne propre qui a laisse la fin de son
+    #   origine.
+    # ! Seulement sans requete propre de part et d'autre : quand l'un en a, ses lignes seules decident
+    #   (`_origin_by_lines`)."""
+    la, lb = _line_profile(a["path"]), _line_profile(b["path"])
+    if la is None or lb is None:
+        return None
+    fa, fb = _first_extra(la, lb), _first_extra(lb, la)
+    if fa is None or fb is None:
+        return None
+    if fa is not _NO_EXTRA and fb is not _NO_EXTRA:
+        return None if fa == fb else bool(fa < fb)
+    if fa is not _NO_EXTRA:                              # * b est contenu dans a
+        return True if lb["last_ns"] is not None and fa < lb["last_ns"] else None
+    if fb is not _NO_EXTRA:                              # * a est contenu dans b
+        return False if la["last_ns"] is not None and fb < la["last_ns"] else None
+    return None
+
+
+def _origin_by_lines(big: dict[str, Any], small: dict[str, Any]) -> bool:
+    """`big`, qui a toutes les requetes de `small` et d'autres, est l'origine d'apres ses propres lignes (absentes de
+    `small`) : True si la premiere est anterieure a la derniere ligne commune, ou si sa premiere ligne propre de
+    conversation est la reponse du modele a une requete propre ; False sinon (rien ne tranche, illisible).
+
+    # * Une reprise n'ecrit ses lignes qu'apres la copie, donc apres toutes les lignes communes ; et elle commence par
+    #   le message qui la lance (invite, notification) ou une reponse synthetique, jamais par une reponse du modele a
+    #   l'historique recopie. Constate le 2026-12-12 sur 748cfe7b -> 41c442be : la bifurcation recopie l'invite encore
+    #   sans reponse, y repond `<synthetic>` ("No response requested."), l'origine y repond (sa 1re requete propre).
+    # ! Les lignes propres de `small` ne comptent pas : sans requete, elles peuvent etre ecrites dans l'origine apres
+    #   la copie (commande locale, invite interrompue, ligne systeme), et la premiere ligne propre la plus ancienne
+    #   faisait alors de la reprise l'origine."""
+    lb, ls = _line_profile(big["path"]), _line_profile(small["path"])
+    if lb is None or ls is None:
+        return False
+    theirs = ls["set"]
+    mine = [(t, turn) for uid, t, turn in zip(lb["rids"], lb["ts"], lb["turn"]) if uid not in theirs]
+    if not mine:
+        return False
+    shared = [t for uid, t in zip(ls["rids"], ls["ts"]) if t is not None and uid in lb["set"]]
+    first = mine[0][0]
+    if first is not None and shared and first < max(shared):
+        return True
+    turn = next((turn for _t, turn in mine if turn is not None), None)
+    return bool(turn) and turn in big["set"] and turn not in small["set"]
+
+
+def _larger_is_origin(big: dict[str, Any], small: dict[str, Any], extra: int | None) -> bool | None:
+    """`big` a toutes les requetes de `small` et d'autres (la premiere datee `extra`) : True si `big` est l'origine
+    (`small` le recopie), False si `big` a continue `small`, None si rien ne tranche.
+
+    # * Le plus grand a continue le plus petit, sauf si son contenu montre qu'il est l'origine :
+    #   - requete propre au milieu de l'historique commun (anterieure a la derniere de `small`) : `small` a saute une
+    #     branche (89af983b) ;
+    #   - ses lignes (`_origin_by_lines`) : une reprise lue avant sa premiere reponse n'a que des requetes recopiees, et
+    #     son origine peut en avoir apres la derniere recopiee. Constate le 2026-12-12 : la 70e requete de 75db8032
+    #     n'est pas dans sa reprise 36e019a5 (branche abandonnee, puis lignes recopiees) ; lue avant sa premiere
+    #     reponse, la reprise passait pour l'origine et comptait tout l'historique, pour toujours (sa part n'est plus
+    #     revue une fois une requete lue).
+    # ! Les lignes propres du plus petit ne renversent jamais la regle : une ligne sans requete ecrite dans l'origine
+    #   apres le debut de la reprise (revue du 2026-12-12) faisait de la reprise l'origine de tout l'historique. Une
+    #   reprise lue avant sa premiere reponse, dont l'origine finit par une invite et sa reponse non recopiees sans
+    #   ligne recopiee apres, a la meme forme vue de l'autre cote (des requetes propres d'un cote, puis une ligne sans
+    #   requete de l'autre) : elle suit la regle des requetes, sauf si l'origine repond a une invite recopiee.
+    # ! Sans rien qui tranche, jamais un repli sur les dates des fichiers : sur un dossier recopie elles sont celles de
+    #   la copie (2cd0fb76 et 17cbec2b lus a l'envers)."""
+    if extra is not None and small["last_ns"] is not None and extra < small["last_ns"]:
+        return True
+    if _origin_by_lines(big, small):
+        return True
+    if extra is None or small["last_ns"] is None:
+        return None
+    return False
+
+
+def _copy_direction(a: dict[str, Any], b: dict[str, Any]) -> bool | None:
+    """Sens de la copie entre deux transcripts qui commencent par la meme requete, d'apres leur contenu : True si `b`
+    recopie `a`, False si `a` recopie `b`, None si le contenu ne tranche pas (memes lignes, heures absentes).
+
+    # * La copie reprend les requetes de l'origine (sauf une branche abandonnee : constate, la 28e requete de 89af983b
+    #   n'est dans aucune de ses deux reprises) puis ajoute les siennes, toutes posterieures au moment de la copie.
+    #   - Chacun a des requetes propres : l'origine est celui dont la premiere requete propre est la plus ancienne (la
+    #     copie n'ajoute les siennes qu'apres le moment de la copie).
+    #   - L'un contient toutes les requetes de l'autre : `_larger_is_origin` (requetes, puis lignes du plus grand).
+    #   - Memes requetes (reprise lue avant sa premiere reponse, origine sans requete apres la derniere recopiee) : les
+    #     lignes (`_by_lines`) ; si elles ne tranchent pas, la date de creation des fichiers departage (`_lineage`).
+    # * Meme regle dans les deux sens : `_copy_direction(b, a)` est l'inverse, le resultat ne depend pas de l'ordre de
+    #   lecture."""
+    ea, eb = _first_extra(a, b), _first_extra(b, a)
+    if ea is _NO_EXTRA and eb is _NO_EXTRA:
+        return _by_lines(a, b)
+    if ea is not _NO_EXTRA and eb is not _NO_EXTRA:
+        if ea is None or eb is None or ea == eb:
+            return None
+        return bool(ea < eb)
+    if eb is not _NO_EXTRA:                              # * a est contenu dans b
+        v = _larger_is_origin(b, a, eb)
+        return None if v is None else not v
+    return _larger_is_origin(a, b, ea)                   # * b est contenu dans a
 
 
 def _uuid_set(paths: list[str]) -> set[str]:
@@ -717,44 +1155,69 @@ def _uuid_set(paths: list[str]) -> set[str]:
 
 
 def _needs_lineage(state: dict[str, Any] | None) -> bool:
-    """Le lecteur ne sait pas encore si le debut du fichier est recopie (fichier neuf, aucune requete lue), ou lit encore
-    la copie."""
+    """Le lecteur ne sait pas encore si le debut du fichier est recopie (fichier neuf, aucune requete lue), ou peut
+    encore lire des lignes recopiees (fin de la copie pas encore atteinte, voir CR.TranscriptReader._check_copied)."""
     if state is None:
         return True
     copy = state.get("copy")
     return (copy is None and not state.get("first_rid")) or (isinstance(copy, dict) and copy.get("done") is False)
 
 
-def _lineage(row: dict[str, Any], siblings: list[dict[str, Any]], files: dict[str, Any]) -> tuple[set[str] | None, list[str]]:
-    """(uuid des lignes des transcripts dont `row` recopie le debut, leurs sessions) ; (None, []) s'il n'y en a pas.
-    `siblings` : transcripts principaux du meme dossier de projet ; `files` : index (identifiant de premiere requete
-    deja connu)."""
+def _lineage(row: dict[str, Any], siblings: list[dict[str, Any]], files: dict[str, Any]) -> dict[str, Any] | None:
+    """Transcripts dont `row` recopie le debut : {"uuids" (de toutes leurs lignes), "from" (leurs sessions), "paths"} ;
+    None s'il n'y en a pas. `siblings` : transcripts principaux du meme dossier de projet ; `files` : index (identifiant
+    de premiere requete et part deja fixee des transcripts deja lus).
+
+    # * Un transcript deja lu a fixe sa part : il ne recopie `row` que s'il l'a dit (`copied.from` de son resume) ;
+    #   sinon il compte lui-meme ce qu'il partage avec `row`, qui le recopie donc (reprise lue en direct, encore sans
+    #   requete propre). Entre deux transcripts encore jamais lus, le contenu decide (`_copy_direction`) ; la date de
+    #   creation (a defaut, de modification) ne departage que des requetes identiques. Le resultat ne depend ni de
+    #   l'ordre de lecture ni des dates des fichiers : chaque requete commune est comptee une fois."""
     def first(r: dict[str, Any]) -> str | None:
         return (files.get(r["key"]) or {}).get("first_rid") or _head_rid(r["path"])
     rid = first(row)
     if not rid:
-        return None, []
-    born = _birth_ns(row["path"])
-    if born is None:
-        return None, []
+        return None
     sources = []
+    mine: dict[str, Any] | None = None
     for r in siblings:
         if r["key"] == row["key"] or r.get("kind") != "main" or first(r) != rid:
             continue
-        b = _birth_ns(r["path"])
-        if b is not None and (b, r["key"]) < (born, row["key"]):
+        entry = files.get(r["key"]) or {}
+        if entry.get("first_rid"):
+            copied = ((entry.get("summary") or {}).get("copied") or {}).get("from") or []
+            if str(row["session_id"]) not in copied:
+                sources.append(r)
+            continue
+        mine = mine or _profile(row["path"])
+        theirs = _profile(r["path"])
+        verdict = _copy_direction(theirs, mine) if theirs and mine else None
+        if verdict is None:
+            b, own = _birth_ns(r["path"]), _birth_ns(row["path"])
+            verdict = b is not None and own is not None and (b, r["key"]) < (own, row["key"])
+        if verdict:
             sources.append(r)
     if not sources:
-        return None, []
-    return _uuid_set([r["path"] for r in sources]), sorted(str(r["session_id"]) for r in sources)
+        return None
+    paths = sorted(r["path"] for r in sources)
+    return {"uuids": _uuid_set(paths), "from": sorted(str(r["session_id"]) for r in sources), "paths": paths}
 
 
 def _with_lineage(info: dict[str, Any], row: dict[str, Any], state: dict[str, Any] | None,
                   siblings: list[dict[str, Any]] | None, files: dict[str, Any]) -> dict[str, Any]:
-    if row["kind"] == "main" and siblings and _needs_lineage(state):
-        copied, sources = _lineage(row, siblings, files)
-        if copied is not None:
-            info = {**info, "copied_uuids": copied, "copy_from": sources}
+    if row["kind"] != "main" or not _needs_lineage(state):
+        return info
+    copy = (state or {}).get("copy")
+    if isinstance(copy, dict) and copy.get("paths"):
+        # * Copie dont la fin n'est pas encore lue : origines deja decidees, seul l'ensemble de leurs uuid est relu (en
+        #   cache tant qu'elles ne changent pas).
+        return {**info, "copied_uuids": _uuid_set(list(copy["paths"])), "copy_from": list(copy.get("from") or []),
+                "copy_paths": list(copy["paths"])}
+    if not siblings:
+        return info
+    found = _lineage(row, siblings, files)
+    if found is not None:
+        info = {**info, "copied_uuids": found["uuids"], "copy_from": found["from"], "copy_paths": found["paths"]}
     return info
 
 
@@ -768,12 +1231,27 @@ def _note_bad_lines(store: EventStore, row: dict[str, Any], reader: CR.Transcrip
 
 
 class _Writer:
-    """Evenements d'une session ecrits par lots (un segment par lot), filtres par identifiant deja present."""
+    """Evenements d'une session ecrits par lots (un segment par lot), filtres par identifiant deja present.
+
+    # * Chaque evenement est encode des son ajout (reduit ou ecarte au-dela de `max_event_bytes`, comme
+    #   `EventStore.write_import_events`) : le lot garde ses lignes, pas les evenements, puis le segment est ecrit ligne
+    #   a ligne. Lot ecrit apres un ajout qui atteint `FLUSH_EVENTS` evenements ou `FLUSH_BYTES` octets. Constate le
+    #   2026-12-11 (session 430e9532, 305 sous-agents) : 19 848 evenements gardes en dicts, puis encodes et joints,
+    #   fixaient le pic de memoire de l'import (203 a 214 Mo)."""
 
     def __init__(self, store: EventStore, session_id: str, existing: set[str] | None = None) -> None:
+        from agentwatch.collector import session_index as SI
         self.store, self.session_id, self.existing = store, session_id, existing
-        self.buf: list[dict[str, Any]] = []
+        self._si = SI
+        self.limit = int(store.config.get("max_event_bytes", 0) or 0)
+        self._reset()
         self.stats = {"events": 0, "written": 0, "skipped": 0, "reduced": 0, "dropped": 0}
+
+    def _reset(self) -> None:
+        self.lines: list[bytes] = []
+        self.nbytes = 0
+        self.summary = self._si.empty()
+        self.reduced = self.dropped = 0
 
     def add(self, events: list[dict[str, Any]]) -> None:
         self.stats["events"] += len(events)
@@ -783,17 +1261,36 @@ class _Writer:
                     self.stats["skipped"] += 1
                     continue
                 self.existing.add(ev["event_id"])
-            self.buf.append(ev)
-        if len(self.buf) >= FLUSH_EVENTS:
+            line, reduced = encode_import_event(ev, self.limit)
+            if line is None:
+                self.dropped += 1
+                continue
+            self.reduced += reduced
+            self.lines.append(line)
+            self.nbytes += len(line)
+            self._si.add(self.summary, ev.get("received_time_ns"), event_origin(ev))
+        if len(self.lines) >= FLUSH_EVENTS or self.nbytes >= FLUSH_BYTES:
             self.flush()
 
     def flush(self) -> None:
-        if not self.buf:
+        if not self.lines and not self.dropped:
             return
-        res = self.store.write_import_events(CLIENT_CLAUDE_CODE, self.session_id, self.buf, SEGMENT_SUFFIX)
-        self.buf = []
-        for k in ("written", "reduced", "dropped"):
-            self.stats[k] += res[k]
+        self.store.write_import_lines(CLIENT_CLAUDE_CODE, self.session_id, self.lines, self.summary, SEGMENT_SUFFIX,
+                                      self.dropped)
+        self.stats["written"] += len(self.lines)
+        self.stats["reduced"] += self.reduced
+        self.stats["dropped"] += self.dropped
+        self._reset()
+
+
+def _transcript_segments(store: EventStore, session_id: str) -> list[str]:
+    """Segments d'import de transcript d'une session (noms)."""
+    seg_dir = os.path.join(store.segments_s, CLIENT_CLAUDE_CODE, session_key(session_id))
+    try:
+        with os.scandir(longpath(seg_dir)) as it:
+            return [e.name for e in it if e.name.startswith("segment-") and e.name.endswith(SEGMENT_SUFFIX + ".jsonl")]
+    except OSError:
+        return []
 
 
 def _imported_ids(store: EventStore, session_id: str) -> set[str] | None:
@@ -843,9 +1340,227 @@ def _usage_due(sess: dict[str, Any], entries: list[dict[str, Any]], now_ns: int,
     return now_ns - int(sess.get("usage_ns") or 0) >= int(_setting(cfg, "session_usage_s", SESSION_USAGE_S) * 1e9)
 
 
+def _entry_reader(prev: dict[str, Any] | None, state: dict[str, Any] | None, earlier: bool,
+                  sess: dict[str, Any]) -> int | None:
+    """Version du lecteur qui a ecrit les premiers evenements d'un fichier lu dans ce passage (None : inconnue, a relire).
+
+    # * Fichier repris a son octet : celle de son entree (le debut a ete lu avant) ; sans entree (index en retard :
+    #   l'etat de lecture est ecrit juste apres les segments, l'index jusqu'a 30 s plus tard pendant un rattrapage),
+    #   celle de son etat de lecture : un arret entre les deux ne fait pas passer une session de ce lecteur pour
+    #   ancienne ; un etat d'une version precedente n'en a pas (a relire). Fichier marque pour relecture, ou lu depuis
+    #   son debut sans evenement anterieur de la session : ce lecteur. Lu depuis son debut alors que la session a deja
+    #   des evenements que l'index ne rattache a aucun fichier (`import-transcripts --session`, version anterieure) :
+    #   ces evenements gagnent (le premier d'un identifiant), sauf s'ils viennent de ce lecteur (`sess["reader"]`)."""
+    prev = prev or {}
+    if prev.get("reimport"):
+        return READER_VERSION
+    if state and int(state.get("offset") or 0) > 0:
+        return prev.get("reader") if prev else state.get("reader")
+    if not earlier or sess.get("reader") == READER_VERSION:
+        return READER_VERSION
+    return None
+
+
+def _save_now(home: str, index: dict[str, Any], errors: list[str]) -> bool:
+    """Index enregistre sans delai (etape d'une relecture : la suivante n'est faite qu'une fois celle-ci ecrite)."""
+    try:
+        save_index(home, index)
+    except OSError as exc:
+        errors.append(f"index non enregistre ({type(exc).__name__}: {exc})")
+        return False
+    _DIRTY.discard(home)
+    _SAVED_AT[home] = time.monotonic()
+    _INDEX_CACHE[home] = (_index_sig(home), index)
+    return True
+
+
+def _group_of(sessions: dict[str, Any], session_id: str) -> list[str]:
+    """Sessions relues avec `session_id` (groupe de reprises : la part de chacune depend des autres), dont la relecture
+    est en cours : fermeture des groupes notes dans leurs travaux."""
+    out: set[str] = set()
+    todo = [session_id]
+    while todo:
+        m = todo.pop()
+        job = (sessions.get(m) or {}).get("reimport")
+        if m in out or not isinstance(job, dict):
+            continue
+        out.add(m)
+        todo.extend(str(x) for x in (job.get("group") or ()))
+    return sorted(out)
+
+
+def _missing_files(index: dict[str, Any], group: list[str], root: str) -> list[str]:
+    """Fichiers d'un groupe en cours de relecture (entrees de l'index, et celles d'avant la marque) dont l'absence est
+    constatee (`stat`). Dossier des projets absent (disque non monte) : rien."""
+    if not os.path.isdir(longpath(root)):
+        return []
+    members = set(group)
+    keys = {k for k, e in index["files"].items() if e.get("session_id") in members}
+    for m in group:
+        keys.update(((index["sessions"].get(m) or {}).get("reimport") or {}).get("prev") or {})
+    gone = []
+    for k in sorted(keys):
+        try:
+            os.stat(longpath(os.path.join(root, *k.split("/"))))
+        except FileNotFoundError:
+            gone.append(k)
+        except OSError:
+            pass
+    return gone
+
+
+def _job_dir(home: str, session_id: str, job: dict[str, Any]) -> str | None:
+    """Dossier des anciens segments d'une relecture (fixe : numero du travail ; travail d'une version precedente : le
+    dossier enregistre)."""
+    from agentwatch.collector import reimport as RI
+    if job.get("id"):
+        return RI.job_dest(home, CLIENT_CLAUDE_CODE, session_id, job["id"])
+    return job.get("moved_to")
+
+
+def _set_aside(store: EventStore, index: dict[str, Any], session_id: str, out: dict[str, Any], root: str) -> bool:
+    """Session marquee pour relecture (`reimport`), avant de lire un de ses fichiers : tout son groupe de reprises est
+    mis de cote d'un coup. Chaque fichier du groupe doit encore exister (sinon la relecture est annulee,
+    `_undo_group`). Puis, par session : etats de lecture et segments d'import de transcript deplaces (jamais
+    supprimes, voir `reimport.set_aside`) dans le dossier fixe du travail ; l'index est enregistre aussitot
+    (deplacement fait une seule fois : les segments ecrits ensuite sont ceux de la relecture). Hooks et spool restent
+    en place. Interruption entre deux deplacements : le passage suivant deplace le reste dans le meme dossier.
+    False : rien n'est relu ce passage-ci."""
+    from agentwatch.collector import reimport as RI
+    home, files, sessions = store.home_s, index["files"], index["sessions"]
+    group = _group_of(sessions, session_id)
+    gone = _missing_files(index, group, root)
+    if gone:
+        _undo_group(store, index, group, out["errors"], gone, root)    # * gardee telle quelle (comptee, `doctor`)
+        return False
+    todo = [m for m in group if not sessions[m]["reimport"].get("moved")]
+    legacy = [m for m in todo if not sessions[m]["reimport"].get("id")]
+    for m in legacy:
+        sessions[m]["reimport"]["id"] = time.time_ns()     # * travail d'une version precedente : dossier fixe d'abord
+    if legacy and not _save_now(home, index, out["errors"]):
+        return False
+    dests: dict[str, str | None] = {}
+    for m in todo:
+        states = [_state_file(home, k) for k, e in files.items() if e.get("session_id") == m and e.get("reimport")]
+        outcome, dest = RI.set_aside(store, CLIENT_CLAUDE_CODE, m, SEGMENT_SUFFIX,
+                                     RI.job_dest(home, CLIENT_CLAUDE_CODE, m, sessions[m]["reimport"]["id"]), states)
+        if outcome == "failed":
+            msg = f"session {m} : anciens segments non deplaces ({dest}) ; relue au prochain passage"
+            if msg not in out["errors"]:
+                out["errors"].append(msg)     # * une fois, pas une par session du groupe
+            return False
+        dests[m] = dest
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    for m in todo:
+        sess = sessions[m]
+        for name in ("usage_eids", "usage_eid", "usage_ns"):
+            sess.pop(name, None)      # * total de session (C3) a reecrire : l'ancien est parti avec les segments
+        sess["reimport"].update(moved=True, moved_to=dests[m], time=now)
+        sess.update(dedupe=True, reader=READER_VERSION)
+    return _save_now(home, index, out["errors"])
+
+
+def _undo_group(store: EventStore, index: dict[str, Any], group: list[str], errors: list[str],
+                gone: list[str] | tuple[str, ...], root: str) -> bool:
+    """Relecture d'un groupe annulee (un de ses transcripts a disparu depuis la marque) : chaque session redevient
+    exactement ce qu'elle etait avant (anciens segments, etats de lecture, entrees d'index), gardee telle quelle
+    (`reimport_kept`) ; rien n'est supprime. Etapes, chacune reprise telle quelle apres une interruption :
+    1. relecture deja commencee : ses segments mis de cote (`<dossier>-relecture`) et ses etats de lecture retires
+       (sauf ceux qui seront remis), enregistre (`undo`) avant 2. anciens segments et etats remis depuis le dossier du
+       travail, puis 3. index d'avant la marque. Un fichier disparu est compte (`forgotten`). False : etape refusee,
+       retentee au passage suivant."""
+    from agentwatch.collector import reimport as RI
+    home, files, sessions = store.home_s, index["files"], index["sessions"]
+    group = [m for m in group if isinstance((sessions.get(m) or {}).get("reimport"), dict)]
+    started = [m for m in group if sessions[m]["reimport"].get("moved") and sessions[m]["reimport"].get("undo") is not True]
+    fresh = [m for m in started if not sessions[m]["reimport"].get("undo")]
+    if fresh:
+        # ! Intention enregistree AVANT le premier deplacement (voir `rollouts.undo_reimport`) : coupee ensuite,
+        #   l'annulation est finie au passage suivant meme si le transcript est revenu.
+        for m in fresh:
+            sessions[m]["reimport"]["undo"] = "aside"
+        if not _save_now(home, index, errors):
+            for m in fresh:
+                sessions[m]["reimport"].pop("undo", None)
+            return False
+    for m in started:
+        job = sessions[m]["reimport"]
+        dest = _job_dir(home, m, job) or RI.job_dest(home, CLIENT_CLAUDE_CODE, m, f"annule-{time.time_ns()}")
+        err = RI.move_new_aside(store, CLIENT_CLAUDE_CODE, m, SEGMENT_SUFFIX, dest)
+        if err:
+            errors.append(f"session {m} : relecture non annulee ({err}) ; retentee au prochain passage")
+            return False
+        held = os.path.join(dest, RI.STATES_SUBDIR)
+        for k, e in files.items():
+            if e.get("session_id") == m and not os.path.exists(longpath(os.path.join(held, os.path.basename(_state_file(home, k))))):
+                _unlink_state(home, k)    # * etat de la relecture : la position lue n'est plus celle des anciens segments
+    if started:
+        for m in started:
+            sessions[m]["reimport"]["undo"] = True
+        if not _save_now(home, index, errors):
+            return False
+    states_dir = os.path.join(home, STATE_DIRNAME, STATES_DIRNAME)
+    for m in group:
+        dest = _job_dir(home, m, sessions[m]["reimport"])
+        err = RI.move_back(store, CLIENT_CLAUDE_CODE, m, SEGMENT_SUFFIX, dest, states_dir) if dest else None
+        if err:
+            errors.append(f"session {m} : anciens segments non remis ({err}) ; retente au prochain passage")
+            return False
+    lost = set(gone) | set(_missing_files(index, group, root))
+    for m in group:
+        job = sessions[m]["reimport"]
+        prev = job.get("prev")
+        restored = {k: e for k, e in (prev or {}).items() if k not in lost}
+        for k in [k for k, e in files.items() if e.get("session_id") == m and k not in restored]:
+            files.pop(k)              # * fichier lu depuis la marque : ses evenements sont dans la relecture mise de cote
+            _unlink_state(home, k)
+        for k in lost & set(prev or {}):
+            _unlink_state(home, k)
+        files.update(restored)
+        sess = dict(job.get("sess") or {})
+        sess["reimport_kept"] = True
+        for k in sorted(lost & set(prev or {})):
+            _note_forgotten(sess, k, prev[k])
+            sess["stale_lost"] = True
+        if prev is None or any(not os.path.exists(longpath(_state_file(home, k))) for k in restored):
+            sess["dedupe"] = True     # * etat de lecture absent : relu sans doublon (identifiants deja ecrits ecartes)
+        sessions[m] = sess
+    return _save_now(home, index, errors)
+
+
+def _note_forgotten(sess: dict[str, Any], key: str, entry: dict[str, Any]) -> None:
+    """Fichier oublie (disparu) : compte dans sa session ; transcript principal : sa premiere requete aussi, qui garde
+    la session dans son groupe de reprises (`reimport.plan_claude`) une fois l'entree retiree."""
+    sess["forgotten"] = int(sess.get("forgotten") or 0) + 1
+    if entry.get("kind") == "main" and entry.get("first_rid"):
+        sess["forgotten_head"] = [key.rsplit("/", 1)[0], str(entry["first_rid"])]
+
+
+def _unlink_state(home: str, key: str) -> None:
+    try:
+        os.unlink(longpath(_state_file(home, key)))
+    except OSError:
+        pass
+
+
+def _end_group(index: dict[str, Any], session_id: str) -> None:
+    """Relecture terminee quand chaque session de son groupe est mise de cote et que plus aucun de leurs fichiers ne
+    porte la marque : travaux retires (jusque-la, ils gardent de quoi annuler tout le groupe)."""
+    sessions = index["sessions"]
+    group = _group_of(sessions, session_id)
+    if not group or any(not sessions[m]["reimport"].get("moved") or sessions[m]["reimport"].get("undo") for m in group):
+        return
+    members = set(group)
+    if any(e.get("reimport") and e.get("session_id") in members for e in index["files"].values()):
+        return
+    for m in group:
+        sessions[m].pop("reimport", None)
+
+
 def _session_pass(store: EventStore, cfg: dict[str, Any], key: bytes, index: dict[str, Any], session_id: str,
                   rows: list[dict[str, Any]], todo: set[str], now_ns: int, out: dict[str, Any],
-                  budget: dict[str, Any] | None = None, siblings: dict[str, list[dict[str, Any]]] | None = None) -> None:
+                  budget: dict[str, Any] | None = None, siblings: dict[str, list[dict[str, Any]]] | None = None,
+                  root: str | None = None) -> None:
     """Lit les fichiers modifies d'une session (principal d'abord), ecrit ses evenements, puis met l'index a jour.
     `budget` : {"deadline", "max_bytes"} d'un passage borne ; les fichiers non lus restent a lire (index inchange).
     `siblings` : {dossier de projet: transcripts principaux} (historique recopie d'une session anterieure)."""
@@ -859,8 +1574,15 @@ def _session_pass(store: EventStore, cfg: dict[str, Any], key: bytes, index: dic
     #   reecrit. Le filtre reste actif (`dedupe`) tant qu'un de ses fichiers n'est pas lu jusqu'au bout (tranches,
     #   fichiers reportes a un passage suivant).
     sess = index["sessions"].setdefault(session_id, {})
+    job = sess.get("reimport")
+    if isinstance(job, dict) and job.get("undo"):
+        return                    # * annulation de la relecture commencee, etape refusee : rien n'est relu avant sa fin
+    if isinstance(job, dict) and not job.get("moved") and not _set_aside(
+            store, index, session_id, out, root or os.path.abspath(str(claude_projects_dir(cfg)))):
+        return                    # * anciens segments pas encore mis de cote : rien n'est relu (passage suivant)
     known = any(r["key"] in files for r in rows)
     existing = _imported_ids(store, session_id) if not known or sess.get("dedupe") else None
+    earlier = bool(existing)      # * evenements deja ecrits que l'index ne rattache a aucun fichier (`_entry_reader`)
     writer = _Writer(store, session_id, existing)
     updates: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
     pending = sorted((r for r in rows if r["key"] in todo), key=lambda r: (r["kind"] != "main", r["key"]))
@@ -892,10 +1614,17 @@ def _session_pass(store: EventStore, cfg: dict[str, Any], key: bytes, index: dic
         # * Signature gardee meme si la derniere ligne est incomplete : relu quand le fichier change, ou pour clore sa
         #   requete une fois inactif (`_plan`), pas a chaque passage. Seule une lecture bornee (`more`) reste a finir.
         sig = None if got["more"] else [row["size"], row["mtime_ns"]]
-        updates[k] = (reader.st, {"sig": sig, "session_id": session_id, "agent_id": row["agent_id"], "kind": row["kind"],
-                                  "offset": reader.st["offset"], "open": reader.is_open(), "last_ns": reader.st["last_ns"],
-                                  "held_ns": reader.held_since(), "first_rid": reader.st["first_rid"],
-                                  "meta": metas.get(k, {}), "summary": reader.summary()})
+        entry = {"sig": sig, "session_id": session_id, "agent_id": row["agent_id"], "kind": row["kind"],
+                 "offset": reader.st["offset"], "open": reader.is_open(), "last_ns": reader.st["last_ns"],
+                 "held_ns": reader.held_since(), "first_rid": reader.st["first_rid"],
+                 "meta": metas.get(k, {}), "summary": reader.summary()}
+        version = _entry_reader(files.get(k), state, earlier, sess)
+        if version is not None:
+            entry["reader"] = version
+            reader.st["reader"] = version     # * aussi dans l'etat de lecture, ecrit avant l'index (`_entry_reader`)
+        else:
+            reader.st.pop("reader", None)
+        updates[k] = (reader.st, entry)
     entries = [updates[r["key"]][1] if r["key"] in updates else files.get(r["key"], {}) for r in rows]
     summaries = [(r, metas.get(r["key"], {}), e.get("summary")) for r, e in zip(rows, entries)]
     old_ids = list(sess.get("usage_eids") or ([sess["usage_eid"]] if sess.get("usage_eid") else []))
@@ -921,6 +1650,8 @@ def _session_pass(store: EventStore, cfg: dict[str, Any], key: bytes, index: dic
         sess["usage_ns"] = now_ns
         sess.pop("usage_eid", None)
         out["usage_written"] = True      # * index a enregistrer sans delai : sinon un redemarrage reecrirait ce total
+    if isinstance(sess.get("reimport"), dict):
+        _end_group(index, session_id)    # * relecture : chaque fichier marque du groupe est relu (au moins en partie)
     if existing is not None:
         # * Filtre garde tant qu'un fichier de la session n'est pas lu jusqu'a sa fin ACTUELLE (tranche, fichier
         #   reporte, fichier qui a grandi depuis sa derniere lecture) ou garde des evenements en attente des hooks :
@@ -952,7 +1683,7 @@ def _plan(found: dict[str, dict[str, Any]], index: dict[str, Any], now_ns: int, 
     todo: dict[str, set[str]] = {}
     stats = {"skipped_unchanged": 0, "outside_window": 0}
     for sid, rows in by_session.items():
-        known = any(r["key"] in files for r in rows)
+        known = any(r["key"] in files for r in rows) or bool((index["sessions"].get(sid) or {}).get("reimport"))
         if not known and cutoff is not None and max(r["mtime_ns"] for r in rows) < cutoff:
             stats["outside_window"] += len(rows)
             continue
@@ -967,12 +1698,20 @@ def _plan(found: dict[str, dict[str, Any]], index: dict[str, Any], now_ns: int, 
     return by_session, todo, stats
 
 
-def _forget_missing(home: str, index: dict[str, Any], found: dict[str, dict[str, Any]], root: str) -> int:
+def _forget_missing(store: EventStore | str, index: dict[str, Any], found: dict[str, dict[str, Any]], root: str,
+                    errors: list[str] | None = None) -> int:
     """Fichiers disparus (nettoyage du client), absence confirmee par `stat` : leur etat est retire ; leurs evenements
-    importes restent.
+    importes restent. La session en garde la trace (`forgotten`, et pour un transcript principal sa premiere requete,
+    `forgotten_head`, qui le garde dans son groupe de reprises) : `reimport` ne la relira jamais en partie, ce qui
+    perdrait les evenements du fichier disparu (quelle que soit la version du lecteur qui l'a lu). Un fichier d'une
+    session en cours de relecture : la relecture de son groupe est annulee (`_undo_group`).
     ! Dossier des projets absent (disque non monte, reglage errone) : rien n'est oublie, sinon tout serait relu."""
     if not os.path.isdir(longpath(root)):
         return 0
+    if isinstance(store, str):
+        store = EventStore(store, {})
+    errors = [] if errors is None else errors
+    home, sessions = store.home_s, index["sessions"]
     gone = []
     for k in [k for k in index["files"] if k not in found]:
         # ! Un dossier illisible un instant (verrou, droits) est liste vide (`_entries`) : seul un fichier dont
@@ -983,12 +1722,25 @@ def _forget_missing(home: str, index: dict[str, Any], found: dict[str, dict[str,
             gone.append(k)
         except OSError:
             pass
+    # * annulation commencee (1re etape faite) : terminee meme si le fichier disparu est revenu depuis
+    undo: set[str] = {sid for sid, s in sessions.items() if isinstance(s, dict) and isinstance(s.get("reimport"), dict)
+                      and s["reimport"].get("undo")}
     for k in gone:
-        del index["files"][k]
-        try:
-            os.unlink(longpath(_state_file(home, k)))
-        except OSError:
-            pass
+        e = index["files"][k]
+        sid = str(e.get("session_id"))
+        sess = sessions.setdefault(sid, {})
+        if isinstance(sess.get("reimport"), dict):
+            undo.add(sid)             # * entree retiree et comptee par l'annulation (retentee tant qu'elle echoue)
+            continue
+        index["files"].pop(k)
+        _note_forgotten(sess, k, e)
+        if "offset" in e and e.get("reader") != READER_VERSION:
+            sess["stale_lost"] = True
+        _unlink_state(home, k)
+    for sid in sorted(undo):
+        group = _group_of(sessions, sid)
+        if group:
+            _undo_group(store, index, group, errors, gone, root)
     return len(gone)
 
 
@@ -1011,7 +1763,7 @@ def live_first(todo: dict[str, set[str]], by_session: dict[str, list[dict[str, A
 
 def import_changed(home: str, cfg: dict[str, Any], days: float | None = None, progress: Any = None,
                    store: EventStore | None = None, deadline: float | None = None,
-                   max_bytes: int = 0) -> dict[str, Any]:
+                   max_bytes: int = 0, only: set[str] | None = None) -> dict[str, Any]:
     """Passage incremental sur tous les transcripts decouverts : seuls les fichiers nouveaux ou modifies sont ouverts,
     dans l'ordre `live_first`. Un passage sans changement ne lit que l'index et la liste des dossiers, et ne reecrit rien.
 
@@ -1022,7 +1774,7 @@ def import_changed(home: str, cfg: dict[str, Any], days: float | None = None, pr
     Resultat : files_checked, files_opened, files_read (fichiers ou une ligne nouvelle a ete lue), skipped_unchanged,
     outside_window, sessions, lines, bytes, events_written, reduced_events, dropped_events, open_files, forgotten,
     deferred, more, bad_lines (lignes au format inattendu, sautees), read_paths, errors, duration_ms. Ne leve pas pour
-    un fichier illisible."""
+    un fichier illisible. `only` : ces sessions seulement (`reimport`)."""
     t0 = time.perf_counter()
     store = store or EventStore(home, cfg)
     home = store.home_s
@@ -1032,12 +1784,16 @@ def import_changed(home: str, cfg: dict[str, Any], days: float | None = None, pr
     now_ns = time.time_ns()
     idle_ns = int(_setting(cfg, "request_idle_s", CR.REQUEST_IDLE_NS / 1e9) * 1e9)
     hold_ns = int(_setting(cfg, "hook_grace_s", CR.HOOK_GRACE_NS / 1e9) * 1e9)
+    root = os.path.abspath(str(claude_projects_dir(cfg)))
+    errors: list[str] = []
+    forgotten = _forget_missing(store, index, found, root, errors)     # * avant le plan : relecture annulee comprise
     by_session, todo, plan_stats = _plan(found, index, now_ns, idle_ns, days, hold_ns)
+    if only is not None:
+        todo = {sid: keys for sid, keys in todo.items() if sid in only}
     out: dict[str, Any] = {"files_checked": len(found), "files_opened": 0, "files_read": 0, **plan_stats,
                            "sessions": len(todo), "lines": 0, "bytes": 0, "events_written": 0, "reduced_events": 0,
-                           "dropped_events": 0, "open_files": 0,
-                           "forgotten": _forget_missing(home, index, found, os.path.abspath(str(claude_projects_dir(cfg)))),
-                           "deferred": 0, "more": 0, "bad_lines": 0, "read_paths": [], "errors": []}
+                           "dropped_events": 0, "open_files": 0, "forgotten": forgotten,
+                           "deferred": 0, "more": 0, "bad_lines": 0, "read_paths": [], "errors": errors}
     if todo:
         key = P.ensure_key(home)
         order = live_first(todo, by_session, index["files"], now_ns)
@@ -1052,7 +1808,7 @@ def import_changed(home: str, cfg: dict[str, Any], days: float | None = None, pr
                 out["deferred"] += sum(len(todo[s]) for s in order[i - 1:])
                 break
             try:
-                _session_pass(store, cfg, key, index, sid, by_session[sid], todo[sid], now_ns, out, budget, siblings)
+                _session_pass(store, cfg, key, index, sid, by_session[sid], todo[sid], now_ns, out, budget, siblings, root)
             except Exception as exc:  # noqa: BLE001 - une session illisible ne bloque pas les autres
                 out["errors"].append(f"session {sid} : {type(exc).__name__}: {exc}")
             if time.perf_counter() - last_save > 30:
@@ -1106,6 +1862,10 @@ def _session_rows(cfg: dict[str, Any], view: SessionView) -> list[dict[str, Any]
                         "agent_id": name[len("agent-"):-len(".jsonl")] if kind == "sub" else None,
                         "size": int(st.st_size), "mtime_ns": int(st.st_mtime_ns),
                         "meta_path": path[:-len(".jsonl")] + ".meta.json" if kind == "sub" else None})
+        calls: dict[str, dict[str, Any]] = {}
+        main_s = shortpath(str(main))
+        _subagent_rows(os.path.join(main_s[:-len(".jsonl")], "subagents"), root, str(view.session_id), calls)
+        out.extend(r for r in sorted(calls.values(), key=lambda r: r["key"]) if r["kind"] == "calls")
         return out
     return [r for r in discover_transcripts(cfg).values() if view.session_id and r["session_id"] == view.session_id]
 
@@ -1133,12 +1893,14 @@ def import_session(store: EventStore, cfg: dict[str, Any], client: str, skey: st
     hooks = hook_calls(store, view.session_id)
     metas = {r["key"]: _read_sidecar(r["meta_path"]) for r in rows if r["kind"] == "sub"}
     spawned = {m["tool_use_id"]: r["agent_id"] for r in rows if (m := metas.get(r["key"])) and m.get("tool_use_id")}
+    first = not _transcript_segments(store, view.session_id)    # * aucun evenement d'un lecteur anterieur
     writer = _Writer(store, view.session_id, existing_ids)
     summaries = []
     now_ns = time.time_ns()
     siblings = _main_siblings(main)
+    files = _index_for(store.home_s)["files"]        # * part deja fixee des transcripts lus par le suivi (`_lineage`)
     for row in sorted(rows, key=lambda r: (r["kind"] != "main", r["key"])):
-        info = _with_lineage(_info(row, metas.get(row["key"], {}), spawned), row, None, siblings, {})
+        info = _with_lineage(_info(row, metas.get(row["key"], {}), spawned), row, None, siblings, files)
         try:
             # * Relecture complete sans etat : rien n'est retenu pour les hooks (aucun passage suivant pour l'ecrire).
             reader, _got = _read_one(row, info, key, cfg, None, hooks, now_ns, hold=False)
@@ -1150,18 +1912,22 @@ def import_session(store: EventStore, cfg: dict[str, Any], client: str, skey: st
         summary["calls_matched"] += reader.st["allocations"]          # * appels avec une part d'usage attribuee
         summary["calls_without_hook_events"] += reader.calls_without_hooks()
         summary["warnings"].extend(_reader_warnings(row, reader))
-        if row is main:
-            summary.update({k: reader.summary()[k] for k in ("requests", "total_tokens", "observed_tokens", "usage_coverage",
-                                                              "copied")})
+    thread = next((s for r, _m, s in summaries if r is main), None)
+    for r, _m, s in summaries:
+        if r["kind"] == "calls" and thread is not None:
+            thread = merge_summaries(thread, s)          # * requetes hors conversation : comptees avec le fil principal
+    if thread is not None:
+        summary.update({k: thread[k] for k in ("requests", "total_tokens", "observed_tokens", "usage_coverage", "copied")})
     writer.add(session_usage_events(view.session_id, summaries, key, cfg))
     try:
         writer.flush()
         if writer.stats["written"]:
             # * Le suivi incremental reprendra a ses propres positions : il doit ecarter ce qui vient d'etre ecrit.
-            mark_reimported(store.home_s, view.session_id)
+            mark_reimported(store.home_s, view.session_id, current=first)
     except OSError as exc:
         summary["warnings"].append(f"ecriture impossible ({type(exc).__name__}: {exc})")
-    summary.update({"transcript": main["path"], "subagent_transcripts": len(rows) - 1, "written": writer.stats["written"],
+    summary.update({"transcript": main["path"], "subagent_transcripts": sum(1 for r in rows if r["kind"] == "sub"),
+                    "written": writer.stats["written"],
                     "skipped": writer.stats["skipped"]})
     if writer.stats["dropped"]:
         summary["warnings"].append(f"{writer.stats['dropped']} evenement(s) trop volumineux ecarte(s) (max_event_bytes)")
@@ -1169,9 +1935,12 @@ def import_session(store: EventStore, cfg: dict[str, Any], client: str, skey: st
 
 
 def _main_siblings(main: dict[str, Any]) -> list[dict[str, Any]]:
-    """Transcripts principaux du dossier de projet de `main` (reprise ou bifurcation, voir `_lineage`)."""
+    """Transcripts principaux du dossier de projet de `main` (reprise ou bifurcation, voir `_lineage`), avec les cles
+    de l'index (`<projet>/<fichier>`)."""
     folder = os.path.dirname(main["path"])
-    rows = [{"key": e.name, "path": os.path.join(folder, e.name), "kind": "main", "session_id": e.name[:-len(".jsonl")]}
+    prefix = main["key"].rsplit("/", 1)[0] + "/" if "/" in main["key"] else ""
+    rows = [{"key": prefix + e.name, "path": os.path.join(folder, e.name), "kind": "main",
+             "session_id": e.name[:-len(".jsonl")]}
             for e in _entries(folder) if e.name.endswith(".jsonl") and e.is_file()]
     return [r if r["session_id"] != main["session_id"] else {**r, "key": main["key"]} for r in rows]
 

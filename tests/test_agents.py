@@ -117,5 +117,71 @@ class AgentLinkTests(unittest.TestCase):
         self.assertTrue(any(r["capability"] == "token_usage" and r["observed_in_session"] == "observed" for r in js["coverage"]))
 
 
+def _ev(n: int, phase: str, **values: object) -> dict:
+    from agentwatch.core.schema import empty_event
+    e = empty_event()
+    ns = 1_800_000_000_000_000_000 + n * 1_000_000_000
+    e.update(event_id=f"e{n}-{phase}", phase=phase, received_time_ns=ns, received_time=f"t{n:04d}", session_id="S")
+    e.update(values)
+    return e
+
+
+class ExactSpawnerTests(unittest.TestCase):
+    """Liens ecrits mais non lus (constate le 2026-12-11) : 304 des 305 sous-agents de 430e9532 (workflows) et les fils
+    lances par spawn_agent de 01a1577d restaient sans appel lanceur ni lien."""
+
+    def test_workflow_run_links_its_subagents(self) -> None:
+        from agentwatch.core.correlate import build_session
+        wf = dict(client="claude-code", call_id="toolu_WF", tool_name="Workflow", tool_category="unknown")
+        events = [_ev(1, "start", **wf), _ev(2, "end", **wf, status="success", evidence={"workflow_run_id": "wf_ab-12"})]
+        for i, aid in enumerate(("a1", "a2")):
+            path = f"P/S/subagents/workflows/wf_ab-12/agent-{aid}.jsonl"
+            events.append(_ev(10 + i, "subagent_start", client="claude-code", agent_id=aid,
+                              session_meta={"agent_id": aid, "agent_type": "workflow-subagent", "agent_transcript_path": path}))
+            events.append(_ev(20 + i, "start", client="claude-code", agent_id=aid, call_id=f"toolu_R{i}", tool_name="Read",
+                              tool_category="read"))
+        view = build_session(events, {})
+        wf_seq = next(c.seq for c in view.calls if c.call_id == "toolu_WF")
+        got = {a.agent_id: (a.link_basis, a.parent_call_seq, a.parent_agent_id) for a in view.agent_infos}
+        self.assertEqual(got, {"a1": ("exact:workflow_run", wf_seq, "main"), "a2": ("exact:workflow_run", wf_seq, "main")})
+
+    def test_codex_task_name_links_the_spawn_call(self) -> None:
+        from agentwatch.core.correlate import build_session
+        events = []
+        for i, name in enumerate(("/root/alpha", "/root/beta")):
+            spawn = dict(client="codex", call_id=f"call_{i}", tool_name="collaboration.spawn_agent", tool_category="agent")
+            events += [_ev(10 * i + 1, "start", **spawn),
+                       _ev(10 * i + 2, "end", **spawn, status="success", evidence={"spawned_agent_path": name}),
+                       _ev(10 * i + 3, "subagent_start", client="codex", agent_id=f"T{i}",
+                           session_meta={"agent_id": f"T{i}", "agent_path": name, "parent_thread_id": "S",
+                                         "thread_source": "subagent"}),
+                       _ev(10 * i + 4, "start", client="codex", agent_id=f"T{i}", call_id=f"x{i}", tool_name="exec_command",
+                           tool_category="shell")]
+        view = build_session(events, {})
+        seqs = {c.call_id: c.seq for c in view.calls}
+        got = {a.agent_id: (a.link_basis, a.parent_call_seq, a.parent_agent_id) for a in view.agent_infos}
+        self.assertEqual(got, {"T0": ("exact:task_name", seqs["call_0"], "main"),
+                               "T1": ("exact:task_name", seqs["call_1"], "main")})
+
+    def test_spawn_agent_output_and_workflow_response_are_recorded(self) -> None:
+        from agentwatch.adapters import AdapterContext, get_adapter
+        from agentwatch.config import load_config
+        with tempfile.TemporaryDirectory() as d:
+            ctx = AdapterContext(load_config(Path(d)), lambda s: "0" * 64, None)
+            base = {"session_id": "t", "hook_event_name": "PostToolUse", "tool_input": {}}
+            spawn = get_adapter("codex").parse_hook_payload(
+                {**base, "tool_name": "collaboration.spawn_agent", "tool_use_id": "c1",
+                 "tool_response": {"output": '{"task_name":"/root/alpha"}', "success": True}}, ctx)
+            failed = get_adapter("codex").parse_hook_payload(
+                {**base, "tool_name": "collaboration.spawn_agent", "tool_use_id": "c2",
+                 "tool_response": {"output": "collab spawn failed: agent thread limit reached", "success": False}}, ctx)
+            wf = get_adapter("claude-code").parse_hook_payload(
+                {**base, "tool_name": "Workflow", "tool_use_id": "c3",
+                 "tool_response": {"status": "async_launched", "taskType": "local_workflow", "runId": "wf_ab-12"}}, ctx)
+        self.assertEqual(spawn["evidence"].get("spawned_agent_path"), "/root/alpha")
+        self.assertNotIn("spawned_agent_path", failed["evidence"])
+        self.assertEqual(wf["evidence"].get("workflow_run_id"), "wf_ab-12")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -327,6 +327,24 @@ class AdviceTests(_Case):
             self.assertEqual(a["savings"]["kind"], "estimate")
         return {a["kind"]: a for a in out}
 
+    def test_polling_saving_keeps_useful_repeats_and_blocking_wait_returns(self) -> None:
+        # * Conseil « attente bloquante » du rapport MCP (romeo/read_remote_file) : la reprise qui voit l'etat changer, le
+        #   premier appel d'un episode lointain et la fin de l'episode restent dus ; avant, toutes les reprises partaient.
+        from unittest import mock
+        times = [1, 51, 101, 151, 201, 251, 5000]
+        v = self.view(*[_mcp(f"r{i}", t, t + 0.2, tool="read_remote_file", params={"path": "/log"}) for i, t in enumerate(times)])
+        calls = [self.k[f"r{i}"] for i in range(len(times))]
+        values = ["useful", "no_gain", "no_gain", "explained_no_gain", "no_gain", "no_gain"]
+        group = {"call_keys": [c.key for c in calls], "kind": "polling_cadence", "calls": 7, "round_trips": 6,
+                 "repeats": [{"round_trip": True, "value": x, "phase": "done"} for x in values],
+                 "cadence": {"recommended": {"removed_indices": [1, 2, 3, 4, 5]},
+                             "blocking_wait": {"max_wait_s": 600.0, "avoided_round_trips": 4}}}
+        with mock.patch("agentwatch.detectors.repeated_calls.analyse", return_value={"groups": [group]}):
+            row = MR._polling(v, self.cfg)[(SRV, "read_remote_file")]
+        # * gardes : r0 (debut), r1 (etat change), r5 (fin d'episode), r6 (nouvel episode)
+        self.assertEqual([c.call_id for c in row["removed"]], ["r2", "r3", "r4"])
+        self.assertEqual((row["groups"], row["calls"], row["round_trips"]), (1, 7, 6))
+
     def test_polling_advice_carries_the_summed_estimate(self) -> None:
         rows = [_hand_row(SRV, "status", session=f"c|{i}", calls=5, polling={"groups": 1, "calls": 5, "round_trips": 4},
                           savings={"polling": _est(1000)}) for i in range(2)]
@@ -391,12 +409,38 @@ class AdviceTests(_Case):
         self.assertNotIn("le differer", a["text_fr"])
         self.assertTrue(a["evidence"]["deferred"])
         self.assertEqual(a["savings"]["uncached_high"], 800)
-        # * Charge en entier dans une des sessions : le conseil general reste.
+        # * Charge en entier dans une des sessions : un conseil par mode, chacun avec ses sessions et son gain.
         mixed = [rows[0], self._defs("claude_ai_Linear", "c|2", True, 81, 400, [], deferred=False)]
-        self.assertIn("le differer", self.advice(mixed)["unused_server"]["text_fr"])
-        self.assertFalse(self.advice(mixed)["unused_server"]["evidence"]["deferred"])
+        both = [a for a in MR.merge_mcp_stats(mixed)["advice"] if a["kind"] == "unused_server"]
+        self.assertEqual(sorted((a["evidence"]["deferred"], "le differer" in a["text_fr"], a["evidence"]["sessions"],
+                                 a["savings"]["uncached_high"]) for a in both), [(False, True, 1, 400), (True, False, 1, 400)])
         heavy = [self._defs(SRV, "c|1", False, 40, 10000, ["get"], deferred=True), _hand_row(SRV, "get", calls=5)]
         self.assertNotIn("heavy_definitions", self.advice(heavy))
+
+    def test_instructions_only_session_does_not_undo_deferral(self) -> None:
+        # * Scenario de `mcp --days 0` (romeo) : differe dans les sessions sans appel, sauf une ou il n'a que ses
+        #   instructions (0 outil). Le conseil disait « le differer » et chiffrait des definitions completes.
+        rows = [self._defs("romeo", f"c|{i}", True, 108, 300 + 10 * i, [], deferred=True) for i in range(5)]
+        rows.append(self._defs("romeo", "c|x", True, 0, 285, [], deferred=False))
+        rows.append(self._defs("romeo", "c|u", False, 108, 9000, ["get"], deferred=False))
+        rows.append(_hand_row("romeo", "get", calls=5))
+        merged = MR.merge_mcp_stats(rows)
+        d = next(s for s in merged["servers"] if s["server"] == "romeo")["definitions"]
+        self.assertEqual(d["sessions_by_mode"], {"full": 1, "deferred": 5, "instructions": 1})
+        [a] = [a for a in merged["advice"] if a["kind"] == "unused_server"]
+        self.assertIn("le retirer", a["text_fr"])
+        self.assertNotIn("le differer", a["text_fr"])
+        self.assertTrue(a["evidence"]["deferred"])
+        self.assertEqual(a["evidence"]["sessions"], 6)
+        # * outils et poids d'une meme session (mediane), jamais des maxima de sessions differentes
+        self.assertEqual((a["evidence"]["tools_loaded"], a["evidence"]["tokens_est"]), (108, 310))
+        self.assertEqual(a["savings"]["uncached_high"], sum(300 + 10 * i for i in range(5)) + 285)
+        # * resume du serveur : session mediane parmi celles ou il a des outils charges
+        self.assertEqual((d["tools_loaded"], d["tokens_est"], d["bytes"]), (108, 320, 320 * 4))
+        # * aucun outil charge nulle part : ni differe, ni conseil de le differer
+        only = [self._defs("cg", "c|1", True, 0, 0, []), self._defs("cg", "c|2", True, 0, 0, [])]
+        [b] = [a for a in MR.merge_mcp_stats(only)["advice"] if a["kind"] == "unused_server"]
+        self.assertIn("le retirer", b["text_fr"])
 
     def test_heavy_definitions_against_usage(self) -> None:
         rows = [self._defs(SRV, "c|1", False, 40, 10000, ["get"]), _hand_row(SRV, "get", calls=5)]

@@ -2,7 +2,7 @@
 
 `agentwatch` seul (ou `agentwatch start`) lance le collecteur continu et la console ; `agentwatch stop` les arrete. Autres commandes : collect,
 doctor, sessions, report, trends, mcp, proposals, compare, inspect, claude-context, import-transcripts,
-import-rollouts, prune, configure, uninstall, feedback, compact, self-test, bench, replay, ingest, import-usage,
+import-rollouts, reimport, prune, configure, uninstall, feedback, compact, self-test, bench, replay, ingest, import-usage,
 agenttrail. Les messages utilisateur sont en francais.
 """
 
@@ -279,6 +279,70 @@ def _catch_up(home: Path, cfg: dict[str, Any], store: Any, client: str | None = 
         lock.release()
 
 
+def _reader_notice(home: Path, client: str | None = None, counts: dict[str, Any] | None = None) -> str | None:
+    """Ligne a afficher si des sessions ont ete importees par une version precedente des lecteurs (a relire avec
+    `reimport`) ; None sinon. Compte garde par l'import (`import/readers.json`). Jamais d'exception."""
+    from agentwatch.collector import reimport as RI
+    try:
+        counts = RI.stored_counts(home) if counts is None else counts
+        return RI.notice({c: n for c, n in counts.items() if client in (None, c)})
+    except Exception:  # noqa: BLE001 - une ligne d'information ne doit pas empecher une commande
+        return None
+
+
+def _stale_notice(home: Path, client: str | None = None) -> dict[str, int]:
+    """Apres le rattrapage et AVANT tout calcul long (sessions, report, trends, mcp, proposals, compare) : la ligne de
+    `sessions` et `doctor` sur stderr si des sessions restent a relire. Rend {client: n} des sessions dont les chiffres
+    changeront apres `reimport` (importees par une version precedente des lecteurs, ou relecture commencee), pour le
+    champ `stale_sessions` des sorties JSON ; {} sinon : sortie d'un store a jour inchangee. Compte lu dans
+    `import/readers.json` (recalcule depuis les etats d'import s'il manque : 0,2 s sur le store complet de 1.0.0).
+    Jamais d'exception.
+
+    # * Constate le 2026-12-12 sur un store de la version 1.0.0 : seuls `sessions` et `doctor` le disaient, et
+    #   `sessions` apres avoir construit toutes ses lignes (307 s sur le store complet) ; trends, report, proposals et mcp
+    #   montraient des chiffres perimes sans rien dire (Codex 39 867 appels / 1 500 erreurs au lieu de 40 090 / 1 727).
+    """
+    from agentwatch.collector import reimport as RI
+    try:
+        counts = {c: n for c, n in RI.stored_counts(home).items() if client in (None, c)}
+        stale = {c: int(n.get("stale") or 0) + int(n.get("pending") or 0) for c, n in sorted(counts.items())}
+    except Exception:  # noqa: BLE001 - une ligne d'information ne doit pas empecher une commande
+        return {}
+    line = _reader_notice(home, client, counts)
+    if line:
+        _err(f"! {line}")
+    return {c: n for c, n in stale.items() if n > 0}
+
+
+def _stale_keys(home: Path, stale: dict[str, int]) -> set[tuple[str, str]]:
+    """(client, cle de session) des sessions a relire des clients de `stale` (`_stale_notice`), d'apres les etats
+    d'import ; lu seulement s'il en reste. Ensemble vide en cas d'erreur (lignes gardees comme avant)."""
+    from agentwatch.collector import reimport as RI
+    from agentwatch.collector.store import session_key
+    keys: set[tuple[str, str]] = set()
+    try:
+        if stale.get(CLIENT_CODEX):
+            from agentwatch.collector import rollouts as R
+            state = R.load_state(str(home))
+            readers = RI.codex_readers(state)
+            roots = readers["stale"] | readers["pending"]
+            ids = set(roots)
+            for path, st in (state.get("files") or {}).items():
+                # * Page de fil lue comme un fil a part par une version anterieure : comptee sous son fil, ses
+                #   evenements sont dans sa session fantome (01a0e860 dans le store de 1.0.0), retiree par `reimport`.
+                ghost = R.phantom_of(path, st) if R.rollout_ids(path)[0] in roots else None
+                if ghost:
+                    ids.add(ghost)
+            keys |= {(CLIENT_CODEX, session_key(s)) for s in ids}
+        if stale.get(CLIENT_CLAUDE_CODE):
+            from agentwatch.collector import transcripts as T
+            readers = RI.claude_readers(T.load_index(str(home)))
+            keys |= {(CLIENT_CLAUDE_CODE, session_key(s)) for s in readers["stale"] | readers["pending"]}
+    except Exception:  # noqa: BLE001 - simple economie d'ecriture
+        return set()
+    return keys
+
+
 def _auto_import_rollouts(home: Path, cfg: dict[str, Any], store: Any) -> None:
     """Rattrapage des seuls rollouts Codex (inspect --client codex)."""
     _catch_up(home, cfg, store, CLIENT_CODEX)
@@ -414,11 +478,18 @@ def cmd_sessions(args: argparse.Namespace) -> int:
     _catch_up(home, cfg, store, args.client)
     if args.limit is not None and args.limit < 1:
         raise SystemExit("--limit doit valoir au moins 1")
+    # * Avis avant de construire les lignes (minutes sur un store complet a relire). Les lignes des sessions a relire
+    #   sont gardees comme les autres : `reimport` change leurs segments, donc leur signature, et elles sont alors
+    #   recalculees ; les garder evite de tout recalculer a chaque `sessions` d'ici la. En JSON (une liste), ces lignes
+    #   portent `"stale": true`.
+    stale = _stale_keys(home, _stale_notice(home, args.client))
     # * Texte : les 30 plus recentes par defaut (lisible, rapide) ; JSON : toutes, sauf --limit.
     limit = None if args.all else args.limit if args.limit is not None else (None if args.json else 30)
     rows = list_sessions(store, cfg, client=args.client, limit=limit)
     _print_health(_health(home, cfg, store))
     if args.json:
+        if stale:
+            rows = [{**r, "stale": True} if (r["client"], r["session_key"]) in stale else r for r in rows]
         _out(json.dumps(rows, indent=2, ensure_ascii=False))
         return 0
     if not rows:
@@ -453,8 +524,51 @@ def _slice_bounds(args: argparse.Namespace) -> tuple[int | None, int | None]:
     return since, until
 
 
+_JSON_STREAM_MIN = 64       # * conteneur de profondeur 2 ecrit element par element au-dela de ce nombre d'elements
+_JSON_SLICE = 1 << 20       # * caracteres par ecriture
+
+
+def _write_json(obj: Any, fh: Any) -> None:
+    """Ecrit `obj` exactement comme json.dumps(obj, indent=2, ensure_ascii=False), sans construire tout le texte.
+
+    # * Rapport JSON de 176 Mo (session 01a167f7, store complet) : dumps gardait le texte entier (2 octets par
+    #   caractere), puis write_text sa copie encodee : 1179 Mo au pic. Ici les conteneurs du haut (et les grands de
+    #   profondeur 2 : noeuds du graphe...) sont ecrits element par element ; chaque element est encode seul, par le
+    #   codeur C de json (json.dump passe par le codeur Python, environ 3 fois plus lent avec indent).
+    """
+    enc = json.JSONEncoder(indent=2, ensure_ascii=False)
+
+    def emit(o: Any, depth: int) -> None:
+        pad = "  " * depth
+        big = isinstance(o, (dict, list, tuple)) and bool(o) and (depth < 2 or (depth == 2 and len(o) > _JSON_STREAM_MIN))
+        if big and isinstance(o, dict) and all(isinstance(k, str) for k in o):
+            sep = "{\n"
+            for k, v in o.items():
+                fh.write(f"{sep}{pad}  {enc.encode(k)}: ")
+                emit(v, depth + 1)
+                sep = ",\n"
+            fh.write(f"\n{pad}}}")
+        elif big and isinstance(o, (list, tuple)):
+            sep = "[\n"
+            for v in o:
+                fh.write(f"{sep}{pad}  ")
+                emit(v, depth + 1)
+                sep = ",\n"
+            fh.write(f"\n{pad}]")
+        else:
+            # * Ecrit par tranches de 1 Mo : un gros element (un signalement de 46 Mo constate) n'est ni recopie en entier
+            #   par le decalage des lignes, ni encode en UTF-8 d'un bloc.
+            text = enc.encode(o)
+            for i in range(0, len(text), _JSON_SLICE):
+                part = text[i:i + _JSON_SLICE]
+                fh.write(part.replace("\n", "\n" + pad) if depth else part)
+
+    emit(obj, 0)
+
+
 def _analyse(home: Path, cfg: dict[str, Any], client: str, skey: str,
-             since: int | None = None, until: int | None = None, *, shared_json: bool = False) -> dict[str, Any]:
+             since: int | None = None, until: int | None = None, *, shared_json: bool = False,
+             copy_findings: bool = True, stale: dict[str, int] | None = None) -> dict[str, Any]:
     from agentwatch.collector.store import EventStore
     from agentwatch.core.session import load_session
     from agentwatch.detectors import run_detectors
@@ -468,8 +582,10 @@ def _analyse(home: Path, cfg: dict[str, Any], client: str, skey: str,
         view = slice_view(view, since, until)
     findings = run_detectors(view, cfg)
     report = build_report(view, compute_stats(view, cfg), coverage_matrix(view), findings, cfg, load_feedback(home),
-                          _read_install_meta(home, client), copy_findings=not shared_json)
+                          _read_install_meta(home, client), copy_findings=copy_findings and not shared_json)
     report["collection_health"] = _health(home, cfg, store)
+    if stale:
+        report["stale_sessions"] = stale        # * sessions a relire par `reimport` (`_stale_notice`)
     if shared_json:
         from agentwatch.reports.shared_json import compact_report
         return compact_report(report)
@@ -479,12 +595,18 @@ def _analyse(home: Path, cfg: dict[str, Any], client: str, skey: str,
 def cmd_report(args: argparse.Namespace) -> int:
     from agentwatch.collector.store import EventStore
     from agentwatch.reports.markdown import render_markdown
+    since, until = _slice_bounds(args)          # * tranche verifiee avant toute lecture du store
     home = home_dir(args.home)
     cfg = load_config(home)
+    # * --rank : ordre de CE rapport seulement (copie de la configuration). Ecrit dans `cfg`, il changeait aussi la
+    #   configuration vue par le rattrapage et par list_sessions (`--latest`) : lignes de `sessions` reconstruites.
+    rcfg = cfg
     if args.rank:
-        cfg["report"] = {**(cfg.get("report") if isinstance(cfg.get("report"), dict) else {}), "ranking": args.rank}
+        rcfg = {**cfg, "report": {**(cfg.get("report") if isinstance(cfg.get("report"), dict) else {}),
+                                  "ranking": args.rank}}
     store = EventStore(home, cfg)
     _catch_up(home, cfg, store, args.client)
+    stale = _stale_notice(home, args.client)
     if args.latest:
         from agentwatch.core.session import list_sessions
         rows = list_sessions(store, cfg, client=args.client, limit=5)
@@ -495,7 +617,9 @@ def cmd_report(args: argparse.Namespace) -> int:
         if not args.session:
             raise SystemExit("precisez --session <id> ou --latest")
         client, skey = _resolve_session(store, args.session, args.client)
-    report = _analyse(home, cfg, client, skey, *_slice_bounds(args), shared_json=args.format == "json-refs")
+    # * JSON : rapport encode aussitot, les signalements n'ont pas a etre copies (asdict) avant l'encodage.
+    report = _analyse(home, rcfg, client, skey, since, until, shared_json=args.format == "json-refs",
+                      copy_findings=args.format not in ("json", "json-refs"), stale=stale)
     fmt = args.format
     if fmt == "auto":
         # * Rich (optionnel) dans un terminal interactif, Markdown partout ailleurs (tubes, fichiers).
@@ -510,7 +634,15 @@ def cmd_report(args: argparse.Namespace) -> int:
             return 0
         text = rich_view.export(report, "text" if fmt == "rich" else fmt, width=args.width)
     elif fmt in ("json", "json-refs"):
-        text = json.dumps(report, indent=2, ensure_ascii=False)
+        # * Ecrit en flux, meme texte que json.dumps(indent=2) : jamais tout le texte en memoire, ni sa copie encodee.
+        if args.out:
+            with open(args.out, "w", encoding="utf-8") as fh:
+                _write_json(report, fh)
+            _out(f"rapport ecrit : {args.out}")
+        elif sys.stdout is not None:
+            _write_json(report, sys.stdout)
+            sys.stdout.write("\n")
+        return 0
     else:
         text = render_markdown(report)
     if args.out:
@@ -533,6 +665,7 @@ def cmd_trends(args: argparse.Namespace) -> int:
     min_sessions = args.min_sessions if args.min_sessions is not None else int(tcfg.get("min_sessions", 2))
     store = EventStore(home, cfg)
     _catch_up(home, cfg, store, args.client)
+    stale = _stale_notice(home, args.client)
     # * --import-transcripts : relecture complete des transcripts de chaque session retenue (le rattrapage ci-dessus
     #   ne lit que les fichiers nouveaux ou modifies).
     importer = (lambda c, k: _import_transcripts(store, cfg, c, k)) if args.import_transcripts else None
@@ -548,6 +681,8 @@ def cmd_trends(args: argparse.Namespace) -> int:
     finally:
         lock.release()
     report["collection_health"] = _health(home, cfg, store)
+    if stale:
+        report["stale_sessions"] = stale
     text = json.dumps(report, indent=2, ensure_ascii=False) if args.format == "json" else render_trends_markdown(report)
     if args.out:
         Path(args.out).write_text(text, encoding="utf-8")
@@ -565,41 +700,37 @@ def _emit(text: str, out: str | None, what: str = "rapport") -> None:
         _out(text)
 
 
-def _session_views(home: Path, cfg: dict[str, Any], store: Any, *, client: str | None = None, project: str | None = None,
-                   only: tuple[str, str] | None = None, days: float | None = None) -> Any:
-    """Vues des sessions retenues, une a la fois (generateur). `days` : dernier evenement dans les N derniers jours,
-    lu dans l'index des sessions avant tout chargement."""
-    from agentwatch.collector import session_index as SI
-    from agentwatch.core.session import load_session, project_matches
+def _mcp_parts(cfg: dict[str, Any], store: Any, *, client: str | None = None, project: str | None = None,
+               only: tuple[str, str] | None = None, days: float | None = None) -> Any:
+    """Parties MCP (`mcp_report.mcp_part`) des sessions retenues, une a la fois (generateur). `days` : dernier evenement
+    dans les N derniers jours, lu dans l'index des sessions avant tout chargement. Parties gardees par session et filtre
+    `--project` avant chargement : reports/derived_cache.py."""
+    from agentwatch.reports import derived_cache as DC
+    from agentwatch.reports.mcp_report import mcp_part
     cutoff = time.time_ns() - int(days * 86_400e9) if days else None
-    try:
-        summaries = SI.store_summaries(str(home)) if cutoff is not None else {}
-    except Exception:  # noqa: BLE001 - index illisible : chaque session est chargee et jugee sur sa vue
-        summaries = {}
-    for c, skey, _ in list(store.iter_sessions()):
-        if (client and c != client) or (only and (c, skey) != only):
-            continue
-        if SI.outside_window(summaries, c, skey, cutoff):
-            continue
-        view = load_session(store, c, skey, cfg)
-        if cutoff is not None and view.last_ns is not None and view.last_ns < cutoff:
-            continue
-        if not project_matches(project, view.project_dir):
-            continue
-        yield view
+
+    def build(view: Any, _parts: tuple[str, ...], _client: str, _skey: str) -> dict[str, Any]:
+        return {"mcp": mcp_part(view, cfg)}
+
+    for _c, _k, _base, values in DC.collect(store, cfg, ("mcp",), build, client=client, project=project,
+                                            since_ns=cutoff, only=only, strict=False):
+        yield values["mcp"]
 
 
 def cmd_mcp(args: argparse.Namespace) -> int:
     """Serveurs MCP sur plusieurs sessions : cout en tokens (sorties et definitions), echecs, durees et conseils."""
     from agentwatch.collector.store import EventStore
-    from agentwatch.reports.mcp_report import mcp_rollup, render_mcp_markdown
+    from agentwatch.reports.mcp_report import mcp_rollup_parts, render_mcp_markdown
     home = home_dir(args.home)
     cfg = load_config(home)
     store = EventStore(home, cfg)
     _catch_up(home, cfg, store, args.client)
+    stale = _stale_notice(home, args.client)
     only = _resolve_session(store, args.session, args.client) if args.session else None
-    rollup = mcp_rollup(_session_views(home, cfg, store, client=args.client, project=args.project, only=only,
-                                       days=None if only else args.days), cfg)
+    rollup = mcp_rollup_parts(_mcp_parts(cfg, store, client=args.client, project=args.project, only=only,
+                                         days=None if only else args.days), cfg)
+    if stale:
+        rollup["stale_sessions"] = stale
     _emit(json.dumps(rollup, indent=2, ensure_ascii=False) if args.format == "json" else render_mcp_markdown(rollup), args.out)
     return 0
 
@@ -612,8 +743,11 @@ def cmd_proposals(args: argparse.Namespace) -> int:
     cfg = load_config(home)
     store = EventStore(home, cfg)
     _catch_up(home, cfg, store, args.client)
+    stale = _stale_notice(home, args.client)
     report = PR.build_proposals(store, cfg, days=args.days, client=args.client, project=args.project,
                                 min_sessions=args.min_sessions)
+    if stale:
+        report["stale_sessions"] = stale
     if args.draft:
         pattern = PR.select_pattern(report["patterns"], args.draft)
         if pattern is None:
@@ -634,44 +768,126 @@ def cmd_compare(args: argparse.Namespace) -> int:
     import json as _json
     from agentwatch.collector.store import EventStore
     from agentwatch.core import schema as S
+    from agentwatch.core.correlate import SessionView
     from agentwatch.core.session import list_sessions, load_session, project_matches
     from agentwatch.core.timeslice import parse_when, slice_view
     from agentwatch.reports import compare as CMP
+    # * Arguments verifies AVANT toute lecture du store : une faute de frappe ne doit pas couter le chargement de toutes
+    #   les sessions (constate le 2026-12-11 : 50 s puis MemoryError sur 354 sessions avant « precisez --at »).
+    try:
+        since = parse_when(args.since) if args.since else None
+        until = parse_when(args.until) if args.until else None
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+    ref: dict[str, Any] = {}
+    at: int | None = None
+    at_label = pref = ""
+    by_md = False                       # * --at agents-md:<empreinte> : instant connu seulement apres lecture de tout
+    if args.save_reference:
+        if since is None or until is None:
+            raise SystemExit("une reference exige une periode explicite : --since et --until")
+        target = Path(args.save_reference)
+        if target.is_dir() or not target.absolute().parent.is_dir():
+            raise SystemExit(f"--save-reference : fichier impossible a ecrire ici : {args.save_reference}")
+    elif args.reference:
+        try:
+            ref = _json.loads(Path(args.reference).read_text(encoding="utf-8"))
+            ref_until = int(ref["period"]["until_ns"])
+            if not isinstance(ref["measure"], dict):
+                raise ValueError("mesure absente")
+            str(ref["period"]["since"]), str(ref["period"]["until"])
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise SystemExit(f"reference illisible : {exc}") from None
+        if since is None:
+            raise SystemExit("--since est requis avec --reference : debut de la periode a comparer (ex. date de l'ajout a AGENTS.md)")
+        if since < ref_until:
+            raise SystemExit("la periode comparee doit commencer apres la fin de la reference")
+    elif args.list_agents_md:
+        pass
+    elif not args.at:
+        raise SystemExit("precisez --at <instant> ou --at agents-md:<empreinte> (voir --list-agents-md)")
+    elif args.at.startswith("agents-md:"):
+        by_md, pref = True, args.at.split(":", 1)[1]
+    else:
+        try:
+            at = parse_when(args.at)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from None
+        at_label = S.now_iso(at / 1e9)
     home = home_dir(args.home)
     cfg = load_config(home)
     store = EventStore(home, cfg)
     _catch_up(home, cfg, store, args.client)
-    views = [load_session(store, r["client"], r["session_key"], cfg) for r in list_sessions(store, cfg, client=args.client)]
-    if args.project:
-        views = [v for v in views if project_matches(args.project, v.project_dir)]
-    unreliable = [v for v in views if v.timing_unreliable_agents]
-    views = [v for v in views if not v.timing_unreliable_agents]     # * leur heure reelle est inconnue : aucune periode sure
+    stale = _stale_notice(home, args.client)
+    # * --project juge d'abord la ligne de `list_sessions` (meme dossier de projet que la vue, sans l'ouvrir) ; une ligne
+    #   sans dossier connu est gardee et jugee apres chargement. L'ordre de cette liste est garde : CMP.merge et
+    #   CMP.agents_md_versions recoivent les memes parties dans le meme ordre.
+    rows = [r for r in list_sessions(store, cfg, client=args.client)
+            if "project_dir" not in r or project_matches(args.project, r["project_dir"])]
+    want_md = bool(args.save_reference or args.list_agents_md or by_md)
 
-    def period_measure(since_ns: int | None, until_ns: int | None) -> dict[str, Any]:
-        parts = [CMP.measure(slice_view(v, since_ns, until_ns), cfg) for v in views if v.calls
-                 and not (since_ns and (v.last_ns or 0) < since_ns) and not (until_ns and (v.first_ns or 0) >= until_ns)]
-        return CMP.merge(parts)
+    def views(keys: set[tuple[str, str]] | None = None) -> Any:
+        """Vues retenues, UNE A LA FOIS (aucune n'est gardee : 18 a 25 Ko par appel, plus de 2 Go pour tout le store)."""
+        for r in rows:
+            key = (r["client"], r["session_key"])
+            if keys is not None and key not in keys:
+                continue
+            view = load_session(store, key[0], key[1], cfg)
+            if project_matches(args.project, view.project_dir):
+                yield key, view
+            del view                # * rendue avant de charger la suivante
 
-    def bounds() -> tuple[int | None, int | None]:
-        try:
-            return (parse_when(args.since) if args.since else None), (parse_when(args.until) if args.until else None)
-        except ValueError as exc:
-            raise SystemExit(str(exc)) from None
+    def in_window(v: Any) -> bool:
+        return bool(v.calls) and not (since and (v.last_ns or 0) < since) and not (until and (v.first_ns or 0) >= until)
+
+    def split_at(v: Any, at_ns: int, before: list[dict[str, Any]], after: list[dict[str, Any]]) -> None:
+        if (v.first_ns or 0) < at_ns:
+            before.append(CMP.measure(slice_view(v, since, at_ns), cfg))
+        if (v.last_ns or 0) >= at_ns:
+            after.append(CMP.measure(slice_view(v, at_ns, until), cfg))
+
+    # * Un seul passage : chaque vue donne ses mesures, son drapeau d'horodatage et ses marqueurs AGENTS.md (seuls gardes,
+    #   dans une vue reduite), puis elle est rendue. --at agents-md: : l'instant depend de toutes les sessions ; ce
+    #   passage note quelles sessions mesurer, un second les recharge une a une.
+    n_unreliable = 0
+    md_views: list[SessionView] = []
+    parts: list[dict[str, Any]] = []
+    before: list[dict[str, Any]] = []
+    after: list[dict[str, Any]] = []
+    later: set[tuple[str, str]] = set()
+    for key, v in views():
+        if v.timing_unreliable_agents:
+            n_unreliable += 1           # * leur heure reelle est inconnue : aucune periode sure
+            del v
+            continue
+        if want_md:
+            marks = [m for m in v.markers if m.phase == S.PHASE_MESSAGE and m.meta.get("role") == "context"
+                     and m.meta.get("agents_md_fp")]
+            if marks:
+                md_views.append(SessionView(client=v.client, session_id=v.session_id, markers=marks))
+        if in_window(v):
+            if args.save_reference or args.reference:
+                parts.append(CMP.measure(slice_view(v, since, until), cfg))
+            elif at is not None:
+                split_at(v, at, before, after)
+            elif by_md:
+                later.add(key)
+        del v
 
     if args.save_reference:
-        since, until = bounds()
-        if since is None or until is None:
-            raise SystemExit("une reference exige une periode explicite : --since et --until")
-        m = period_measure(since, until)
-        in_period = [r for r in CMP.agents_md_versions(views)]
+        assert since is not None and until is not None
+        m = CMP.merge(parts)
+        in_period = CMP.agents_md_versions(md_views)
         ref = {"kind": "agentwatch-reference", "compare_version": CMP.COMPARE_VERSION, "agentwatch_version": __version__,
                "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                "period": {"since": S.now_iso(since / 1e9), "until": S.now_iso(until / 1e9), "since_ns": since, "until_ns": until},
                "filters": {"client": args.client or "tous", "project": args.project},
-               "excluded_unreliable_sessions": len(unreliable), "measure": m,
+               "excluded_unreliable_sessions": n_unreliable, "measure": m,
                "agents_md_versions": [{k: r[k] for k in ("fingerprint", "chars", "first_time", "last_time")} for r in in_period
                                       if r["first_time"] and r["first_time"] < S.now_iso(until / 1e9)
                                       and r["last_time"] and r["last_time"] >= S.now_iso(since / 1e9)]}
+        if stale:
+            ref["stale_sessions"] = stale
         Path(args.save_reference).write_text(_json.dumps(ref, ensure_ascii=False, indent=1), encoding="utf-8")
         text = CMP.render_reference(ref)
         if args.out:
@@ -682,20 +898,14 @@ def cmd_compare(args: argparse.Namespace) -> int:
             _out(f"reference ecrite : {args.save_reference}")
         return 0
     if args.reference:
-        try:
-            ref = _json.loads(Path(args.reference).read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise SystemExit(f"reference illisible : {exc}") from None
-        since, until = bounds()
-        if since is None:
-            raise SystemExit("--since est requis avec --reference : debut de la periode a comparer (ex. date de l'ajout a AGENTS.md)")
-        if since < int(ref["period"]["until_ns"]):
-            raise SystemExit("la periode comparee doit commencer apres la fin de la reference")
-        b, a = ref["measure"], period_measure(since, until)
+        assert since is not None
+        b, a = ref["measure"], CMP.merge(parts)
         result = {"client": args.client or "tous", "at_ns": since,
                   "at_label": f"reference du {ref['period']['since']} au {ref['period']['until']} ; periode comparee a partir du "
                               f"{S.now_iso(since / 1e9)}" + (f" jusqu'au {S.now_iso(until / 1e9)}" if until else ""),
-                  "before": b, "after": a, "excluded_unreliable_sessions": len(unreliable), "comparison": CMP.compare(b, a)}
+                  "before": b, "after": a, "excluded_unreliable_sessions": n_unreliable, "comparison": CMP.compare(b, a)}
+        if stale:
+            result["stale_sessions"] = stale
         text = _json.dumps(result, ensure_ascii=False, indent=2) if args.format == "json" else CMP.render_markdown(result)
         if args.out:
             Path(args.out).write_text(text, encoding="utf-8")
@@ -704,7 +914,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
             _out(text)
         return 0
     if args.list_agents_md:
-        versions = CMP.agents_md_versions(views)
+        versions = CMP.agents_md_versions(md_views)
         if not versions:
             _out("aucune version d'AGENTS.md observee (marqueurs world_state des rollouts Codex)")
             return 0
@@ -714,39 +924,24 @@ def cmd_compare(args: argparse.Namespace) -> int:
                  f"{r['sessions']} session(s)")
         _out("Comparer avant / apres une version : agentwatch compare --at agents-md:<empreinte>")
         return 0
-    if not args.at:
-        raise SystemExit("precisez --at <instant> ou --at agents-md:<empreinte> (voir --list-agents-md)")
-    if args.at.startswith("agents-md:"):
-        pref = args.at.split(":", 1)[1]
-        match = [r for r in CMP.agents_md_versions(views) if r["fingerprint"].startswith(pref)]
+    if at is None:
+        match = [r for r in CMP.agents_md_versions(md_views) if r["fingerprint"].startswith(pref)]
         if len(match) != 1:
             raise SystemExit(f"empreinte AGENTS.md {pref!r} : {len(match)} version(s) correspondante(s) (voir --list-agents-md)")
         at, at_label = int(match[0]["first_ns"]), f"premiere apparition d'AGENTS.md {pref} ({match[0]['first_time']})"
-    else:
-        try:
-            at = parse_when(args.at)
-        except ValueError as exc:
-            raise SystemExit(str(exc)) from None
-        at_label = S.now_iso(at / 1e9)
-    try:
-        since = parse_when(args.since) if args.since else None
-        until = parse_when(args.until) if args.until else None
-    except ValueError as exc:
-        raise SystemExit(str(exc)) from None
-    before, after = [], []
-    for v in views:
-        if not v.calls or (since and (v.last_ns or 0) < since) or (until and (v.first_ns or 0) >= until):
-            continue
-        if (v.first_ns or 0) < at:
-            before.append(CMP.measure(slice_view(v, since, at), cfg))
-        if (v.last_ns or 0) >= at:
-            after.append(CMP.measure(slice_view(v, at, until), cfg))
+        del md_views
+        for _key, v in views(later):
+            if not v.timing_unreliable_agents and in_window(v):
+                split_at(v, at, before, after)
+            del v
     b, a = CMP.merge(before), CMP.merge(after)
     result = {"client": args.client or "tous", "at_ns": at, "at_label": at_label, "before": b, "after": a,
-              "excluded_unreliable_sessions": len(unreliable), "comparison": CMP.compare(b, a)}
+              "excluded_unreliable_sessions": n_unreliable, "comparison": CMP.compare(b, a)}
+    if stale:
+        result["stale_sessions"] = stale
     text = _json.dumps(result, ensure_ascii=False, indent=2) if args.format == "json" else CMP.render_markdown(result)
-    if unreliable and args.format != "json":
-        text += f"\n{len(unreliable)} session(s) ecartee(s) : horodatages reecrits d'un bloc, periode reelle inconnue.\n"
+    if n_unreliable and args.format != "json":
+        text += f"\n{n_unreliable} session(s) ecartee(s) : horodatages reecrits d'un bloc, periode reelle inconnue.\n"
     if args.out:
         Path(args.out).write_text(text, encoding="utf-8")
         _out(f"comparaison ecrite : {args.out}")
@@ -755,10 +950,102 @@ def cmd_compare(args: argparse.Namespace) -> int:
     return 0
 
 
+def _inspect_source(home: Path, cfg: dict[str, Any], session: str, client: str | None) -> tuple[str, Any, list[Any]]:
+    """(client, module d'export, fichiers sources) de la session a inspecter, resolus AVANT d'ouvrir la sortie.
+
+    # * Sans --client : le client que le store connait pour cet identifiant, sinon celui dont les journaux contiennent
+    #   la session. Constate le 2026-12-11 : le defaut codex repondait « aucun rollout pour la session » a un identifiant
+    #   Claude Code copie depuis `agentwatch sessions`.
+    """
+    from agentwatch.reports import inspect as codex_export
+    from agentwatch.reports import inspect_claude as claude_export
+    mods = {CLIENT_CODEX: codex_export, CLIENT_CLAUDE_CODE: claude_export}
+    other = {CLIENT_CODEX: CLIENT_CLAUDE_CODE, CLIENT_CLAUDE_CODE: CLIENT_CODEX}
+    if client:
+        candidates = [client]
+    else:
+        from agentwatch.collector.store import EventStore
+        known = {c for c, _k in EventStore(home, cfg).find_session(session) if c in mods}
+        candidates = sorted(known) if len(known) == 1 else [CLIENT_CODEX, CLIENT_CLAUDE_CODE]
+    found: dict[str, list[Any]] = {}
+    errors: list[str] = []
+    for c in candidates:
+        try:
+            files = mods[c].session_files(cfg, session)
+        except ValueError as exc:
+            if not (c == CLIENT_CLAUDE_CODE and str(exc).startswith("aucun transcript")):
+                errors.append(str(exc))         # * prefixe ambigu, identifiant invalide
+            continue
+        if files:
+            found[c] = list(files)
+    if len(found) > 1:
+        raise SystemExit(f"session {session!r} trouvee chez codex et chez claude-code : precisez --client")
+    if found:
+        c, files = next(iter(found.items()))
+        return c, mods[c], files
+    if errors:
+        raise SystemExit(" ; ".join(errors))
+    if client:
+        what = "aucun rollout Codex" if client == CLIENT_CODEX else "aucun transcript Claude Code"
+        raise SystemExit(f"{what} pour la session {session!r} (session {other[client]} ? --client {other[client]}, "
+                         "ou sans --client pour le deduire)")
+    raise SystemExit(f"aucun rollout Codex ni transcript Claude Code pour la session {session!r} (voir `agentwatch sessions`)")
+
+
+def _write_replacing(out_path: Path, write: Any) -> Any:
+    """Ecrit dans un fichier temporaire voisin, renomme sur `out_path` seulement en cas de succes : un echec ne laisse
+    ni fichier vide ni fichier existant tronque (constate le 2026-12-11 : --out sur un fichier existant et une session
+    mal tapee vidaient ce fichier).
+
+    # * Comme l'ecriture directe d'avant (`open(out_path, "w")`) : un lien symbolique est suivi (sa cible est
+    #   remplacee, le lien reste) ; un fichier protege en ecriture (droits, attribut lecture seule sous Windows) est
+    #   refuse avant tout travail, par la meme PermissionError, au lieu d'etre remplace ; dans un dossier ou rien ne
+    #   peut etre cree, un fichier inscriptible recoit le contenu prepare en memoire, ecrit seulement en cas de succes.
+    """
+    import errno
+    import io
+    import tempfile
+    target = Path(os.path.realpath(out_path)) if out_path.is_symlink() else out_path
+    if target.exists() and not os.access(target, os.W_OK):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(out_path))
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    except PermissionError:
+        if not target.is_file():
+            raise
+        buf = io.StringIO(newline="\n")
+        result = write(buf)
+        with open(target, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(buf.getvalue())
+        return result
+    try:
+        with open(fd, "w", encoding="utf-8", newline="\n") as fh:
+            result = write(fh)
+        # * Memes droits qu'une ecriture directe : ceux du fichier remplace, sinon ceux d'un nouveau fichier.
+        if target.exists():
+            shutil.copymode(target, tmp)
+        else:
+            mask = os.umask(0)
+            os.umask(mask)
+            os.chmod(tmp, 0o666 & ~mask)
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.chmod(tmp, 0o600)        # * rendu lecture seule (copymode) : sinon Windows refuse de le supprimer
+        except OSError:
+            pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return result
+
+
 def cmd_inspect(args: argparse.Namespace) -> int:
     """Export detaille relu dans les journaux du client, secrets masques, fichier local."""
     from agentwatch.collector.store import EventStore
-    from agentwatch.reports import inspect as INS
     home = home_dir(args.home)
     cfg = load_config(home)
     filters = {k: getattr(args, k, None) for k in ("kinds", "role", "contains", "source_line")}
@@ -769,27 +1056,29 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         raise SystemExit("--through-line necessite --run ou --list-runs")
     if getattr(args, "fields_only", False) and not (getattr(args, "run", None) and getattr(args, "fields", None)):
         raise SystemExit("--fields-only necessite --run et --field")
-    if args.client == "claude-code":
-        from agentwatch.reports import inspect_claude as INS
-    else:
-        if run_view or any(v is not None for v in filters.values()):
-            raise SystemExit("les filtres types de cette version concernent --client claude-code")
-        _auto_import_rollouts(home, cfg, EventStore(home, cfg))    # * parts calculees par appel a jour
     since, until = _slice_bounds(args)
+    claude_only = run_view or any(v is not None for v in filters.values())
+    if claude_only and getattr(args, "client", None) == CLIENT_CODEX:
+        raise SystemExit("les filtres types de cette version concernent --client claude-code")
+    # * Session et fichiers sources resolus (introuvable, prefixe ambigu) avant toute ecriture.
+    client, INS, sources = _inspect_source(home, cfg, args.session, getattr(args, "client", None))
+    if claude_only and client != CLIENT_CLAUDE_CODE:
+        raise SystemExit(f"les filtres types de cette version concernent --client claude-code (session {client})")
     ext = "md" if args.format == "markdown" else "jsonl"
     out_path = Path(args.out) if args.out else home / "exports" / f"{args.session[:13]}-{time.strftime('%Y%m%d-%H%M%S')}.{ext}"
     # * L'export ne doit jamais tronquer son propre journal source (ni un autre
     #   fil de la session), meme via un lien ou un chemin relatif equivalent.
-    try:
-        for item in INS.session_files(cfg, args.session):
-            source_path = Path(item[0] if isinstance(item, tuple) else item)
-            same = out_path.resolve() == source_path.resolve()
-            if not same and out_path.exists():
-                same = out_path.samefile(source_path)
-            if same:
-                raise ValueError("le fichier de sortie est un journal source : export refuse pour le preserver")
-    except ValueError as exc:
-        raise SystemExit(str(exc)) from None
+    for item in sources:
+        source_path = Path(item[0] if isinstance(item, tuple) else item)
+        same = out_path.resolve() == source_path.resolve()
+        if not same and out_path.exists():
+            same = out_path.samefile(source_path)
+        if same:
+            raise SystemExit("le fichier de sortie est un journal source : export refuse pour le preserver")
+    if out_path.is_dir():
+        raise SystemExit(f"--out designe un dossier : {out_path}")
+    if client != CLIENT_CLAUDE_CODE:
+        _auto_import_rollouts(home, cfg, EventStore(home, cfg))    # * parts calculees par appel a jour
     if run_view:
         from agentwatch.reports import inspect_runs
         try:
@@ -800,18 +1089,15 @@ def cmd_inspect(args: argparse.Namespace) -> int:
                 result = inspect_runs.compact_answer(result)
         except ValueError as exc:
             raise SystemExit(str(exc)) from None
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(out_path, "w", encoding="utf-8", newline="\n") as fh:
-            inspect_runs.render(result, fh, args.format)
+        _write_replacing(out_path, lambda fh: inspect_runs.render(result, fh, args.format))
         _out(f"vue par run ecrite : {out_path} ({out_path.stat().st_size} octets) ; "
              "versions consignees uniquement, aucune consommation API ni economie deduite")
         return 0
-    out_path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        with open(out_path, "w", encoding="utf-8", newline="\n") as fh:
-            summary = INS.export_session(cfg, str(home), args.session, fh, thread=args.thread, since=since, until=until,
-                                         max_chars=args.max_chars, reasoning=args.reasoning, fmt=args.format,
-                                         conclusions=not args.no_conclusions, **(filters if args.client == "claude-code" else {}))
+        summary = _write_replacing(out_path, lambda fh: INS.export_session(
+            cfg, str(home), args.session, fh, thread=args.thread, since=since, until=until, max_chars=args.max_chars,
+            reasoning=args.reasoning, fmt=args.format, conclusions=not args.no_conclusions,
+            **(filters if client == CLIENT_CLAUDE_CODE else {})))
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
     flags = ", ".join(f"{k.strip('[]')} {v}" for k, v in summary["flags"].items() if v) or "aucun"
@@ -1047,6 +1333,143 @@ def cmd_import_rollouts(args: argparse.Namespace) -> int:
         return _follow(home, args, once, show, digest)
     finally:
         lock.release()
+
+
+def cmd_reimport(args: argparse.Namespace) -> int:
+    """Relire les sessions importees par une version precedente des lecteurs : leurs segments d'import sont deplaces
+    (jamais supprimes) puis leurs fichiers relus depuis le debut (voir collector/reimport.py)."""
+    from agentwatch.collector import reimport as RI
+    from agentwatch.collector.store import EventStore
+    home = home_dir(args.home)
+    cfg = load_config(home)
+    store = EventStore(home, cfg)
+    clients = [args.client] if args.client else [CLIENT_CODEX, CLIENT_CLAUDE_CODE]
+    from agentwatch.collector import follow as F
+    lock = F.FollowLock(str(home))
+    if not args.dry_run and not lock.acquire():
+        _err("le collecteur AgentWatch tourne (verrou tenu) : rien n'est relu ; "
+             f"`{command('stop')}`, puis relancer cette commande")
+        return 3
+    try:
+        plans: dict[str, dict[str, Any]] = {}
+        if CLIENT_CODEX in clients:
+            plans[CLIENT_CODEX] = RI.plan_codex(home, cfg, args.session)
+        if CLIENT_CLAUDE_CODE in clients:
+            plans[CLIENT_CLAUDE_CODE] = RI.plan_claude(home, cfg, args.session)
+        todo = 0
+        for client, plan in plans.items():
+            units = plan["units"]
+            n = sum(len(u["sessions"]) for u in units)
+            todo += n
+            groups = sum(1 for u in units if len(u["sessions"]) > 1)
+            busy = sum(1 for u in units if u["pending"])
+            _out(f"{client} : {n} session(s) a relire, {sum(len(u['paths']) for u in units)} fichier(s)"
+                 + (f", dont {groups} groupe(s) de reprises relu(s) ensemble" if groups else "")
+                 + (f", dont {busy} relecture(s) a terminer" if busy else ""))
+            _kept_lines(plan["kept"])
+            for note in plan.get("notes") or ():
+                _out(f"  {note}")         # * dossier source absent : rien n'est relu, rien n'est garde
+            if args.dry_run:
+                for u in units:
+                    _out(f"  {', '.join(u['sessions'])} : {len(u['paths'])} fichier(s)"
+                         + (" (relecture commencee)" if u["pending"] else ""))
+        if args.dry_run:
+            _out("rien n'a ete change (--dry-run)")
+            return 0
+        if not todo:
+            refused = False
+            for client, plan in plans.items():
+                if plan["kept"]:
+                    (RI.mark_codex if client == CLIENT_CODEX else RI.mark_claude)(home, plan)    # * gardees : comptees
+                    _err_lines(plan.get("errors"))  # * annulation d'une relecture refusee : retentee au prochain passage
+                    refused |= bool(plan.get("errors"))
+            # * meme regle que le chemin avec relecture : ce qui reste a relire (hors filtre --session compris), annulation
+            #   refusee comprise (relecture encore commencee)
+            left = _reader_notice(home, args.client, RI.counts_from_states(home, tuple(clients)))
+            _out(f"reste : {left}" if left else "aucune session a relire")
+            return 1 if refused else 0
+        failures = 0
+        last = [0.0]
+
+        def tick(msg: str) -> None:
+            if time.monotonic() - last[0] >= 2:
+                last[0] = time.monotonic()
+                _err(f"  {msg}")
+
+        if CLIENT_CODEX in plans:
+            plan = plans[CLIENT_CODEX]
+            RI.mark_codex(home, plan)
+            _err_lines(plan.get("errors"))
+            failures += bool(plan.get("errors"))
+            seen = {"files": 0, "events": 0}
+
+            def sink(_summ: dict[str, Any], events: list[Any]) -> None:
+                seen["files"] += 1
+                seen["events"] += len(events)
+                tick(f"codex : {seen['events']} evenement(s) ecrit(s)")
+
+            if plan["units"]:
+                out = RI.run_codex(store, cfg, plan, sink)
+                late, left = RI.after_run(home, CLIENT_CODEX, plan)
+                _out(f"codex : {len(plan['units']) - len(late) - len(left)} session(s) relue(s), {out['files']} "
+                     f"fichier(s) lu(s), {out['events']} evenement(s) ; anciens segments gardes dans "
+                     f"{RI.retired_root(home, CLIENT_CODEX)}")
+                _not_reread_lines(late, left)
+                _err_lines(out["errors"])
+                failures += bool(out["errors"])
+        if CLIENT_CLAUDE_CODE in plans:
+            plan = plans[CLIENT_CLAUDE_CODE]
+            RI.mark_claude(home, plan)
+            _kept_lines(plan.get("late_kept") or ())     # * transcript efface pendant la phase Codex : groupe garde
+            _err_lines(plan.get("errors"))
+            failures += bool(plan.get("errors"))
+
+            def progress(st: dict[str, Any]) -> None:
+                tick(f"claude-code : {st['sessions_done']}/{st['sessions_total']} session(s), "
+                     f"{st['events_written']} evenement(s)")
+
+            if plan["units"]:
+                res = RI.run_claude(store, cfg, plan, progress)
+                late, left = RI.after_run(home, CLIENT_CLAUDE_CODE, plan)
+                _out(f"claude-code : {sum(len(u['sessions']) for u in plan['units']) - len(late) - len(left)} "
+                     f"session(s) relue(s), {res['files_read']} fichier(s) lu(s), {res['events_written']} "
+                     f"evenement(s) ; anciens segments gardes dans {RI.retired_root(home, CLIENT_CLAUDE_CODE)}")
+                _not_reread_lines(late, left)
+                _err_lines(res["errors"])
+                failures += bool(res["errors"])
+    except KeyboardInterrupt:
+        _err(f"relecture interrompue : relancer `{command('reimport')}` (ou le collecteur) la termine ; les anciens "
+             "segments deja deplaces restent sous import/retired-sessions")
+        return 130
+    finally:
+        if not args.dry_run:
+            lock.release()
+    left = _reader_notice(home, args.client, RI.counts_from_states(home, tuple(clients)))
+    _out(f"reste : {left}" if left else "plus aucune session a relire")
+    return 0 if not failures else 1
+
+
+def _kept_lines(kept: Any) -> None:
+    """Sessions gardees telles quelles par `reimport`, une ligne par groupe."""
+    for k in kept:
+        _out(f"  garde(e)s telle(s) quelle(s) ({k['reason']}) : " + ", ".join(k["sessions"])
+             + (f" [{', '.join(k['files'])}]" if k["files"] else ""))
+
+
+def _err_lines(errors: Any) -> None:
+    """Erreurs d'un passage de `reimport`, chacune une fois (une meme cause revient par fichier ou par session)."""
+    for e in list(dict.fromkeys(errors or ()))[:5]:
+        _err(f"  ! {e}")
+
+
+def _not_reread_lines(late: list[str], left: list[str]) -> None:
+    """Sessions prevues mais pas relues (`reimport.after_run`) : relecture annulee en route, anciennes donnees remises
+    (gardees telles quelles) ; ou relecture pas finie (cause sur la sortie d'erreur), reprise au prochain passage."""
+    if late:
+        _out("  garde(e)s telle(s) quelle(s) (fichier source disparu ou illisible pendant la relecture) : "
+             + ", ".join(late))
+    if left:
+        _out(f"  relecture pas terminee, reprise par le prochain `{command('reimport')}` : " + ", ".join(left))
 
 
 def _warn_zstd(out: dict[str, Any]) -> None:
@@ -1324,6 +1747,10 @@ def cmd_bench(args: argparse.Namespace) -> int:
     return 0
 
 
+_INFO_DIAGNOSTICS = {"rollout_page_session_retired": "Sessions fantomes retirees (pages de fil Codex relues sous leur fil, "
+                                                     "dossiers deplaces sous import/retired-sessions, rien de perdu)"}
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     from agentwatch.collector import privacy as P
     from agentwatch.collector.store import EventStore
@@ -1386,20 +1813,34 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     except OSError as exc:
         _out(f"- Collecteur continu : etat illisible ({exc})")
     diags = store.read_diagnostics()
-    if diags:
+    # * Nettoyage attendu, pas une perte : une page de fil Codex lue par une version anterieure comme une session a part
+    #   est relue sous son fil et sa session fantome deplacee (jamais supprimee).
+    info = {d.get("kind"): 0 for d in diags if d.get("kind") in _INFO_DIAGNOSTICS}
+    for d in diags:
+        if d.get("kind") in info:
+            info[d["kind"]] += 1
+    losses = [d for d in diags if d.get("kind") not in info]
+    if losses:
         kinds: dict[str, int] = {}
-        for d in diags:
+        for d in losses:
             kinds[d.get("kind", "?")] = kinds.get(d.get("kind", "?"), 0) + 1
-        _out(f"- Incidents de collecte (pertes comptees, {len(diags)} plus recents) : {kinds}")
+        _out(f"- Incidents de collecte (pertes comptees, {len(losses)} plus recents) : {kinds}")
     else:
         _out("- Incidents de collecte : aucun")
+    for kind, n in info.items():
+        _out(f"- {_INFO_DIAGNOSTICS[kind]} : {n}")
     trust_alerts: list[dict[str, Any]] = []
+    rstate: dict[str, Any] | None = None
     for client in SUPPORTED_CLIENTS:
         version, exe = _client_version(client, cfg)
         _out(f"- {client} : " + (f"version {version or 'inconnue'} ({exe})" if exe else "executable introuvable"))
         meta = _read_install_meta(home, client)
         if meta:
             _out(f"    configure le {meta.get('configured_at')} dans {meta.get('config_path')} (version alors : {meta.get('client_version')})")
+            from agentwatch.collector.health import installed_elsewhere
+            elsewhere = installed_elsewhere(home, meta)
+            if elsewhere:
+                _out(f"    {elsewhere}")
         if client == CLIENT_CLAUDE_CODE:
             for scope in ("user", "project", "local"):
                 p = IC.settings_path(scope)
@@ -1519,6 +1960,16 @@ def cmd_doctor(args: argparse.Namespace) -> int:
          + f" ; dossier {T.claude_projects_dir(cfg)} ; {len(tindex.get('files') or {})} fichier(s) suivi(s)"
          + (f" ; derniere lecture {tlr.get('time')} ({tlr.get('files_read')} lu(s), {tlr.get('events')} evenement(s), "
             f"{tlr.get('errors')} erreur(s))" if tlr else ""))
+    from agentwatch.collector import reimport as RI
+    from agentwatch.collector import rollouts as R
+    readers = {CLIENT_CODEX: RI.codex_readers(rstate if rstate is not None else R.load_state(str(home))),
+               CLIENT_CLAUDE_CODE: RI.claude_readers(tindex)}
+    stale = _reader_notice(home, counts={c: RI._counts(r) for c, r in readers.items()})
+    if stale:
+        _out(f"- Sessions a relire : {stale}")
+    kept = sum(len(r["kept"]) for r in readers.values())
+    if kept:
+        _out(f"- Sessions gardees telles quelles par reimport (fichier source disparu ou illisible) : {kept}")
     probe_on = bool(getattr(args, "codex_trust", False)) or (isinstance(cfg.get("health"), dict)
                                                            and cfg["health"].get("codex_trust_probe") is True)
     _out("Rappel : la collecte lit passivement les transcripts Claude Code et les rollouts Codex (hooks optionnels) et ne "
@@ -1595,6 +2046,20 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------- parseur
+MIN_WIDTH = 20
+
+
+def _width(text: str) -> int:
+    """--width : au moins MIN_WIDTH colonnes (0 ou moins ecrivait un rapport vide avec le code 0)."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"nombre entier attendu : {text!r}") from None
+    if value < MIN_WIDTH:
+        raise argparse.ArgumentTypeError(f"au moins {MIN_WIDTH} colonnes (recu {value})")
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="agentwatch", description="Observateur local passif pour Claude Code et Codex : ce que chaque agent a fait, "
@@ -1654,14 +2119,16 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_sessions)
 
     s = sub.add_parser("report", help="analyser une session et produire un rapport")
-    s.add_argument("--session", help="identifiant (complet ou prefixe) ou cle de dossier")
-    s.add_argument("--latest", action="store_true", help="derniere session enregistree (filtre --client possible)")
+    who = s.add_mutually_exclusive_group()      # * les deux ensemble : --session etait ignore sans un mot
+    who.add_argument("--session", help="identifiant (complet ou prefixe) ou cle de dossier")
+    who.add_argument("--latest", action="store_true", help="derniere session enregistree (filtre --client possible)")
     s.add_argument("--client", choices=SUPPORTED_CLIENTS)
     s.add_argument("--format", default="auto", choices=("auto", "markdown", "json", "json-refs", "rich", "html", "svg"),
                    help="auto = rich si disponible en terminal, sinon markdown ; json = 1.2, json-refs = 2.0 partage ; html/svg = Rich exporte")
     s.add_argument("--rank", choices=("recoverable", "confidence"),
                    help="ordre des signalements : gain estime (recoverable, defaut report.ranking) ou solidite de la preuve")
-    s.add_argument("--width", type=int, default=120, help="largeur du rendu Rich exporte (html/svg/rich vers fichier)")
+    s.add_argument("--width", type=_width, default=120,
+                   help=f"largeur du rendu Rich exporte (html/svg/rich vers fichier), au moins {MIN_WIDTH}")
     s.add_argument("--out", help="fichier de sortie (sinon stdout)")
     s.add_argument("--day", help="seulement ce jour (AAAA-MM-JJ, jour local)")
     s.add_argument("--since", help="seulement a partir de cet instant (AAAA-MM-JJ[THH:MM], heure locale sans fuseau)")
@@ -1670,7 +2137,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("inspect", help="export detaille d'une session (messages, appels, resultats, tokens), "
                                        "relu dans les journaux du client, secrets masques")
-    s.add_argument("--client", choices=SUPPORTED_CLIENTS, default="codex", help="client source (defaut : codex)")
+    s.add_argument("--client", choices=SUPPORTED_CLIENTS,
+                   help="client source (defaut : deduit de la session, par le store puis par les journaux des clients)")
     s.add_argument("--kind", dest="kinds", action="append", help="Claude : type canonique a garder (message, appel, resultat, notification...), repetable")
     s.add_argument("--role", choices=("user", "assistant", "tool"), help="Claude : role du contenu, resultats d'outils separes")
     s.add_argument("--contains", help="Claude : texte litteral insensible a la casse, recherche avant bornage")
@@ -1745,8 +2213,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_trends)
 
     s = sub.add_parser("import-transcripts", help="lire les transcripts Claude Code : appels, tokens, sous-agents (lecture seule)")
-    s.add_argument("--session", help="relire entierement cette session deja connue (identifiant, prefixe ou cle)")
-    s.add_argument("--latest", action="store_true", help="relire entierement la derniere session claude-code enregistree")
+    who = s.add_mutually_exclusive_group()
+    who.add_argument("--session", help="relire entierement cette session deja connue (identifiant, prefixe ou cle)")
+    who.add_argument("--latest", action="store_true", help="relire entierement la derniere session claude-code enregistree")
     s.add_argument("--all", action="store_true", help="tous les transcripts du disque, incremental (sessions sans hooks comprises)")
     s.set_defaults(func=cmd_import_transcripts)
 
@@ -1761,6 +2230,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help="demander au suivi continu de s'arreter apres son cycle (arret consigne, verrou rendu) ; ne lit rien")
     s.add_argument("--reason", help="motif de l'arret demande, ecrit dans l'etat et le journal")
     s.set_defaults(func=cmd_import_rollouts)
+
+    s = sub.add_parser("reimport", help="relire les sessions importees par une version precedente des lecteurs (anciens "
+                                        "segments deplaces sous import/retired-sessions, jamais supprimes)")
+    s.add_argument("--client", choices=SUPPORTED_CLIENTS)
+    s.add_argument("--session", help="cette session seulement (identifiant ou prefixe ; Claude Code : avec ses reprises)")
+    s.add_argument("--dry-run", action="store_true", help="lister ce qui serait relu, sans rien changer")
+    s.set_defaults(func=cmd_reimport)
 
     s = sub.add_parser("console", help="ancien nom de start (collecteur + console)")
     console_flags(s)
@@ -1860,6 +2336,18 @@ def _stdout_pipe_closed(exc: BaseException) -> bool:
     return True
 
 
+def _flush_stdout() -> None:
+    """Vide stdout dans main : un tube ferme par son lecteur (`report --latest | head -1`) se voit ici et se tait, au
+    lieu de « Exception ignored ... BrokenPipeError » et du code 120 a l'arret de l'interpreteur."""
+    if sys.stdout is None:
+        return
+    try:
+        sys.stdout.flush()
+    except (OSError, ValueError) as exc:
+        if not _stdout_pipe_closed(exc):
+            raise
+
+
 def main(argv: list[str] | None = None) -> int:
     _configure_stdout()
     parser = build_parser()
@@ -1869,8 +2357,14 @@ def main(argv: list[str] | None = None) -> int:
         args = parser.parse_args([*(argv if argv is not None else sys.argv[1:]), "start"])
     set_hint_home(getattr(args, "home", None))      # * commandes conseillees : meme dossier que celle-ci
     try:
-        return int(args.func(args) or 0)
+        code = int(args.func(args) or 0)
+        _flush_stdout()
+        return code
     except SystemExit:
+        try:
+            _flush_stdout()
+        except Exception:  # noqa: BLE001 - le message d'arret passe avant un echec d'ecriture de la sortie
+            pass
         raise
     except KeyboardInterrupt:
         return 130

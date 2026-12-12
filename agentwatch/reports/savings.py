@@ -256,14 +256,86 @@ def _plan_tool_gap(f: B.Finding, members: list[Call], view: SessionView, cfg: di
                         "sans le contrat de l'outil"))
 
 
+# * Remede de chaque sorte de constat G : cadence minimale simulee (cadence serree, reessais), sinon attente bloquante
+#   (sondage lent, attente relancee, sondage alors qu'un outil d'attente existe).
+_CADENCE_KINDS = frozenset({"polling_cadence", "retry_cadence"})
+POLLING_REMEDY_BASIS = ("reprises qu'un remede retire vraiment (detecteur G) : sans apport (ni modification, consigne, "
+                        "compaction ni etat change), hors premier appel de chaque episode et hors retours de l'attente "
+                        "bloquante (changement de phase, delai maximal, fin d'episode) ou appels gardes par la cadence")
+
+
+def _blocking_wait_kept(calls: list[Call], phases: list[str], useful: set[int], episodes: list[tuple[int, int]],
+                        max_wait_s: float) -> set[int]:
+    """Rangs des appels qu'une attente bloquante garde : premier appel de chaque episode, appel qui voit un changement
+    de phase, reprise utile (l'agent relance apres une modification ou une consigne), retour au delai maximal (premier
+    appel au-dela du delai depuis le dernier garde) et dernier appel de l'episode (l'attente rend la main a la fin)."""
+    cap = max(1, int(max_wait_s * 1e9))
+    kept: set[int] = set()
+    for a, b in episodes:
+        kept.add(a)
+        t = calls[a].order_ns
+        for k in range(a + 1, b + 1):
+            change = phases[k] != phases[k - 1] and "unknown" not in (phases[k], phases[k - 1])
+            if change or k == b or k in useful or calls[k].order_ns - t >= cap:
+                kept.add(k)
+                t = calls[k].order_ns
+    return kept
+
+
+def polling_removed(group: dict[str, Any], calls: list[Call], cfg: dict[str, Any] | None,
+                    remedy: str | None = None) -> list[Call]:
+    """Reprises d'un groupe du detecteur G (`analyse`) que le remede retire vraiment ; `calls` : les appels du groupe,
+    dans l'ordre de `call_keys`. `remedy` : "wait" (attente bloquante) ou "cadence" ; None = celui de la sorte du groupe.
+
+    # * Seules les reprises qui ont coute un aller-retour du modele et n'ont rien apporte sont candidates : une reprise
+    #   apres une modification, une consigne ou une compaction, ou qui voit l'etat changer, est gardee par tout remede.
+    # * Sondage : le remede de la sorte decide du reste, compte par episode (un episode des heures plus tard est un
+    #   nouveau sondage, son premier appel reste du). Cadence : appels que la cadence simulee retire. Attente bloquante :
+    #   appels hors retours de l'attente (`_blocking_wait_kept`), au plus les allers-retours qu'elle evite.
+    # ! Retirer toutes les reprises du groupe donnait un gain plus grand que le remede propose par le signalement lui-meme
+    #   (01a08b74 : 11 appels retires, contre 4 gardes sur 12 par l'attente bloquante).
+    """
+    from agentwatch.detectors import repeated_calls as G
+    reps = group.get("repeats") or []
+    if len(calls) != len(reps) + 1:
+        return []
+    useful = {k for k in range(1, len(calls)) if reps[k - 1].get("value") == "useful"}
+    candidates = [k for k in range(1, len(calls)) if reps[k - 1].get("round_trip") and k not in useful]
+    kind = group.get("kind")
+    if remedy is None and kind not in G.POLLING_KINDS:
+        return [calls[k] for k in candidates]          # * reprise sans apport : reutiliser le resultat obtenu
+    cadence = group.get("cadence") or {}
+    rec = cadence.get("recommended")
+    if (remedy == "cadence" or (remedy is None and kind in _CADENCE_KINDS)) and rec:
+        gone = set(rec.get("removed_indices") or ())
+        return [calls[k] for k in candidates if k in gone]
+    bw = cadence.get("blocking_wait")
+    if not bw:
+        return []
+    d = ((cfg or {}).get("detectors") or {}).get("repeated_calls") or {}
+    episodes = G._episodes(calls, float(d.get("episode_gap_s", 1200)))
+    phases = [G.phase_of(calls[0])] + [str(r.get("phase") or "unknown") for r in reps]
+    kept = _blocking_wait_kept(calls, phases, useful, episodes, float(bw.get("max_wait_s") or G.max_cooldown_s(d)))
+    out = [k for k in candidates if k not in kept]
+    return [calls[k] for k in out[:max(0, int(bw.get("avoided_round_trips") or 0))]]
+
+
 def _plan_polling(f: B.Finding, members: list[Call], view: SessionView, cfg: dict[str, Any]) -> Plan:
     from agentwatch.detectors.repeated_calls import analyse
     selected = set(f.calls)
     by_key = _index(view)["by_key"]
-    removed = [by_key[g["call_keys"][i + 1]] for g in analyse(view, cfg)["groups"]
-               if g["call_keys"] and g["call_keys"][0] in selected
-               for i, r in enumerate(g["repeats"]) if r["round_trip"] and g["call_keys"][i + 1] in by_key]
-    return Plan(removed=removed, basis="reprises qui ont coute un aller-retour du modele (detecteur G)")
+    removed: list[Call] = []
+    for g in analyse(view, cfg)["groups"]:
+        if not g["call_keys"] or g["call_keys"][0] not in selected:
+            continue
+        calls = [by_key.get(k) for k in g["call_keys"]]
+        if all(c is not None for c in calls):
+            removed += polling_removed(g, calls, cfg)
+    if not removed:
+        return Plan(basis=POLLING_REMEDY_BASIS,
+                    reason=("aucune reprise retirable : chaque reprise a vu l'etat changer, suit une modification, une "
+                            "consigne ou une compaction, ou reste due avec le remede (debut d'episode, retour de l'attente)"))
+    return Plan(removed=removed, basis=POLLING_REMEDY_BASIS)
 
 
 def _plan_mcp(f: B.Finding, members: list[Call], view: SessionView, cfg: dict[str, Any]) -> Plan:

@@ -13,6 +13,9 @@
 
 from __future__ import annotations
 
+import dataclasses
+import hashlib
+import re
 import time
 from collections import Counter
 from typing import Any, Callable
@@ -21,20 +24,22 @@ from agentwatch import __version__
 from agentwatch.collector.store import EventStore
 from agentwatch.config import config_warnings
 from agentwatch.core import schema as S
-from agentwatch.core.session import load_session, project_matches
+from agentwatch.core.correlate import Call
+from agentwatch.core.session import load_session
 from agentwatch.detectors import run_detectors
 from agentwatch.detectors.base import Finding, cost_tokens, finding_cost_union, observed_cost
-from agentwatch.reports.proposals import mine_patterns, pattern_lines, session_shapes
+from agentwatch.reports.proposals import _shape_label, mine_patterns, pattern_lines, session_shapes, stable_shapes
 from agentwatch.reports.proposals import settings as proposal_settings
 from agentwatch.reports.savings import attach_savings, estimate_union, range_text, sum_estimates, token_range
 from agentwatch.reports.tokens import session_totals
 from agentwatch.detectors.tool_gap import mcp_servers_of, related_servers
 
-TRENDS_VERSION = "1.1"
+TRENDS_VERSION = "1.2"
 RULE_LETTERS = ("A", "B", "C", "D", "E", "F", "G", "H")
 UNKNOWN_PROJECT = "(inconnu)"
 _ERRORS = (S.STATUS_ERROR, S.STATUS_TIMEOUT, S.STATUS_DENIED)
 _CONF_RANK = {"high": 3, "medium": 2, "low": 1}
+_FP_SUFFIX = re.compile(r" \[[0-9a-f]{6}\]$")
 Importer = Callable[[str, str], Any]
 
 
@@ -78,7 +83,10 @@ def pattern_key(f: Finding) -> tuple[str, str]:
         pattern = [str(p) for p in (ev.get("pattern") or [])]
         recipe = f.proposal.get("recipe") if isinstance(f.proposal, dict) else None
         name = recipe.get("name") if isinstance(recipe, dict) else None
-        return "D|" + "\x1f".join(pattern), f"sequence {name or ' -> '.join(pattern)}"
+        # * Libelle tire de la cle : operation et classe de cible de chaque etape (`read *.md -> edit *.md`). Le nom de
+        #   la recette (outils seuls, `Read -> Edit`) donnait le meme libelle a des motifs differents.
+        steps = " -> ".join(_shape_label(p)[0] for p in pattern)
+        return "D|" + "\x1f".join(pattern), f"sequence {steps or name or '?'}"
     if letter == "E":
         family, target = ev.get("family") or "?", ev.get("target") or "?"
         return f"E|{family}|{target}", f"commandes {family} vers {target!r} faites a la main"
@@ -121,58 +129,133 @@ def _false_positive(f: Finding, feedback: dict[str, dict[str, Any]]) -> bool:
     return (feedback.get(f.finding_id) or {}).get("mark") == "false-positive"
 
 
+def _fields(obj: Any) -> dict[str, Any]:
+    """Champs d'un signalement ou d'un appel, sans copie (memes objets) : `_restore` le refait a l'identique."""
+    return {f.name: getattr(obj, f.name) for f in dataclasses.fields(obj)}
+
+
+def _restore(cls: Any, values: dict[str, Any]) -> Any:
+    names = dataclasses.fields(cls)
+    obj = cls(**{f.name: values[f.name] for f in names if f.init and f.name in values})
+    for f in names:
+        if not f.init and f.name in values:
+            setattr(obj, f.name, values[f.name])
+    return obj
+
+
+def _session_part(view: Any, cfg: dict[str, Any], feedback: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Ce que les tendances gardent d'une session : signalements complets, appels qu'ils citent, union des gains des
+    signalements actifs (et les faux positifs qui l'ont fixee), tokens, serveurs MCP. Objets JSON simples quand les
+    signalements le sont : partie gardee par session (reports/derived_cache.py)."""
+    findings = run_detectors(view, cfg)
+    from agentwatch.reports.replacements import attach_replacements
+    attach_replacements(view, findings, cfg)
+    # * Gains estimes tant que la vue est la : par signalement, et union des signalements actifs de la session.
+    attach_savings(view, findings, cfg)
+    active = [f for f in findings if not _false_positive(f, feedback)]
+    savings_union = estimate_union(view, active, cfg)
+    # * Tokens de la session, sous-agents compris, selon la ventilation des tokens (source la plus complete de chaque
+    #   agent) : meme perimetre pour Claude et Codex, et une tranche n'en a jamais plus que la session entiere.
+    session_usage = session_totals(view)
+    # * Seuls les appels cites par un signalement sont relus ensuite (couts des motifs et de l'union) : garder tous
+    #   les appels de toutes les sessions de la fenetre coutait ~2,5 Ko par appel jusqu'a la fin (+80 Mo sur 30 jours).
+    referenced = {key for f in findings for key in f.calls}
+    return {
+        "session_id": view.session_id, "project_dir": view.project_dir, "first_time": view.first_time,
+        "last_time": view.last_time, "last_ns": view.last_ns or 0,
+        "calls": len(view.calls), "errors": sum(1 for x in view.calls if x.status in _ERRORS),
+        "findings": [_fields(f) for f in findings],
+        "cited_calls": [_fields(c) for c in view.calls if c.key in referenced],
+        "mcp_servers": {name: sorted(tools) for name, tools in mcp_servers_of(view.calls).items()},
+        "savings_union": savings_union,
+        "false_positives": sorted(f.finding_id for f in findings if _false_positive(f, feedback)),
+        "tokens": session_usage["all_tokens"] if session_usage else None,
+    }
+
+
+def _false_positive_ids(findings: list[dict[str, Any]], feedback: dict[str, dict[str, Any]]) -> list[str]:
+    return sorted(str(d.get("finding_id")) for d in findings
+                  if (feedback.get(d.get("finding_id")) or {}).get("mark") == "false-positive")
+
+
+def _part_ok(part: Any, feedback: dict[str, dict[str, Any]]) -> bool:
+    """Partie relue utilisable : complete, et union des gains calculee avec les memes faux positifs qu'aujourd'hui."""
+    keys = ("session_id", "project_dir", "first_time", "last_time", "last_ns", "calls", "errors", "findings",
+            "cited_calls", "mcp_servers", "savings_union", "false_positives", "tokens")
+    if not isinstance(part, dict) or any(k not in part for k in keys):
+        return False
+    findings, calls = part["findings"], part["cited_calls"]
+    if not isinstance(findings, list) or not isinstance(calls, list) or not isinstance(part["mcp_servers"], dict):
+        return False
+    need_f = {f.name for f in dataclasses.fields(Finding) if f.init and f.default is dataclasses.MISSING
+              and f.default_factory is dataclasses.MISSING}
+    need_c = {f.name for f in dataclasses.fields(Call) if f.init and f.default is dataclasses.MISSING
+              and f.default_factory is dataclasses.MISSING}
+    if not all(isinstance(d, dict) and need_f <= d.keys() for d in findings):
+        return False
+    if not all(isinstance(d, dict) and need_c <= d.keys() for d in calls):
+        return False
+    return _false_positive_ids(findings, feedback) == part["false_positives"]
+
+
+def _internal_failure(estimate: Any) -> bool:
+    """Gain rendu vide par un echec interne (savings._empty : MemoryError...) ?"""
+    return isinstance(estimate, dict) and str(estimate.get("method") or "").startswith("non chiffrable : erreur interne")
+
+
+def _stable_part(name: str, part: Any) -> bool:
+    """Partie a garder sous `<home>/index/derived` : sans echec interne (formes en erreur, gain d'un signalement ou de
+    leur union non chiffre par erreur interne). Un echec peut-etre passager est recalcule a l'appel suivant."""
+    if name != "trends":
+        return stable_shapes(name, part)
+    if not isinstance(part, dict) or _internal_failure(part.get("savings_union")):
+        return False
+    return not any(isinstance(f, dict) and _internal_failure(f.get("savings")) for f in part.get("findings") or ())
+
+
+def _row(client: str, skey: str, part: dict[str, Any], shapes: dict[str, Any], case_insensitive: bool) -> dict[str, Any]:
+    findings = [_restore(Finding, d) for d in part["findings"]]
+    return {
+        "client": client, "session_key": skey, "session_id": part["session_id"] or skey,
+        "project_dir": part["project_dir"], "project_key": _project_key(part["project_dir"], case_insensitive),
+        "first_time": part["first_time"], "last_time": part["last_time"], "last_ns": part["last_ns"],
+        "calls": part["calls"], "errors": part["errors"],
+        # * Cle de motif calculee UNE fois par signalement : l'agregation, les groupes et le tableau par session la relisent.
+        "findings": findings, "pattern_keys": [pattern_key(f) for f in findings], "shapes": shapes,
+        "mcp_servers": {name: set(tools) for name, tools in part["mcp_servers"].items()},
+        "call_index": {d["key"]: _restore(Call, d) for d in part["cited_calls"]},
+        "savings_union": part["savings_union"], "tokens": part["tokens"],
+    }
+
+
 def _collect_sessions(store: EventStore, cfg: dict[str, Any], client: str | None, project: str | None,
                       since_ns: int | None, importer: Importer | None,
-                      feedback: dict[str, dict[str, Any]] | None = None) -> tuple[list[dict[str, Any]], dict[str, int]]:
+                      feedback: dict[str, dict[str, Any]] | None = None,
+                      cache: bool = True) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Ligne de chaque session retenue. Fenetre sur le DERNIER evenement : une session longue encore active reste
+    visible. Parties gardees par session (reports/derived_cache.py) : une session inchangee n'est pas rechargee, sauf
+    avec `importer` (import d'usage des transcripts des sessions retenues, puis relecture)."""
+    from agentwatch.reports import derived_cache as DC
     case_insensitive = bool(cfg.get("case_insensitive_paths", False))
-    rows: list[dict[str, Any]] = []
+    fb = feedback or {}
     skipped = {"client_filter": 0, "empty": 0, "out_of_window": 0, "project_filter": 0}
-    from agentwatch.collector import session_index as SI
-    # * Fenetre : les sessions dont le dernier evenement est surement trop ancien ne sont pas ouvertes.
-    summaries = SI.store_summaries(store.home_s) if since_ns is not None else {}
-    for c, skey, _ in store.iter_sessions():
-        if client and c != client:
-            skipped["client_filter"] += 1
-            continue
-        if SI.outside_window(summaries, c, skey, since_ns):
-            skipped["out_of_window"] += 1
-            continue
-        view = load_session(store, c, skey, cfg)
-        if not view.calls and not view.markers:
-            skipped["empty"] += 1
-            continue
-        # * Fenetre sur le DERNIER evenement : une session longue encore active reste visible.
-        if since_ns is not None and (view.last_ns or 0) < since_ns:
-            skipped["out_of_window"] += 1
-            continue
-        if not project_matches(project, view.project_dir):
-            skipped["project_filter"] += 1
-            continue
+
+    def build(view: Any, parts: tuple[str, ...], c: str, skey: str) -> dict[str, Any]:
         if importer is not None:
             # * Import d'usage (transcripts) seulement pour les sessions retenues, puis relecture.
             importer(c, skey)
             view = load_session(store, c, skey, cfg)
-        findings = run_detectors(view, cfg)
-        from agentwatch.reports.replacements import attach_replacements
-        attach_replacements(view, findings, cfg)
-        # * Gains estimes tant que la vue est la : par signalement, et union des signalements actifs de la session.
-        attach_savings(view, findings, cfg)
-        savings_union = estimate_union(view, [f for f in findings if not _false_positive(f, feedback or {})], cfg)
-        # * Tokens de la session, sous-agents compris, selon la ventilation des tokens (source la plus complete de chaque
-        #   agent) : meme perimetre pour Claude et Codex, et une tranche n'en a jamais plus que la session entiere.
-        session_usage = session_totals(view)
-        # * Cle de motif calculee UNE fois par signalement : l'agregation, les groupes et le tableau par session la relisent.
-        keys = [pattern_key(f) for f in findings]
-        rows.append({
-            "client": c, "session_key": skey, "session_id": view.session_id or skey,
-            "project_dir": view.project_dir, "project_key": _project_key(view.project_dir, case_insensitive),
-            "first_time": view.first_time, "last_time": view.last_time, "last_ns": view.last_ns or 0,
-            "calls": len(view.calls), "errors": sum(1 for x in view.calls if x.status in _ERRORS),
-            "findings": findings, "pattern_keys": keys, "shapes": session_shapes(view, cfg),
-            "mcp_servers": mcp_servers_of(view.calls),
-            "call_index": {c.key: c for c in view.calls}, "savings_union": savings_union,
-            "tokens": session_usage["all_tokens"] if session_usage else None,
-        })
+        out: dict[str, Any] = {}
+        if "trends" in parts:
+            out["trends"] = _session_part(view, cfg, fb)
+        if "shapes" in parts:
+            out["shapes"] = session_shapes(view, cfg)
+        return out
+
+    rows = [_row(c, skey, values["trends"], values["shapes"], case_insensitive) for c, skey, _base, values in
+            DC.collect(store, cfg, ("trends", "shapes"), build, client=client, project=project, since_ns=since_ns,
+                       skipped=skipped, accept=lambda name, part: name != "trends" or _part_ok(part, fb),
+                       keep=_stable_part, cache=cache and importer is None)]
     rows.sort(key=lambda r: r["last_ns"], reverse=True)
     return rows, skipped
 
@@ -207,6 +290,22 @@ def _aggregate_patterns(rows: list[dict[str, Any]], feedback: dict[str, dict[str
             sess["active"] = True
             p["active_findings"].append((row["client"], row["session_key"], f))
     return patterns
+
+
+def _fingerprint(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:6]
+
+
+def _distinct_labels(patterns: dict[str, dict[str, Any]]) -> dict[str, str]:
+    """Deux motifs differents (cles distinctes) au meme libelle : empreinte courte de la cle ajoutee a chacun, pour
+    qu'aucun tableau ne montre deux lignes qu'on ne peut pas distinguer. Rend {cle: suffixe ajoute}."""
+    count = Counter(p["label"] for p in patterns.values())
+    added: dict[str, str] = {}
+    for key, p in patterns.items():
+        if count[p["label"]] > 1:
+            added[key] = f" [{_fingerprint(key)}]"
+            p["label"] += added[key]
+    return added
 
 
 def _confidence_max(p: dict[str, Any]) -> str | None:
@@ -336,6 +435,7 @@ def build_trends(store: EventStore, cfg: dict[str, Any], feedback: dict[str, dic
     since_ns = now_ns - int(days) * 86_400 * 1_000_000_000 if days > 0 else None
     rows, skipped = _collect_sessions(store, cfg, client, project, since_ns, importer, feedback)
     patterns = _aggregate_patterns(rows, feedback)
+    suffixes = _distinct_labels(patterns)
     servers: dict[str, set[str]] = {}
     for r in rows:
         for name, tools in r["mcp_servers"].items():
@@ -366,7 +466,7 @@ def build_trends(store: EventStore, cfg: dict[str, Any], feedback: dict[str, dic
             by_rule[letter] = by_rule.get(letter, 0) + 1
             by_rule_total[letter] = by_rule_total.get(letter, 0) + 1
             if key in recurring_keys and not (f.feedback and f.feedback.get("mark") == "false-positive"):
-                shared[key] = label
+                shared[key] = label + suffixes.get(key, "")
         by_session.append({
             "session_id": r["session_id"], "session_key": r["session_key"], "client": r["client"],
             "project_dir": r["project_dir"], "first_time": r["first_time"], "last_time": r["last_time"],
@@ -429,9 +529,77 @@ def _day(t: str | None) -> str:
     return (t or "?")[:10]
 
 
+def _middle(s: str, limit: int) -> str:
+    """Texte coupe au milieu : le debut et la fin restent."""
+    if len(s) <= limit:
+        return s
+    tail = max(1, (limit - 3) // 3)
+    return s[: max(1, limit - 3 - tail)] + "..." + s[-tail:]
+
+
 def _cell(text: Any, limit: int = 90) -> str:
+    """Cellule coupee a `limit` caracteres ; l'empreinte finale d'un libelle (` [a1b2c3]`) reste toujours visible."""
     s = str(text).replace("|", "\\|").replace("\n", " ")
-    return s if len(s) <= limit else s[:limit] + "..."
+    if len(s) <= limit:
+        return s
+    fp = _FP_SUFFIX.search(s)
+    if fp is None:
+        return s[:limit] + "..."
+    return s[: max(1, limit - len(fp.group(0)))] + "..." + fp.group(0)
+
+
+def _label_cells(rows: list[dict[str, Any]], limit: int = 90) -> list[str]:
+    """Libelles des lignes d'un tableau de motifs ; deux motifs differents que la coupe rendrait identiques recoivent
+    l'empreinte courte de leur cle."""
+    cells = [_cell(r["label"], limit) for r in rows]
+    keys: dict[str, set[str]] = {}
+    for r, c in zip(rows, cells):
+        keys.setdefault(c, set()).add(r["pattern_key"])
+    return [c if len(keys[c]) == 1 or _FP_SUFFIX.search(c)
+            else _cell(f"{r['label']} [{_fingerprint(r['pattern_key'])}]", limit) for r, c in zip(rows, cells)]
+
+
+def _short_path(path: str, limit: int, partial: bool = False) -> str:
+    """Chemin raccourci au milieu, par dossiers entiers : les premiers dossiers (au plus un tiers de la place) et les
+    derniers, qui distinguent deux projets voisins (`C:\\Users\\nicol\\AppData\\...\\scratch-2026-12-02-efd48e`).
+    `partial` : la place qui reste prend aussi la fin du dossier coupe (`...4b6c9f2f\\workspace`)."""
+    if len(path) <= limit:
+        return path
+    sep = "\\" if path.count("\\") > path.count("/") else "/"
+    parts = path.split(sep)
+    head = parts[0]
+    i = 1
+    while i < len(parts) - 1 and len(head) + 1 + len(parts[i]) <= limit // 3:
+        head += sep + parts[i]
+        i += 1
+    room = limit - len(head) - len(sep) * 2 - 3
+    tail: list[str] = []
+    for part in reversed(parts[i:]):
+        if len(sep.join([part, *tail])) > room:
+            break
+        tail.insert(0, part)
+    if not tail:
+        return _middle(path, limit)
+    kept = sep.join(tail)
+    cut = parts[i:len(parts) - len(tail)]
+    spare = room - len(kept)
+    if partial and cut and spare >= 4:
+        return f"{head}{sep}...{cut[-1][-spare:]}{sep}{kept}"
+    return f"{head}{sep}...{sep}{kept}"
+
+
+def _path_cells(paths: Any, limit: int) -> dict[str, str]:
+    """{chemin: cellule} : chemin raccourci au milieu ; deux chemins differents qui donneraient la meme cellule prennent
+    aussi la fin du dossier coupe, puis, s'ils se confondent encore, une empreinte courte du chemin."""
+    full = sorted({str(p) for p in paths})
+    cells = {p: _short_path(p.replace("\n", " "), limit) for p in full}
+    for step in (1, 2):
+        count = Counter(cells.values())
+        for p in full:
+            if count[cells[p]] > 1:
+                cells[p] = (_short_path(p.replace("\n", " "), limit, partial=True) if step == 1
+                            else f"{cells[p]} [{_fingerprint(p)}]")
+    return {p: c.replace("|", "\\|") for p, c in cells.items()}
 
 
 def _conf_cell(row: dict[str, Any]) -> str:
@@ -461,8 +629,8 @@ def _pattern_table(rows: list[dict[str, Any]], with_projects: bool = True) -> li
               "Confiance max | Retours |")
     sep = "|---|---|---|---|" + ("---|" if with_projects else "") + "---|---|---|---|---|---|---|---|"
     out = [head, sep]
-    for i, r in enumerate(rows, 1):
-        out.append(f"| {i} | {_cell(r['label'])} | `{r['rule_id']}` | {r['sessions']} |" + (f" {r['projects']} |" if with_projects else "")
+    for i, (r, label) in enumerate(zip(rows, _label_cells(rows)), 1):
+        out.append(f"| {i} | {label} | `{r['rule_id']}` | {r['sessions']} |" + (f" {r['projects']} |" if with_projects else "")
                    + f" {', '.join(r['clients'])} | {r['occurrences']} | {r['calls']} | {_n(r['tokens_sum'])} | "
                    f"{_savings_cell(r.get('savings'))} | {_n(r['output_bytes_sum'])} | "
                    f"{_conf_cell(r)} | {_feedback_cell(r['feedback'])} |")
@@ -562,9 +730,10 @@ def render_trends_markdown(report: dict[str, Any]) -> str:
     lines += ["## Par projet", "",
               "| Projet | Sessions | Clients | Appels | Erreurs | Tokens mesures | Signalements (" + "/".join(RULE_LETTERS) + ") | Motifs recurrents dans le projet | Derniere activite |",
               "|---|---|---|---|---|---|---|---|---|"]
+    project_cells = _path_cells((g["project"] for g in report["by_project"]), 70)
     for g in report["by_project"]:
         br = g["findings_by_rule"]
-        lines.append(f"| `{_cell(g['project'], 70)}` | {g['sessions']} | {', '.join(g['clients'])} | {g['calls']} | {g['errors']} | {_n(g['tokens'])} | "
+        lines.append(f"| `{project_cells[str(g['project'])]}` | {g['sessions']} | {', '.join(g['clients'])} | {g['calls']} | {g['errors']} | {_n(g['tokens'])} | "
                      f"{g['findings']} ({'/'.join(str(br.get(k, 0)) for k in RULE_LETTERS)}) | {len(g['recurring'])} | {_day(g['last_time'])} |")
     lines.append("")
     for g in report["by_project"]:
@@ -594,11 +763,12 @@ def render_trends_markdown(report: dict[str, Any]) -> str:
     lines += ["## Par session", "",
               "| Debut | Client | Projet | Session | Appels | Erreurs | Tokens | " + " | ".join(RULE_LETTERS) + " | Motifs recurrents |",
               "|" + "---|" * (8 + len(RULE_LETTERS))]
+    session_cells = _path_cells((s["project_dir"] or UNKNOWN_PROJECT for s in report["by_session"]), 50)
     for s in report["by_session"]:
         br = s["findings_by_rule"]
         labels = " ; ".join(_cell(x, 50) for x in s["recurring_labels"])
         shared = f"{s['recurring_patterns']}" + (f" ({labels})" if labels else "")
-        lines.append(f"| {_day(s['first_time'])} | {s['client']} | `{_cell(s['project_dir'] or UNKNOWN_PROJECT, 50)}` | `{s['session_id'][:12]}` | "
+        lines.append(f"| {_day(s['first_time'])} | {s['client']} | `{session_cells[str(s['project_dir'] or UNKNOWN_PROJECT)]}` | `{s['session_id'][:12]}` | "
                      f"{s['calls']} | {s['errors']} | {_n(s['tokens'])} | " + " | ".join(str(br.get(k, 0)) for k in RULE_LETTERS) + f" | {shared} |")
     lines += ["", "La colonne 'Motifs recurrents' compte les motifs de cette session qui reviennent ailleurs dans la fenetre ; "
               "le detail de chaque session : `agentwatch report --session <id>`.", ""]

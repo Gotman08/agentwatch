@@ -9,10 +9,17 @@ information en un appel structure, avec moins de tokens et plus de contexte pour
 MCP du calculateur).
 
 Confiance :
-- high : un serveur MCP lie a la cible a ete observe dans la session (il etait disponible et
-  n'a pas servi pour ces commandes) ;
-- medium : au moins `strong_calls` (6) commandes, ou des echecs dans la serie ;
+- high : un serveur MCP dont le nom cite la cible (hote, service) a ete observe dans la session (il
+  etait disponible et n'a pas servi pour ces commandes) ;
+- medium : un serveur MCP rattache a la famille par un mot seulement (nom du serveur ou de ses outils),
+  ou au moins `strong_calls` (6) commandes, ou des echecs dans la serie ;
 - low : sinon.
+
+# ! v1.2, constate le 2026-12-11 : `claude-code-remote` (un seul outil, send_message vers une autre session
+#   Claude) etait le « serveur MCP apparente » de 14 commandes `ssh pi4`, en confiance haute, par le seul mot
+#   `remote` de son nom. Les mots generiques (remote, login, upload, download) ne rattachent plus un serveur que
+#   par un outil observe avec un parametre d'hote ou de commande ; un rattachement par un mot ne donne au plus
+#   qu'une confiance moyenne.
 Rien n'est construit ici : le signalement nomme l'outil manquant ou inutilise et compte ce
 qu'il remplacerait.
 """
@@ -28,7 +35,7 @@ from agentwatch.core.correlate import Call, SessionView
 from agentwatch.detectors import base as B
 
 RULE_ID = "E.tool_gap"
-RULE_VERSION = "1.1"
+RULE_VERSION = "1.2"
 _FAILED = {S.STATUS_ERROR, S.STATUS_TIMEOUT, S.STATUS_DENIED}
 _WRAPPERS = {"sudo", "doas", "time", "rtk", "env", "nohup", "cd"}
 FAMILIES: dict[str, set[str]] = {
@@ -41,13 +48,18 @@ FAMILIES: dict[str, set[str]] = {
 }
 # * Mots qui, dans le nom d'un serveur MCP ou de ses outils, rattachent ce serveur a une famille.
 FAMILY_KEYWORDS: dict[str, tuple[str, ...]] = {
-    "ssh": ("ssh", "remote", "login", "upload", "download", "cluster"),
+    "ssh": ("ssh", "cluster"),
     "slurm": ("slurm", "job", "sbatch", "squeue", "cluster"),
     "http": ("fetch", "http", "web", "api"),
     "github": ("github", "pull", "issue", "repo"),
     "cloud": ("aws", "azure", "gcloud", "kube", "kubectl", "kubernetes", "k8s", "cloud"),
     "container": ("docker", "container", "compose"),
 }
+# * Mots trop generiques pour rattacher un serveur par son nom (`claude-code-remote`, `drive-upload`) : ils ne comptent
+#   que dans le nom d'un outil observe avec un parametre d'hote ou de commande.
+GENERIC_KEYWORDS: dict[str, tuple[str, ...]] = {"ssh": ("remote", "login", "upload", "download")}
+_HOST_OR_COMMAND_RE = re.compile(r"(?i)^(?:host|hostname|host_name|remote_host|target_host|ssh_host|command|cmd|commands)$")
+MATCH_TARGET, MATCH_KEYWORD = "target", "keyword"
 _URL_HOST_RE = re.compile(r"https?://([^/\s'\"]+)")
 _SSH_VALUE_OPTS = {"-p", "-i", "-o", "-l", "-J", "-F", "-e", "-P"}
 _TOKEN_RE = re.compile(r'"[^"]*"|\'[^\']*\'|\S+')
@@ -142,22 +154,30 @@ def _target_matches(target: str, server: str) -> bool:
     return bool(mine & (name_words(server, strip_digits=True) - _GENERIC_WORDS))
 
 
-def related_servers(family: str, target: str, servers: dict[str, set[str]]) -> list[dict[str, str]]:
-    """Serveurs MCP dont le nom cite la cible, ou dont le nom / les outils portent un mot de la famille (mots entiers)."""
+def related_servers(family: str, target: str, servers: dict[str, set[str]],
+                    host_tools: set[str] | None = None) -> list[dict[str, str]]:
+    """Serveurs MCP dont le nom cite la cible (`match` = target), ou dont le nom / les outils portent un mot de la famille
+    (mots entiers, `match` = keyword). Un mot generique (GENERIC_KEYWORDS) ne compte que dans le nom d'un outil de
+    `host_tools` ("serveur/outil" observes avec un parametre d'hote ou de commande)."""
     out: list[dict[str, str]] = []
     keywords = FAMILY_KEYWORDS.get(family, ())
+    generic = GENERIC_KEYWORDS.get(family, ())
     for server, tools in servers.items():
         words = name_words(server)
         if target and target != family and _target_matches(target, server):
-            out.append({"server": server, "basis": f"nom du serveur lie a la cible {target!r}"})
+            out.append({"server": server, "basis": f"nom du serveur lie a la cible {target!r}", "match": MATCH_TARGET})
             continue
         hit = next((k for k in keywords if k in words), None)
-        if hit is None:
-            hit = next((k for k in keywords for t in sorted(tools) if k in name_words(t)), None)
-            if hit is not None:
-                out.append({"server": server, "basis": f"outil(s) du serveur portant le mot {hit!r} (famille {family})"})
-        else:
-            out.append({"server": server, "basis": f"nom du serveur portant le mot {hit!r} (famille {family})"})
+        if hit is not None:
+            out.append({"server": server, "basis": f"nom du serveur portant le mot {hit!r} (famille {family})",
+                        "match": MATCH_KEYWORD})
+            continue
+        hit = next((k for k in keywords for t in sorted(tools) if k in name_words(t)), None)
+        if hit is None and generic and host_tools:
+            hit = next((k for k in generic for t in sorted(tools) if f"{server}/{t}" in host_tools and k in name_words(t)), None)
+        if hit is not None:
+            out.append({"server": server, "basis": f"outil(s) du serveur portant le mot {hit!r} (famille {family})",
+                        "match": MATCH_KEYWORD})
     return out
 
 
@@ -169,11 +189,24 @@ def mcp_servers_of(calls: list[Call]) -> dict[str, set[str]]:
     return servers
 
 
+def mcp_host_tools(calls: list[Call]) -> set[str]:
+    """Outils MCP ("serveur/outil") observes avec un parametre d'hote ou de commande (en clair ou en empreinte)."""
+    out: set[str] = set()
+    for c in calls:
+        if c.category != S.CAT_MCP or not c.mcp_server:
+            continue
+        fps = c.params.get("_fp") if isinstance(c.params.get("_fp"), dict) else {}
+        if any(_HOST_OR_COMMAND_RE.match(str(k)) for k in (*c.params, *fps)):
+            out.add(f"{c.mcp_server}/{c.mcp_tool or ''}")
+    return out
+
+
 def detect(view: SessionView, cfg: dict[str, Any]) -> list[B.Finding]:
     d = cfg.get("detectors", {}).get("tool_gap", {})
     min_calls = int(d.get("min_calls", 3))
     strong_calls = int(d.get("strong_calls", 6))
     servers = mcp_servers_of(view.calls)
+    host_tools = mcp_host_tools(view.calls)
     clusters: dict[str, dict[str, Any]] = {}
     for c in view.calls:
         if c.category != S.CAT_SHELL:
@@ -196,12 +229,18 @@ def detect(view: SessionView, cfg: dict[str, Any]) -> list[B.Finding]:
         if n < min_calls:
             continue
         family, target = cl["family"], cl["target"]
-        related = related_servers(family, target, servers)
+        related = related_servers(family, target, servers, host_tools)
         failures = sum(1 for c in members if c.status in _FAILED)
-        if related:
+        by_target = [r["server"] for r in related if r["match"] == MATCH_TARGET]
+        if by_target:
             conf = B.CONFIDENCE_HIGH
-            why = (f"un serveur MCP lie ({', '.join(r['server'] for r in related)}) a ete utilise dans cette session, "
+            why = (f"un serveur MCP dont le nom cite la cible ({', '.join(by_target)}) a ete utilise dans cette session, "
                    f"mais pas pour ces {n} commandes")
+        elif related:
+            # * Un mot de famille dans un nom ne dit rien de la capacite du serveur (hote vise, commandes acceptees).
+            conf = B.CONFIDENCE_MEDIUM
+            why = (f"serveur MCP rattache a la famille {family} par un mot de son nom ou de ses outils seulement "
+                   f"({', '.join(r['server'] for r in related)}) : capacite sur {target!r} non etablie")
         elif n >= strong_calls or failures:
             conf = B.CONFIDENCE_MEDIUM
             why = f"{n} commandes vers la meme cible" + (f", dont {failures} en echec" if failures else "") + " ; aucun serveur MCP lie observe dans la session"

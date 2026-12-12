@@ -38,7 +38,10 @@ def parse_when(text: str) -> int:
 
 def day_bounds(day: str) -> tuple[int, int]:
     """[debut, fin[ d'un jour local."""
-    d = datetime.fromisoformat(day.strip()[:10])
+    try:
+        d = datetime.fromisoformat(day.strip()[:10])
+    except ValueError:
+        raise ValueError(f"jour illisible : {day!r} (attendu : AAAA-MM-JJ, jour local)") from None
     return parse_when(d.strftime("%Y-%m-%d")), parse_when((d + timedelta(days=1)).strftime("%Y-%m-%d"))
 
 
@@ -67,7 +70,10 @@ def _sliced_usage(view: SessionView, since: int | None, until: int | None) -> tu
     remplaces par la somme des releves PAR REPONSE de la tranche quand la source en fournit ; sinon exclus (ils ne se
     decoupent pas). Une tranche qui couvre toute la session garde tous les marqueurs tels quels."""
     whole = ((since is None or (view.first_ns is not None and since <= view.first_ns))
-             and (until is None or (view.last_ns is not None and until > view.last_ns)))
+             and (until is None or (view.last_ns is not None and until > view.last_ns))
+             # * reglages appliques apres coup : hors des bornes de la vue, mais un marqueur hors tranche reste dehors
+             and all(_inside(m.ns, since, until) for m in view.markers
+                     if m.timed and m.ns and not S.dates_activity(m.phase, m.meta)))
     if whole:
         return list(view.markers), [], []
     with_responses = {str(m.meta["usage"].get("source")) for m in view.markers
@@ -139,7 +145,8 @@ def slice_view(view: SessionView, since: int | None, until: int | None) -> Sessi
     calls = [c for c in view.calls if _overlaps(c, since, until)]
     kept, totals, notes = _sliced_usage(view, since, until)
     markers = sorted(kept + totals, key=lambda m: m.ns)
-    stamps = [c.order_ns for c in calls if c.order_ns] + [m.ns for m in markers if m.ns and m.timed and m.time is not None]
+    stamps = [c.order_ns for c in calls if c.order_ns] + [m.ns for m in markers if m.ns and m.timed and m.time is not None
+                                                          and S.dates_activity(m.phase, m.meta)]
     first, last = (min(stamps), max(stamps)) if stamps else (None, None)
     by_ns = {c.order_ns: (c.start_time or c.end_time) for c in calls}
     by_ns.update({m.ns: m.time for m in markers if m.time})
@@ -152,7 +159,11 @@ def slice_view(view: SessionView, since: int | None, until: int | None) -> Sessi
     prev_lo, prev_hi = view.window or (None, None)        # * tranche d'une tranche : intersection des deux
     window = (max((x for x in (since, prev_lo) if x is not None), default=None),
               min((x for x in (until, prev_hi) if x is not None), default=None))
+    # * Evenements de la tranche : ceux de ses appels et de ses marqueurs (les totaux recalcules ne sont pas des
+    #   evenements). Les autres compteurs de correlation restent ceux de la session.
+    counts = {**view.counts, "events": sum(len(c.event_ids) for c in calls) + len(kept)}
     out = replace(view, calls=calls, markers=markers, cache={}, warnings=[*view.warnings, note, *notes], window=window,
+                  counts=counts,
                   first_ns=first, last_ns=last, first_time=first_time,
                   last_time=by_ns.get(last) if last else None,
                   turns=main_turns or len({c.turn_id for c in calls if c.turn_id and not c.agent_id}),
