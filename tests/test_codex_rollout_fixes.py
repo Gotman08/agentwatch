@@ -285,6 +285,14 @@ class ExecFailureTests(_Home):
         ends = {e["call_id"]: e for e in self._events() if e.get("phase") in (S.PHASE_END, S.PHASE_FAILURE)}
         ev = ends["call_off"]["evidence"]
         self.assertEqual((ev["status_basis"], ev["exec_outcome"], ev["exec_actions"]), ("exec_output", "code_mode_disabled", 0))
+        # * Preuves portees jusqu'a l'appel (rapport, export JSON) : la cause se lit sans analyser le texte d'erreur.
+        got = {cid: tuple(calls[cid].evidence.get(k) for k in ("status_basis", "exec_outcome", "exec_actions"))
+               for cid in ("call_off", "call_fail", "call_abort")}
+        self.assertEqual(got, {"call_off": ("exec_output", "code_mode_disabled", 0),
+                               "call_fail": ("exec_output", "script_failed", 0),
+                               "call_abort": ("exec_output", "aborted", 0)})
+        self.assertEqual(calls["call_off"].evidence.get("exec_script_chars"), ev["exec_script_chars"])
+        self.assertIsInstance(ev["exec_script_chars"], int)
         # * l'exec en echec recoit sa part de tokens, comme un appel de haut niveau
         u = calls["call_off"].usage or {}
         self.assertEqual(u.get("source"), "codex:rollout")

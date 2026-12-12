@@ -899,7 +899,9 @@ def _apply_tool_event(ev: dict[str, Any], phase: str, ns: int, agent: str, epoch
                   "rollout_item", "item_status", "web_action", "extension_action", "result_tools", "image_chars",
                   "collab_receivers", "collab_sender", "collab_status",
                   "delivered_chars", "original_token_count", "image_parts", "text_chars",
-                  "error_trailer_lines_removed", "error_cause"):
+                  "error_trailer_lines_removed", "error_cause",
+                  # * exec Codex en echec sans action en echec (`rollouts._exec_failure_call`, docs/events.md)
+                  "exec_outcome", "exec_actions", "exec_script_chars"):
             if k in (ev.get("evidence") or {}):
                 call.evidence[k] = ev["evidence"][k]
         if src:
