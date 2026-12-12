@@ -193,15 +193,17 @@ def _exit_code_basis(c: Any) -> str:
 
 
 MAX_SOURCE_LOOKUPS = 200          # * garde-fou : nombre de relectures de source par rapport
+SOURCE_HEAD_CHARS = 2000          # * debut de sortie relu pour y chercher la cause d'une erreur
 
 
 def _recover_from_source(cfg: dict[str, Any] | None, unclassified: list[Any]) -> dict[str, dict[str, Any]]:
     """Cause d'une erreur retrouvee dans la source, pour les seuls appels qu'aucune forme connue ne classe.
 
     Le resume conserve la FIN de la sortie (`max_error_chars`) : quand l'echec s'affiche au DEBUT d'une longue
-    sortie (une commande qui echoue, puis d'autres qui reussissent), sa cause n'y est plus. La ligne du rollout
-    qui a produit l'appel est deja referencee (`evidence.source_end`) : on y relit un debut de sortie borne,
-    secrets masques, et on ne classe que si une forme connue s'y trouve. Rien n'est force, rien n'est reecrit.
+    sortie (une commande qui echoue, puis d'autres qui reussissent), sa cause n'y est plus. La ligne de la source
+    qui a produit l'appel est deja referencee (`evidence.source_end`) : rollout Codex ou transcript Claude Code, relu
+    par le lecteur du client (`intent.read_source_of`). On y relit un debut de sortie borne, secrets masques, et on ne
+    classe que si une forme connue s'y trouve. Rien n'est force, rien n'est reecrit.
 
     # ! Lecture seule et tolerante : dossier introuvable, fichier deplace, offset perime -> l'appel reste non classe.
     """
@@ -211,14 +213,14 @@ def _recover_from_source(cfg: dict[str, Any] | None, unclassified: list[Any]) ->
     key = R.source_key(cfg)                            # * None si aucune cle n'existe deja : on ne relit pas
     if key is None:
         return {}
-    from agentwatch.core.intent import source_read_order
-    cache: dict[str, str | None] = {}
+    from agentwatch.core.intent import read_source_of, source_read_order
+    cache: dict[str, Any] = {}
     found: dict[int, dict[str, Any]] = {}
     picked = unclassified[:MAX_SOURCE_LOOKUPS]         # * choisis dans l'ordre des appels...
     # * ... mais relus dans l'ordre du fichier : un rollout compresse n'est decompresse qu'une fois (voir source_read_order).
     for i in sorted(range(len(picked)), key=lambda i: source_read_order(picked[i].evidence.get("source_end"))):
         src = picked[i].evidence.get("source_end")
-        head, _complete = R.read_call_source(cfg, src, key, cache)
+        head, _complete = read_source_of(picked[i], cfg, key, cache, SOURCE_HEAD_CHARS)
         if not head:
             continue
         k = N.classify_error(head)

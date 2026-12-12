@@ -267,8 +267,19 @@ class McpReadVerbTests(unittest.TestCase):
                      "read_remote_file", "job_output"):
             self.assertTrue(I.mcp_is_read(self._call(tool)), tool)
         self.assertTrue(I.mcp_is_read(self._call("mcp_update_check", hint=True)), "readOnlyHint true : le nom suffit")
-        self.assertFalse(I.mcp_is_read(self._call("mcp_update_check")), "sans indication, update precede check : action")
         self.assertFalse(I.mcp_is_read(self._call("js", hint=True)), "readOnlyHint true seul ne fait pas une lecture (REPL)")
+
+    def test_update_check_and_status_nouns_are_reads_without_hint(self) -> None:
+        # * Constate le 2026-12-12 : romeo `mcp_update_check` (readOnlyHint true sur ses 79 fins Codex) et
+        #   `mcp_update_status` devenaient des actions dans les sessions Claude Code, qui ne portent aucun readOnlyHint.
+        for tool in ("mcp_update_check", "mcp_update_status", "update_check", "romeo.mcp_update_check"):
+            self.assertTrue(I.mcp_is_read(self._call(tool)), tool)
+            self.assertEqual(I.derive(self._call(tool)).op, I.OP_MCP_READ, tool)
+        # * Les actions restent des actions : verbe qui modifie suivi d'un objet, ou readOnlyHint false.
+        for tool in ("sites.deploy_private_site_version", "sites.save_site_version", "update_status", "update_job_status",
+                     "update_check_run", "set_update_status"):
+            self.assertFalse(I.mcp_is_read(self._call(tool)), tool)
+        self.assertFalse(I.mcp_is_read(self._call("mcp_update_check", hint=False)), "readOnlyHint false : jamais une lecture")
 
     def test_repeated_deploy_is_not_a_repeated_read(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

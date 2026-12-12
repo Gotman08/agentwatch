@@ -305,6 +305,18 @@ def _iso_ns(text: Any) -> int | None:
     return int(dt.timestamp() * 1_000_000) * 1000
 
 
+def _time_text(ev: dict[str, Any], ns: int) -> str | None:
+    """Heure ISO d'un evenement, recalculee en entiers depuis `received_time_ns` (`ns`, 0 s'il n'est pas un entier) ;
+    le texte stocke seulement sans heure en nanosecondes.
+
+    # ! Constate le 2026-12-12 : la milliseconde n'etait corrigee que pour les evenements importes de nouveau. Un store
+    #   ecrit avant gardait des textes d'une milliseconde en avance une fois sur deux (ns / 1e9 en flottant : 696 des
+    #   1 436 evenements Codex d'un store migre), et un store mele montrait les deux. Rien n'est reecrit : ni les
+    #   evenements stockes, ni leurs identifiants, ni l'ordre (deja pris sur les nanosecondes).
+    """
+    return S.iso_ns(ns) if ns > 0 else ev.get("received_time")
+
+
 def _real_time(ev: dict[str, Any], origin: str) -> bool:
     """L'horodatage de reception est-il celui de l'activite ? Oui pour les hooks et les imports qui datent chaque ligne
     (rollout Codex, transcript Claude) ; non pour un import qui date du moment de l'import."""
@@ -356,6 +368,8 @@ def build_session(events: list[dict[str, Any]], cfg: dict[str, Any]) -> SessionV
     epochs: dict[str, int] = {}
     started: set[str] = set()
     agents: dict[str, None] = {}
+    first_ev: dict[str, Any] | None = None      # * evenements du debut et de la fin : leur heure en texte a la fin
+    last_ev: dict[str, Any] | None = None
 
     for ev in valid:
         phase: str = ev.get("phase") or S.PHASE_UNKNOWN
@@ -374,9 +388,9 @@ def build_session(events: list[dict[str, Any]], cfg: dict[str, Any]) -> SessionV
         if timed and S.dates_activity(phase, ev.get("session_meta"), ev.get("usage")):
             first_ns, last_ns = view.first_ns, view.last_ns
             if first_ns is None or ns < first_ns:
-                view.first_ns, view.first_time = ns, ev.get("received_time")
+                view.first_ns, first_ev = ns, ev
             if last_ns is None or ns > last_ns:
-                view.last_ns, view.last_time = ns, ev.get("received_time")
+                view.last_ns, last_ev = ns, ev
         if ev.get("model") and not view.model:
             view.model = ev["model"]
         if ev.get("project_dir") and not view.project_dir:
@@ -410,7 +424,7 @@ def build_session(events: list[dict[str, Any]], cfg: dict[str, Any]) -> SessionV
                 meta.setdefault("turn_id", tid)
             if ev.get("client"):
                 meta.setdefault("client", ev["client"])
-        m_ns, m_time = ns, ev.get("received_time")
+        m_ns, m_time = ns, _time_text(ev, ns)
         if not timed:
             # * Import date du moment de l'import : l'heure de l'activite, si l'evenement la donne, place le marqueur.
             act = _iso_ns(ev.get("event_time"))
@@ -438,6 +452,9 @@ def build_session(events: list[dict[str, Any]], cfg: dict[str, Any]) -> SessionV
         elif phase == S.PHASE_UNKNOWN:
             counts["unmapped_events"] += 1
 
+    if first_ev is not None and last_ev is not None:
+        view.first_time = _time_text(first_ev, view.first_ns or 0)
+        view.last_time = _time_text(last_ev, view.last_ns or 0)
     calls = sorted(calls_by_key.values(), key=lambda c: (c.order_ns, c.seq))
     for i, c in enumerate(calls):
         c.seq = i
@@ -840,7 +857,7 @@ def _apply_tool_event(ev: dict[str, Any], phase: str, ns: int, agent: str, epoch
             call.warnings.append("duplicate start event")
             return
         call.has_start = True
-        call.start_ns, call.start_time = ns, ev.get("received_time")
+        call.start_ns, call.start_time = ns, _time_text(ev, ns)
         if src:
             call.evidence["source_start"] = src     # * ligne du rollout qui ouvre l'appel
         if isinstance((ev.get("evidence") or {}).get("source_identity"), dict):
@@ -852,7 +869,7 @@ def _apply_tool_event(ev: dict[str, Any], phase: str, ns: int, agent: str, epoch
             call.warnings.append("duplicate end event")
             return
         call.has_end = True
-        call.end_ns, call.end_time = ns, ev.get("received_time")
+        call.end_ns, call.end_time = ns, _time_text(ev, ns)
         call.status = ev.get("status") or S.STATUS_UNKNOWN
         call.exit_code = ev.get("exit_code")
         call.error_summary = ev.get("error_summary")
@@ -899,7 +916,9 @@ def _apply_tool_event(ev: dict[str, Any], phase: str, ns: int, agent: str, epoch
                   "rollout_item", "item_status", "web_action", "extension_action", "result_tools", "image_chars",
                   "collab_receivers", "collab_sender", "collab_status",
                   "delivered_chars", "original_token_count", "image_parts", "text_chars",
-                  "error_trailer_lines_removed", "error_cause"):
+                  "error_trailer_lines_removed", "error_cause",
+                  # * exec Codex en echec sans action en echec (`rollouts._exec_failure_call`, docs/events.md)
+                  "exec_outcome", "exec_actions", "exec_script_chars"):
             if k in (ev.get("evidence") or {}):
                 call.evidence[k] = ev["evidence"][k]
         if src:

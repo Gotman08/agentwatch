@@ -57,6 +57,12 @@ _MCP_WRITE_WORDS = {"deploy", "save", "update", "create", "delete", "submit", "r
                     "add", "clear", "execute", "exec", "approve", "reject", "archive", "trigger", "schedule", "assign",
                     "invite", "revoke", "grant", "enable", "disable", "register", "toggle", "upsert", "purge", "prune",
                     "spawn", "terminate", "abort", "restore"}
+# ! Constate le 2026-12-12 : romeo `mcp_update_check` (readOnlyHint true sur ses 79 fins Codex) et `mcp_update_status`
+#   devenaient des actions dans les sessions Claude Code (sans readOnlyHint) : `update` y est le nom d'une mise a jour,
+#   pas un verbe. Noms composes de lecture, en fin de nom : `update_check` ; `update_status` seulement apres un
+#   qualificatif (`mcp_update_status`), un `update_status` seul (verbe + objet) reste une action comme
+#   `update_job_status`.
+_MCP_READ_COMPOUNDS = {("update", "check"): False, ("update", "status"): True}     # * -> qualificatif exige
 _CAMEL_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 RUN_LIKE_OPS = {OP_RUN_TESTS, OP_BUILD, OP_RUN_SCRIPT}
 
@@ -1011,7 +1017,8 @@ def _compound(parts: list[Intent]) -> Intent | None:
 def mcp_is_read(call: Call) -> bool:
     """Outil MCP range parmi les lectures. readOnlyHint false (rollout Codex) : jamais. Sinon un verbe de lecture dans le nom
     (`_MCP_READ_VERBS`), et, sans readOnlyHint, aucun verbe qui modifie avant le premier verbe de lecture du dernier segment
-    du nom : `deploy_private_site_version` est une action, `get_run_status` et `job_efficiency` des lectures.
+    du nom : `deploy_private_site_version` est une action, `get_run_status` et `job_efficiency` des lectures. Sauf un nom
+    compose de lecture en fin de nom (`_MCP_READ_COMPOUNDS`) : `mcp_update_check` est une lecture.
 
     # ? readOnlyHint true ne suffit pas : il dit l'absence d'effet, pas un etat relisible (REPL `js`, `wait_for_job`).
     """
@@ -1023,10 +1030,11 @@ def mcp_is_read(call: Call) -> bool:
         return False
     if hint is True:
         return True
-    for word in re.split(r"[^A-Za-z0-9]+", _CAMEL_RE.sub(" ", tool.rsplit(".", 1)[-1])):
-        word = word.lower()
+    words = [w.lower() for w in re.split(r"[^A-Za-z0-9]+", _CAMEL_RE.sub(" ", tool.rsplit(".", 1)[-1])) if w]
+    for i, word in enumerate(words):
         if word in _MCP_WRITE_WORDS:
-            return False
+            needs_qualifier = _MCP_READ_COMPOUNDS.get(tuple(words[i:]))      # * nom compose de lecture en fin de nom ?
+            return needs_qualifier is not None and (i > 0 or not needs_qualifier)
         if word in _MCP_READ_WORDS:
             return True
     return True
@@ -1093,6 +1101,27 @@ def source_read_order(src: Any) -> tuple[int, str, int]:
     return 1, "", 0
 
 
+def read_source_of(call: Call, cfg: dict[str, Any] | None, key: bytes | None, cache: dict[str, Any] | None = None,
+                   max_chars: int | None = None) -> tuple[str | None, bool]:
+    """Texte du resultat d'un appel relu dans sa source (`evidence.source_end`), selon le client : bloc tool_result du
+    transcript Claude Code (fil ou sous-agent), sinon element du rollout Codex. Rend `(texte, complet)`, ou
+    `(None, False)` sans jamais lever. `max_chars` None : borne par defaut de chaque lecteur.
+
+    # ! Constate le 2026-12-12 : seul `reinterpret_exit_status` choisissait le lecteur selon le client ; le detail des
+    #   erreurs (`stats._recover_from_source`) cherchait un rollout Codex pour tout appel, et les echecs Claude Code
+    #   dont la cause est au debut de la sortie restaient non classes (3cf06b60 : 3 causes relues sur 9).
+    """
+    src = call.evidence.get("source_end")
+    bound = {} if max_chars is None else {"max_chars": max_chars}
+    from agentwatch import CLIENT_CLAUDE_CODE
+    if call.client == CLIENT_CLAUDE_CODE:
+        from agentwatch.collector import transcripts as T
+        return T.read_call_source(cfg, src, call.session_id, call.project_dir or call.cwd, call.call_id, key, cache,
+                                  **bound)
+    from agentwatch.collector import rollouts as R
+    return R.read_call_source(cfg, src, key, cache, **bound)
+
+
 def reinterpret_exit_status(calls: list[Call], cfg: dict[str, Any] | None = None) -> None:
     """Un code de sortie non nul n'est pas toujours un echec (a l'analyse, sur les appels shell).
 
@@ -1146,15 +1175,8 @@ def reinterpret_exit_status(calls: list[Call], cfg: dict[str, Any] | None = None
     sources: dict[int, tuple[str | None, bool]] = {}
     for i in sorted((i for i, p in enumerate(pending) if p[3]),
                     key=lambda i: source_read_order(pending[i][0].evidence.get("source_end"))):
-        c = pending[i][0]
-        from agentwatch import CLIENT_CLAUDE_CODE
-        if c.client == CLIENT_CLAUDE_CODE:
-            # * Source d'un appel Claude Code : ligne du transcript (fil ou sous-agent), pas un rollout Codex.
-            from agentwatch.collector import transcripts as T
-            sources[i] = T.read_call_source(cfg, c.evidence.get("source_end"), c.session_id, c.project_dir or c.cwd,
-                                            c.call_id, key, cache)
-        else:
-            sources[i] = R.read_call_source(cfg, c.evidence.get("source_end"), key, cache)
+        # * Texte entier pour un transcript Claude Code (la sortie complete se juge en entier), debut borne d'un rollout.
+        sources[i] = read_source_of(pending[i][0], cfg, key, cache)
     for i, (c, meaning, complete, reread) in enumerate(pending):
         head: str | None = None
         if reread:

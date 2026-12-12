@@ -492,6 +492,40 @@ class CallSourceReread(_Base):
                                "toolu_G2": ("error", "error_found_in_source"),
                                "toolu_G3": ("success", "reinterpreted_exit_code")})
 
+    def test_error_breakdown_recovers_the_cause_from_the_transcript(self) -> None:
+        # * Cas reel (3cf06b60) : 9 echecs non classes ; le detail des erreurs ne relisait que des rollouts Codex. Trois
+        #   causes (TypeError, KeyError, ModuleNotFoundError) etaient dans les 2 000 premiers caracteres de la sortie,
+        #   apres des lignes normales, hors du resume (ses 400 premiers caracteres pour Claude Code).
+        from agentwatch.core import normalize as N
+        from agentwatch.detectors import run_detectors
+        from agentwatch.reports.json_report import build_report
+        from agentwatch.reports.markdown import render_markdown
+        from agentwatch.reports.stats import compute_stats, coverage_matrix, error_breakdown
+        tx = Tx()
+        tx.prompt("lance")
+        steps = "\n".join(f"etape {i} terminee normalement" for i in range(20))
+        out = ("Exit code 2\n" + steps + "\ntoken=SECRETABCDEFGHIJKLMNOP1234567890\nTraceback (most recent call last):\n"
+               "  File \"run.py\", line 3, in <module>\nModuleNotFoundError: No module named 'kimodo'\n" + steps + "\n")
+        self.assertTrue(500 < out.index("Traceback") < 1500)
+        tx.tool("r0", "toolu_E1", "Bash", {"command": "python run.py && python suite.py"}, _usage(1, 10, 0, 5))
+        tx.result("toolu_E1", out, error=True)
+        tx.text("r9", "fini", _usage(1, 10, 0, 5), stop="end_turn")
+        self.put(f"{SID}.jsonl", tx.text_bytes())
+        self.run_import()
+        view = self.view()
+        call = next(c for c in view.calls if c.call_id == "toolu_E1")
+        self.assertEqual(N.classify_error(call.error_summary)["kind"], "unclassified")   # * la fin ne dit rien
+        err = error_breakdown(view, 12, self.cfg)
+        self.assertEqual((err["recovered_from_source"], err["unclassified"]), (1, 0))
+        g = err["groups"][0]
+        self.assertEqual((g["kind"], g["detail"]), ("python", "ModuleNotFoundError: No module named 'kimodo'"))
+        self.assertIn(f"{SID}.jsonl", g["detail_source"])
+        md = render_markdown(build_report(view, compute_stats(view, self.cfg), coverage_matrix(view),
+                                          run_detectors(view, self.cfg), self.cfg, {}, None))
+        self.assertIn("1 cause(s) ont ete retrouvees en relisant le debut de la sortie dans la source de l'appel", md)
+        self.assertNotIn("rollout source", md)
+        self.assertNotIn("SECRETABCDEFGHIJKLMNOP", md)
+
     def test_missing_transcript_leaves_the_status_undetermined(self) -> None:
         tx = Tx()
         tx.prompt("cherche")
