@@ -84,8 +84,10 @@ def _row(c: str, skey: str, view: SessionView) -> dict[str, Any]:
 
 
 def list_sessions(store: EventStore, cfg: dict[str, Any], client: str | None = None,
-                  limit: int | None = None) -> list[dict[str, Any]]:
-    """Resume de chaque session, la plus recente d'abord ; `limit` : les N plus recentes seulement.
+                  limit: int | None = None, unsaved: Any = ()) -> list[dict[str, Any]]:
+    """Resume de chaque session, la plus recente d'abord ; `limit` : les N plus recentes seulement. `unsaved` :
+    (client, cle) des sessions dont la ligne est calculee et rendue mais jamais gardee (`sessions` : sessions a relire
+    par `reimport`, dont les chiffres vont changer) ; une ligne deja gardee et encore valable sert toujours.
 
     # * Ordre et choix des N sessions d'apres l'heure du dernier evenement tenue par l'index des segments (aucune
     #   session ouverte pour trier). Ligne d'une session gardee dans `<home>/index/session-rows.json` tant que sa
@@ -125,11 +127,11 @@ def list_sessions(store: EventStore, cfg: dict[str, Any], client: str | None = N
         row = _row(c, skey, view)
         rows.append(row)
         sig = DC.row_sig(summ, files)
-        if summ.get("complete") and sig is not None:
+        if summ.get("complete") and sig is not None and (c, skey) not in unsaved:
             cached[name] = {"sig": sig, "row": row}
             changed = True
         elif cached.pop(name, None) is not None:
-            changed = True      # * ligne perimee : retiree, comme celle d'une session disparue
+            changed = True      # * ligne perimee ou d'une session a relire : retiree, comme celle d'une session disparue
         del view
     live = {f"{c}/{k}" for c, k in summaries}
     stale = [k for k in cached if k not in live]

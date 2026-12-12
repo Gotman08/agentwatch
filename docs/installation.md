@@ -65,7 +65,7 @@ agentwatch doctor
 - incidents de collecte recents par type (pertes comptees), et a part les sessions fantomes retirees (rien de
   perdu) ;
 - sessions importees par une version precedente des lecteurs, a relire avec `agentwatch reimport` (une ligne, absente
-  sinon ; `sessions` l'ecrit aussi), et sessions gardees telles quelles par `reimport` ;
+  sinon ; les commandes d'analyse l'ecrivent aussi), et sessions gardees telles quelles par `reimport` ;
 - par client : version, hooks par portee (complets, partiels, d'une version precedente, absents), hooks en
   arriere-plan, groupes de hooks etrangers preserves ;
 - sante de la collecte par client (voir plus bas).
@@ -191,7 +191,10 @@ Une mise a jour d'AgentWatch peut corriger la lecture des rollouts Codex et des 
 incrementale ne relit pas un fichier deja lu : ses anciens evenements gardent leurs identifiants et restent faux
 (echecs d'exec Codex absents, reprises Claude comptees dans la mauvaise session, liens de sous-agents, champs de
 signalement). L'etat de chaque fichier porte la version du lecteur qui l'a lu ; un store qui contient des fichiers
-d'une version precedente est signale par une ligne dans `sessions` et `doctor`.
+d'une version precedente est signale par une ligne dans `doctor`, et sur la sortie d'erreur de `sessions`, `report`,
+`trends`, `mcp`, `proposals` et `compare` avant tout calcul long. Leurs sorties JSON portent alors `stale_sessions`
+(`{"codex": 57}` : sessions par client dont les chiffres changeront apres `reimport`) ; dans `sessions --json`, la
+ligne de chacune de ces sessions porte `"stale": true` et n'est pas gardee dans `index/session-rows.json`.
 
 ```bash
 agentwatch stop                      # le collecteur ne doit pas tourner

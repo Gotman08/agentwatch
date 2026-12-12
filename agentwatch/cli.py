@@ -290,6 +290,59 @@ def _reader_notice(home: Path, client: str | None = None, counts: dict[str, Any]
         return None
 
 
+def _stale_notice(home: Path, client: str | None = None) -> dict[str, int]:
+    """Apres le rattrapage et AVANT tout calcul long (sessions, report, trends, mcp, proposals, compare) : la ligne de
+    `sessions` et `doctor` sur stderr si des sessions restent a relire. Rend {client: n} des sessions dont les chiffres
+    changeront apres `reimport` (importees par une version precedente des lecteurs, ou relecture commencee), pour le
+    champ `stale_sessions` des sorties JSON ; {} sinon : sortie d'un store a jour inchangee. Compte lu dans
+    `import/readers.json` (recalcule depuis les etats d'import s'il manque : 0,2 s sur le store complet de 1.0.0).
+    Jamais d'exception.
+
+    # * Constate le 2026-12-12 sur un store de la version 1.0.0 : seuls `sessions` et `doctor` le disaient, et
+    #   `sessions` apres avoir construit toutes ses lignes (307 s sur le store complet) ; trends, report, proposals et mcp
+    #   montraient des chiffres perimes sans rien dire (Codex 39 867 appels / 1 500 erreurs au lieu de 40 090 / 1 727).
+    """
+    from agentwatch.collector import reimport as RI
+    try:
+        counts = {c: n for c, n in RI.stored_counts(home).items() if client in (None, c)}
+        stale = {c: int(n.get("stale") or 0) + int(n.get("pending") or 0) for c, n in sorted(counts.items())}
+    except Exception:  # noqa: BLE001 - une ligne d'information ne doit pas empecher une commande
+        return {}
+    line = _reader_notice(home, client, counts)
+    if line:
+        _err(f"! {line}")
+    return {c: n for c, n in stale.items() if n > 0}
+
+
+def _stale_keys(home: Path, stale: dict[str, int]) -> set[tuple[str, str]]:
+    """(client, cle de session) des sessions a relire des clients de `stale` (`_stale_notice`), d'apres les etats
+    d'import ; lu seulement s'il en reste. Ensemble vide en cas d'erreur (lignes gardees comme avant)."""
+    from agentwatch.collector import reimport as RI
+    from agentwatch.collector.store import session_key
+    keys: set[tuple[str, str]] = set()
+    try:
+        if stale.get(CLIENT_CODEX):
+            from agentwatch.collector import rollouts as R
+            state = R.load_state(str(home))
+            readers = RI.codex_readers(state)
+            roots = readers["stale"] | readers["pending"]
+            ids = set(roots)
+            for path, st in (state.get("files") or {}).items():
+                # * Page de fil lue comme un fil a part par une version anterieure : comptee sous son fil, ses
+                #   evenements sont dans sa session fantome (01a0e860 dans le store de 1.0.0), retiree par `reimport`.
+                ghost = R.phantom_of(path, st) if R.rollout_ids(path)[0] in roots else None
+                if ghost:
+                    ids.add(ghost)
+            keys |= {(CLIENT_CODEX, session_key(s)) for s in ids}
+        if stale.get(CLIENT_CLAUDE_CODE):
+            from agentwatch.collector import transcripts as T
+            readers = RI.claude_readers(T.load_index(str(home)))
+            keys |= {(CLIENT_CLAUDE_CODE, session_key(s)) for s in readers["stale"] | readers["pending"]}
+    except Exception:  # noqa: BLE001 - simple economie d'ecriture
+        return set()
+    return keys
+
+
 def _auto_import_rollouts(home: Path, cfg: dict[str, Any], store: Any) -> None:
     """Rattrapage des seuls rollouts Codex (inspect --client codex)."""
     _catch_up(home, cfg, store, CLIENT_CODEX)
@@ -425,14 +478,17 @@ def cmd_sessions(args: argparse.Namespace) -> int:
     _catch_up(home, cfg, store, args.client)
     if args.limit is not None and args.limit < 1:
         raise SystemExit("--limit doit valoir au moins 1")
+    # * Avis avant de construire les lignes (minutes sur un store complet a relire) ; lignes des sessions a relire
+    #   montrees mais jamais gardees dans session-rows.json : `reimport` va changer leurs chiffres. En JSON (une liste),
+    #   ces lignes portent `"stale": true`.
+    unsaved = _stale_keys(home, _stale_notice(home, args.client))
     # * Texte : les 30 plus recentes par defaut (lisible, rapide) ; JSON : toutes, sauf --limit.
     limit = None if args.all else args.limit if args.limit is not None else (None if args.json else 30)
-    rows = list_sessions(store, cfg, client=args.client, limit=limit)
+    rows = list_sessions(store, cfg, client=args.client, limit=limit, unsaved=unsaved)
     _print_health(_health(home, cfg, store))
-    stale = _reader_notice(home, args.client)
-    if stale:
-        _err(f"! {stale}")
     if args.json:
+        if unsaved:
+            rows = [{**r, "stale": True} if (r["client"], r["session_key"]) in unsaved else r for r in rows]
         _out(json.dumps(rows, indent=2, ensure_ascii=False))
         return 0
     if not rows:
@@ -511,7 +567,7 @@ def _write_json(obj: Any, fh: Any) -> None:
 
 def _analyse(home: Path, cfg: dict[str, Any], client: str, skey: str,
              since: int | None = None, until: int | None = None, *, shared_json: bool = False,
-             copy_findings: bool = True) -> dict[str, Any]:
+             copy_findings: bool = True, stale: dict[str, int] | None = None) -> dict[str, Any]:
     from agentwatch.collector.store import EventStore
     from agentwatch.core.session import load_session
     from agentwatch.detectors import run_detectors
@@ -527,6 +583,8 @@ def _analyse(home: Path, cfg: dict[str, Any], client: str, skey: str,
     report = build_report(view, compute_stats(view, cfg), coverage_matrix(view), findings, cfg, load_feedback(home),
                           _read_install_meta(home, client), copy_findings=copy_findings and not shared_json)
     report["collection_health"] = _health(home, cfg, store)
+    if stale:
+        report["stale_sessions"] = stale        # * sessions a relire par `reimport` (`_stale_notice`)
     if shared_json:
         from agentwatch.reports.shared_json import compact_report
         return compact_report(report)
@@ -547,6 +605,7 @@ def cmd_report(args: argparse.Namespace) -> int:
                                   "ranking": args.rank}}
     store = EventStore(home, cfg)
     _catch_up(home, cfg, store, args.client)
+    stale = _stale_notice(home, args.client)
     if args.latest:
         from agentwatch.core.session import list_sessions
         rows = list_sessions(store, cfg, client=args.client, limit=5)
@@ -559,7 +618,7 @@ def cmd_report(args: argparse.Namespace) -> int:
         client, skey = _resolve_session(store, args.session, args.client)
     # * JSON : rapport encode aussitot, les signalements n'ont pas a etre copies (asdict) avant l'encodage.
     report = _analyse(home, rcfg, client, skey, since, until, shared_json=args.format == "json-refs",
-                      copy_findings=args.format not in ("json", "json-refs"))
+                      copy_findings=args.format not in ("json", "json-refs"), stale=stale)
     fmt = args.format
     if fmt == "auto":
         # * Rich (optionnel) dans un terminal interactif, Markdown partout ailleurs (tubes, fichiers).
@@ -605,6 +664,7 @@ def cmd_trends(args: argparse.Namespace) -> int:
     min_sessions = args.min_sessions if args.min_sessions is not None else int(tcfg.get("min_sessions", 2))
     store = EventStore(home, cfg)
     _catch_up(home, cfg, store, args.client)
+    stale = _stale_notice(home, args.client)
     # * --import-transcripts : relecture complete des transcripts de chaque session retenue (le rattrapage ci-dessus
     #   ne lit que les fichiers nouveaux ou modifies).
     importer = (lambda c, k: _import_transcripts(store, cfg, c, k)) if args.import_transcripts else None
@@ -620,6 +680,8 @@ def cmd_trends(args: argparse.Namespace) -> int:
     finally:
         lock.release()
     report["collection_health"] = _health(home, cfg, store)
+    if stale:
+        report["stale_sessions"] = stale
     text = json.dumps(report, indent=2, ensure_ascii=False) if args.format == "json" else render_trends_markdown(report)
     if args.out:
         Path(args.out).write_text(text, encoding="utf-8")
@@ -662,9 +724,12 @@ def cmd_mcp(args: argparse.Namespace) -> int:
     cfg = load_config(home)
     store = EventStore(home, cfg)
     _catch_up(home, cfg, store, args.client)
+    stale = _stale_notice(home, args.client)
     only = _resolve_session(store, args.session, args.client) if args.session else None
     rollup = mcp_rollup_parts(_mcp_parts(cfg, store, client=args.client, project=args.project, only=only,
                                          days=None if only else args.days), cfg)
+    if stale:
+        rollup["stale_sessions"] = stale
     _emit(json.dumps(rollup, indent=2, ensure_ascii=False) if args.format == "json" else render_mcp_markdown(rollup), args.out)
     return 0
 
@@ -677,8 +742,11 @@ def cmd_proposals(args: argparse.Namespace) -> int:
     cfg = load_config(home)
     store = EventStore(home, cfg)
     _catch_up(home, cfg, store, args.client)
+    stale = _stale_notice(home, args.client)
     report = PR.build_proposals(store, cfg, days=args.days, client=args.client, project=args.project,
                                 min_sessions=args.min_sessions)
+    if stale:
+        report["stale_sessions"] = stale
     if args.draft:
         pattern = PR.select_pattern(report["patterns"], args.draft)
         if pattern is None:
@@ -749,6 +817,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
     cfg = load_config(home)
     store = EventStore(home, cfg)
     _catch_up(home, cfg, store, args.client)
+    stale = _stale_notice(home, args.client)
     # * --project juge d'abord la ligne de `list_sessions` (meme dossier de projet que la vue, sans l'ouvrir) ; une ligne
     #   sans dossier connu est gardee et jugee apres chargement. L'ordre de cette liste est garde : CMP.merge et
     #   CMP.agents_md_versions recoivent les memes parties dans le meme ordre.
@@ -816,6 +885,8 @@ def cmd_compare(args: argparse.Namespace) -> int:
                "agents_md_versions": [{k: r[k] for k in ("fingerprint", "chars", "first_time", "last_time")} for r in in_period
                                       if r["first_time"] and r["first_time"] < S.now_iso(until / 1e9)
                                       and r["last_time"] and r["last_time"] >= S.now_iso(since / 1e9)]}
+        if stale:
+            ref["stale_sessions"] = stale
         Path(args.save_reference).write_text(_json.dumps(ref, ensure_ascii=False, indent=1), encoding="utf-8")
         text = CMP.render_reference(ref)
         if args.out:
@@ -832,6 +903,8 @@ def cmd_compare(args: argparse.Namespace) -> int:
                   "at_label": f"reference du {ref['period']['since']} au {ref['period']['until']} ; periode comparee a partir du "
                               f"{S.now_iso(since / 1e9)}" + (f" jusqu'au {S.now_iso(until / 1e9)}" if until else ""),
                   "before": b, "after": a, "excluded_unreliable_sessions": n_unreliable, "comparison": CMP.compare(b, a)}
+        if stale:
+            result["stale_sessions"] = stale
         text = _json.dumps(result, ensure_ascii=False, indent=2) if args.format == "json" else CMP.render_markdown(result)
         if args.out:
             Path(args.out).write_text(text, encoding="utf-8")
@@ -863,6 +936,8 @@ def cmd_compare(args: argparse.Namespace) -> int:
     b, a = CMP.merge(before), CMP.merge(after)
     result = {"client": args.client or "tous", "at_ns": at, "at_label": at_label, "before": b, "after": a,
               "excluded_unreliable_sessions": n_unreliable, "comparison": CMP.compare(b, a)}
+    if stale:
+        result["stale_sessions"] = stale
     text = _json.dumps(result, ensure_ascii=False, indent=2) if args.format == "json" else CMP.render_markdown(result)
     if n_unreliable and args.format != "json":
         text += f"\n{n_unreliable} session(s) ecartee(s) : horodatages reecrits d'un bloc, periode reelle inconnue.\n"

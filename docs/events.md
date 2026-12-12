@@ -293,7 +293,7 @@ porte `reader`, la version des regles de lecture qui l'ont lu depuis son debut (
 format Codex, l'heure du total du fil, et pour Claude Code le sens des reprises, les liens de sous-agents et les
 champs de signalement). Un fichier sans cette version a ete lu par une version precedente : la lecture incrementale
 ne le relit pas (ses evenements gardent leurs identifiants et le premier evenement garde gagne), donc ses erreurs
-restent. `sessions` et `doctor` le disent en une ligne, avec la commande qui corrige : `agentwatch reimport` (voir
+restent. `doctor` et les commandes d'analyse le disent en une ligne, avec le remede : `agentwatch reimport` (voir
 [installation.md](installation.md#mise-a-jour-dun-store-reimport)). Elle met de cote (deplace) les seuls segments
 d'IMPORT de la session (`-rollout`, `-transcript`) sous `<home>/import/retired-sessions/reimport/<client>/`, remet a
 zero l'etat de ses fichiers et les relit depuis le debut ; les segments des hooks restent en place. Le deplacement a
