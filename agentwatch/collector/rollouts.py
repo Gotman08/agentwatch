@@ -2868,7 +2868,13 @@ def import_rollouts(store: EventStore, cfg: dict[str, Any], paths: list[str], si
     #   session de CHAQUE fichier est cherchee (sinon aucune lecture d'en-tete : un passage sans travail en attente
     #   reste sans cout).
     waiting = _waiting_jobs(state)
+    # * Sessions dont la relecture est annulee (`undone` : fichier marque disparu ou illisible ; `undone_keys` : ses
+    #   fichiers, connus par leur cle, pas par leur session relue dans le fichier : une page fantome disparue se
+    #   rattacherait a un autre fil) ou dont la mise de cote est refusee (`refused`) dans ce passage : leurs autres
+    #   fichiers ne sont pas lus avant le passage suivant.
     undone: set[str] = set()
+    undone_keys: set[str] = set()
+    refused: set[str] = set()
     for i, path in enumerate(paths):
         if deadline is not None and i and time.monotonic() >= deadline:
             out["deferred"] += len(paths) - i
@@ -2877,6 +2883,9 @@ def import_rollouts(store: EventStore, cfg: dict[str, Any], paths: list[str], si
             out["skipped_zstd"] += 1
             continue
         norm = state_key(path)
+        if norm in undone_keys:
+            out["deferred"] += 1
+            continue
         done = {"lines": 0, "events": 0, "bytes": 0}
         summ: dict[str, Any] = {}
         st = files.get(norm)
@@ -2889,9 +2898,9 @@ def import_rollouts(store: EventStore, cfg: dict[str, Any], paths: list[str], si
                 out["deferred"] += 1      # * page dont la base est lue par tranches : au passage suivant
                 continue
         mark = st.get("reimport") if isinstance(st, dict) else None
-        root = str(mark) if mark else (_root_of(path, state) if waiting or undone else None)
-        if root and str(root) in undone:
-            out["deferred"] += 1          # * relecture annulee dans ce passage : fichier lu au suivant s'il existe
+        root = str(mark) if mark else (_root_of(path, state) if waiting or undone or refused else None)
+        if root and (str(root) in undone or str(root) in refused):
+            out["deferred"] += 1          # * relecture annulee ou mise de cote refusee : fichier lu au passage suivant
             continue
         job = (state.get("reimport") or {}).get(str(root)) if root else None
         if isinstance(job, dict) and job.get("undo"):
@@ -2900,12 +2909,16 @@ def import_rollouts(store: EventStore, cfg: dict[str, Any], paths: list[str], si
         if mark or (isinstance(job, dict) and not job.get("moved")):
             # ! AVANT la lecture de tout fichier de la session, marque ou non (sous-agent ne depuis la marque, base
             #   d'une page, fil jamais lu) : ses segments ecrits plus tot seraient deplaces avec les anciens et perdus.
+            keys = set(_marked(files, str(root))) | set(((job or {}).get("prev") or {}) if isinstance(job, dict) else ())
             if not _set_aside_for(store, state, str(root), out, cfg):
                 out["deferred"] += 1      # * segments de la session pas encore mis de cote, ou relecture annulee
                 if str(root) not in (state.get("reimport") or {}):
                     # * annulee (fichier marque disparu ou illisible) : etats d'avant la marque remis ; ses autres
                     #   fichiers ne sont pas lus dans ce passage (celui qui a disparu ferait une erreur de collecte)
                     undone.add(str(root))
+                    undone_keys |= keys
+                else:
+                    refused.add(str(root))    # * une erreur, pas une par fichier : retentee au passage suivant
                 continue
             waiting = _waiting_jobs(state)
             if mark:
@@ -2918,6 +2931,12 @@ def import_rollouts(store: EventStore, cfg: dict[str, Any], paths: list[str], si
             #   (fichier ouvert sous Windows) : la page garde son ancien etat et attend le passage suivant.
             state.setdefault("phantom_pages", {})[norm] = phantom
         if norm in (state.get("phantom_pages") or {}):
+            src = RIO.existing(path)
+            if src is None or (RIO.is_compressed(src) and not zst_ok):
+                # ! Page absente ou illisible ici : sa session fantome n'est jamais retiree sans relecture de la page
+                #   (ses evenements ne seraient plus que dans le dossier des sessions retirees).
+                out["deferred"] += 1
+                continue
             if not _retire(store, state, norm, out, _root_of(path)):
                 out["deferred"] += 1
                 continue

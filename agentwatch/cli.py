@@ -1377,15 +1377,17 @@ def cmd_reimport(args: argparse.Namespace) -> int:
             _out("rien n'a ete change (--dry-run)")
             return 0
         if not todo:
+            refused = False
             for client, plan in plans.items():
                 if plan["kept"]:
                     (RI.mark_codex if client == CLIENT_CODEX else RI.mark_claude)(home, plan)    # * gardees : comptees
-                    for e in plan.get("errors", [])[:5]:
-                        _err(f"  ! {e}")          # * annulation d'une relecture refusee : retentee au prochain passage
-            left = (_reader_notice(home, args.client, RI.counts_from_states(home, tuple(clients)))
-                    if any(plan.get("waiting") for plan in plans.values()) else None)
+                    _err_lines(plan.get("errors"))  # * annulation d'une relecture refusee : retentee au prochain passage
+                    refused |= bool(plan.get("errors"))
+            # * meme regle que le chemin avec relecture : ce qui reste a relire (hors filtre --session compris), annulation
+            #   refusee comprise (relecture encore commencee)
+            left = _reader_notice(home, args.client, RI.counts_from_states(home, tuple(clients)))
             _out(f"reste : {left}" if left else "aucune session a relire")
-            return 0
+            return 1 if refused else 0
         failures = 0
         last = [0.0]
 
@@ -1397,8 +1399,7 @@ def cmd_reimport(args: argparse.Namespace) -> int:
         if CLIENT_CODEX in plans:
             plan = plans[CLIENT_CODEX]
             RI.mark_codex(home, plan)
-            for e in plan.get("errors", [])[:5]:
-                _err(f"  ! {e}")
+            _err_lines(plan.get("errors"))
             failures += bool(plan.get("errors"))
             seen = {"files": 0, "events": 0}
 
@@ -1414,15 +1415,13 @@ def cmd_reimport(args: argparse.Namespace) -> int:
                      f"fichier(s) lu(s), {out['events']} evenement(s) ; anciens segments gardes dans "
                      f"{RI.retired_root(home, CLIENT_CODEX)}")
                 _not_reread_lines(late, left)
-                for e in out["errors"][:5]:
-                    _err(f"  ! {e}")
+                _err_lines(out["errors"])
                 failures += bool(out["errors"])
         if CLIENT_CLAUDE_CODE in plans:
             plan = plans[CLIENT_CLAUDE_CODE]
             RI.mark_claude(home, plan)
             _kept_lines(plan.get("late_kept") or ())     # * transcript efface pendant la phase Codex : groupe garde
-            for e in plan.get("errors", [])[:5]:
-                _err(f"  ! {e}")
+            _err_lines(plan.get("errors"))
             failures += bool(plan.get("errors"))
 
             def progress(st: dict[str, Any]) -> None:
@@ -1436,8 +1435,7 @@ def cmd_reimport(args: argparse.Namespace) -> int:
                      f"session(s) relue(s), {res['files_read']} fichier(s) lu(s), {res['events_written']} "
                      f"evenement(s) ; anciens segments gardes dans {RI.retired_root(home, CLIENT_CLAUDE_CODE)}")
                 _not_reread_lines(late, left)
-                for e in res["errors"][:5]:
-                    _err(f"  ! {e}")
+                _err_lines(res["errors"])
                 failures += bool(res["errors"])
     except KeyboardInterrupt:
         _err(f"relecture interrompue : relancer `{command('reimport')}` (ou le collecteur) la termine ; les anciens "
@@ -1456,6 +1454,12 @@ def _kept_lines(kept: Any) -> None:
     for k in kept:
         _out(f"  garde(e)s telle(s) quelle(s) ({k['reason']}) : " + ", ".join(k["sessions"])
              + (f" [{', '.join(k['files'])}]" if k["files"] else ""))
+
+
+def _err_lines(errors: Any) -> None:
+    """Erreurs d'un passage de `reimport`, chacune une fois (une meme cause revient par fichier ou par session)."""
+    for e in list(dict.fromkeys(errors or ()))[:5]:
+        _err(f"  ! {e}")
 
 
 def _not_reread_lines(late: list[str], left: list[str]) -> None:

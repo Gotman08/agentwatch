@@ -697,12 +697,42 @@ class CodexSafetyTests(_CodexOld):
         self.assertIn("codex : 0 session(s) relue(s)", out)
         self.assertIn(f"relecture pas terminee, reprise par le prochain", out)
         self.assertIn(ROOT, out.split("relecture pas terminee", 1)[1])
-        self.assertIn("anciens segments non deplaces", err)
+        self.assertEqual(len([ln for ln in err.splitlines() if "non deplaces" in ln]), 1, "une fois, pas une par fichier")
+        self.assertEqual(len(R.load_state(str(self.home)).get("errors") or []), 1)
         _forget_caches()
         self.assertEqual(self.snapshot(), before, "rien deplace, rien relu")
         code, out, err = self.main("reimport")
         self.assertEqual(code, 0, out + err)
         self.assertIn("codex : 1 session(s) relue(s)", out)
+
+    def test_refused_undo_without_work_says_what_is_left_and_fails(self) -> None:
+        paths = self.old_store()
+        self.mark()
+        os.unlink(paths[1])
+        _forget_caches()
+        with mock.patch.object(RI, "move_back", return_value="PermissionError: refus"):
+            code, out, err = self.main("reimport")
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("anciens segments non remis", err)
+        self.assertTrue(out.splitlines()[-1].startswith("reste : relecture de 1 session(s) commencee"), out)
+        _forget_caches()
+        code, out, err = self.main("reimport")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(out.splitlines()[-1], "aucune session a relire")
+
+    def test_session_filter_ends_on_the_same_rule_with_or_without_work(self) -> None:
+        self.old_store()
+        other = "01a0cccc-0000-7000-8000-000000000002"
+        b = RolloutBuilder(other).meta().turn("turn-x", "Autre.")
+        b.exec_("call_x", [b.cmd("exec-x", "dir", "liste")])
+        b.end_turn("turn-x")
+        R.import_rollouts(self.store, self.cfg, [self.write(b, hour=9)])
+        self.strip_readers()
+        for _ in range(2):              # * avec relecture, puis sans : la derniere ligne dit la meme chose
+            _forget_caches()
+            code, out, err = self.main("reimport", "--session", ROOT[:13])
+            self.assertEqual(code, 0, out + err)
+            self.assertTrue(out.splitlines()[-1].startswith("reste : 1 session(s)"), out)
 
     def test_interrupted_set_aside_resumes_in_the_same_folder(self) -> None:
         paths = self.old_store()
@@ -905,6 +935,95 @@ class CodexSafetyTests(_CodexOld):
             self.assertIsNone(RI.notice(RI.stored_counts(self.home)))
             R.import_changed_rollouts(self.store, self.cfg)
         self.assertEqual(self.snapshot(), before)
+
+
+CPAGE = "01a0bbbb-0000-7000-8000-0000000000b1"
+
+
+def _subagent_page(child: RolloutBuilder) -> RolloutBuilder:
+    """Page du fil du sous-agent CHILD (session ROOT)."""
+    b = RolloutBuilder(CHILD, parent=ROOT)
+    b.t = child.t + timedelta(hours=1)
+    b.ordinal = child.ordinal
+    b.responses = 100
+    src = json.dumps({"subagent": {"thread_spawn": {"parent_thread_id": ROOT, "depth": 1, "agent_path": "/root/t",
+                                                     "agent_nickname": "Volta", "agent_role": "worker"}}})
+    b.add("session_meta", {"session_id": ROOT, "id": CHILD, "timestamp": b._ts(0), "cwd": "C:\\proj",
+                           "originator": "codex_vscode", "cli_version": "0.160.0", "source": src,
+                           "thread_source": "subagent", "history_mode": "paginated",
+                           "history_base": {"thread_id": CHILD, "end_ordinal_exclusive": child.ordinal + 1,
+                                            "end_byte_offset": 1234}})
+    return b
+
+
+class SubagentPhantomPageTests(_CodexOld):
+    """Page d'un sous-agent lue par une version anterieure comme une session a part, disparue pendant `reimport` : la
+    relecture de son fil est annulee, sa session fantome n'est jamais retiree sans relecture de la page."""
+
+    def build(self) -> list[str]:
+        base = RolloutBuilder(ROOT).meta().turn("turn-1", "Debut.")
+        base.exec_("call_1", [base.cmd("exec-a", "dir", "liste")])
+        base.end_turn("turn-1")
+        child = RolloutBuilder(CHILD, parent=ROOT).meta().turn("turn-c", "Sous-tache.")
+        child.exec_("call_c", [child.cmd("exec-c", "dir", "liste")])
+        child.end_turn("turn-c")
+        page = _subagent_page(child)
+        page.turn("turn-p", "Suite.")
+        page.exec_("call_pg", [page.cmd("exec-pg", "dir", "liste")])
+        page.end_turn("turn-p")
+        paths = [self.write(base), self.write(child, hour=11), self.write(page, CPAGE, hour=12)]
+        with mock.patch.object(R, "rollout_ids", _old_ids(R.rollout_ids)):
+            self.assertEqual(R.import_rollouts(self.store, self.cfg, paths)["errors"], [])
+        self.strip_readers()
+        self.assertIn(session_key(CPAGE), self.keys(), "page lue comme une session a part")
+        return paths
+
+    def all_calls(self) -> set[str]:
+        return {e["call_id"] for k in self.keys() for e in self.store.read_session_events("codex", k)[0]
+                if e.get("call_id")}
+
+    def check(self, change: Any, *patches: Any) -> None:
+        paths = self.build()
+        calls = self.all_calls()
+        real = RI.run_codex
+
+        def run(store: Any, cfg: Any, plan: Any, sink: Any = None) -> Any:
+            change(paths[2])                     # * apres la marque, avant la mise de cote
+            return real(store, cfg, plan, sink)
+
+        with mock.patch.object(RI, "run_codex", run):
+            for p in patches:
+                p.start()
+            try:
+                code, out, err = self.main("reimport")
+            finally:
+                for p in patches:
+                    p.stop()
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("codex : 0 session(s) relue(s)", out)
+        _forget_caches()
+        self.assertEqual(self.all_calls(), calls, "appels de la page gardes dans le store actif")
+        self.assertIn(session_key(CPAGE), self.keys())
+        for _ in range(2):
+            R.import_changed_rollouts(self.store, self.cfg)
+        self.main("reimport")
+        _forget_caches()
+        self.assertEqual(self.all_calls(), calls, "rien perdu ensuite")
+
+    def test_vanished_page_keeps_its_phantom_session(self) -> None:
+        self.check(os.unlink)
+
+    def test_page_compressed_without_decompressor_keeps_its_phantom_session(self) -> None:
+        from tests.test_collect_codex_zst import _compress
+
+        def compress(path: str) -> None:       # * Codex compresse le fil inactif ; aucun decompresseur ici
+            with open(path, "rb") as fh:
+                data = _compress(fh.read())
+            with open(path + ".zst", "wb") as fh:
+                fh.write(data)
+            os.unlink(path)
+
+        self.check(compress, mock.patch.object(R, "zstd_support", return_value=(False, "aucun decompresseur")))
 
 
 class _Requests:
@@ -1219,6 +1338,59 @@ class ClaudeSafetyTests(_Requests, _ClaudeHome):
             self.assertEqual({sid: self.snapshot(sid) for sid in (SID, SID2)}, before, "groupe remis tel qu'avant")
         finally:
             os.chmod(origin, 0o644)
+
+    @unittest.skipIf(os.name == "nt" or getattr(os, "geteuid", lambda: 0)() == 0, "droits POSIX, hors root")
+    def test_subagents_folder_unreadable_after_the_mark_undoes_the_group(self) -> None:
+        self.subagent_session()
+        self.run_import()
+        self.strip_readers()
+        before = self.agent_calls()
+        plan = RI.plan_claude(self.home, self.cfg)
+        self.assertEqual([u["sessions"] for u in plan["units"]], [[SID]])
+        RI.mark_claude(self.home, plan)
+        _forget_caches()
+        folder = self.slug / SID / "subagents"
+        os.chmod(folder, 0)             # * transcript du sous-agent plus liste : jamais relu, groupe en attente
+        try:
+            code, out, err = self.main("reimport", "--client", "claude-code")
+            self.assertIn("(transcript illisible pendant la relecture : relecture annulee)", out)
+            self.assertNotIn("relue(s)", out)
+            _forget_caches()
+            self.assertEqual(self.agent_calls(), before, "anciens segments remis")
+        finally:
+            os.chmod(folder, 0o755)
+        _forget_caches()
+        code, out, err = self.main("reimport", "--client", "claude-code")
+        self.assertIn("claude-code : 1 session(s) relue(s)", out)
+        _forget_caches()
+        self.assertEqual(self.agent_calls(), before)
+
+    def test_resume_born_during_a_started_reimport_ends_with_its_group(self) -> None:
+        parent = Tx(start=BASE)
+        parent.prompt("A", "p1")
+        parent.text("r1", "un", _usage(3, 100, 0, 10), stop="end_turn")
+        parent.prompt("B", "p2")
+        parent.text("r2", "deux", _usage(2, 50, 100, 20), stop="end_turn")
+        now = time.time_ns()
+        self.put_lines(SID, _lines(parent, SID), now - 5 * 10**9)
+        self.run_import()
+        self.strip_readers()
+        plan = RI.plan_claude(self.home, self.cfg)
+        self.assertEqual([u["sessions"] for u in plan["units"]], [[SID]])
+        RI.mark_claude(self.home, plan)  # * `reimport` interrompu apres la marque de SID seule
+        own = _own(BASE + timedelta(hours=1), 1000, "C", "r3", 5)
+        self.put_lines(SID2, _lines(parent, SID2) + _lines(own, SID2), now)     # * reprise nee depuis
+        _forget_caches()
+        code, out, err = self.main("reimport", "--client", "claude-code")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("claude-code : 2 session(s) relue(s)", out)
+        self.assertNotIn("pas terminee", out)
+        self.assertEqual(out.splitlines()[-1], "plus aucune session a relire")
+        _forget_caches()
+        sessions = T.load_index(str(self.home))["sessions"]
+        self.assertFalse([s for s in (SID, SID2) if isinstance(sessions[s].get("reimport"), dict)], "travaux finis")
+        self.assertEqual(self.counted(self.home, self.cfg, SID)[0], ["r1", "r2"])
+        self.assertEqual(self.counted(self.home, self.cfg, SID2)[0], ["r3"])
 
     def test_transcript_forgotten_before_the_mark_of_another_group_keeps_its_group(self) -> None:
         self.put_lines(SID3, _lines(_own(BASE + timedelta(hours=3), 5000, "Z", "r9", 7), SID3))

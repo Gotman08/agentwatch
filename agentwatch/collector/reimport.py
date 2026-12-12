@@ -656,10 +656,12 @@ def plan_claude(home: Any, cfg: dict[str, Any], session: str | None = None) -> d
         paths = [r["path"] for m in group for r in rows.get(m, [])]
         if busy:
             vanished = T._missing_files(index, [m for m in group if m in pending], projects)     # * absence constatee
-            # * transcript marque devenu illisible depuis la marque (droits) : jamais relu, le groupe attendrait pour
-            #   toujours, ses anciens segments mis de cote (comme `plan_codex`)
-            bad = [found[k]["path"] for m in group for k in entries.get(m, [])
-                   if (files.get(k) or {}).get("reimport") and k in found and not _readable(found[k]["path"])]
+            # * transcript marque devenu illisible depuis la marque (droits, dossier devenu illisible : il n'est plus
+            #   liste) : jamais relu, le groupe attendrait pour toujours, ses anciens segments mis de cote (comme
+            #   `plan_codex`). Annuler ne perd rien : le groupe reste a relire au prochain `reimport`.
+            bad = [k for m in group for k in entries.get(m, [])
+                   if present and (files.get(k) or {}).get("reimport") and k not in vanished
+                   and not _readable(found[k]["path"] if k in found else os.path.join(projects, *k.split("/")))]
             if vanished or bad or undoing:     # * annulation commencee : terminee meme si le fichier est revenu depuis
                 kept.append({"sessions": group, "reason": ("transcript illisible pendant la relecture : relecture "
                                                            "annulee" if bad and not vanished else "transcript disparu "
@@ -672,7 +674,7 @@ def plan_claude(home: Any, cfg: dict[str, Any], session: str | None = None) -> d
         if lost or gone or absent or bad:
             reason = ("transcript disparu" if lost or gone or absent else "transcript illisible")
             kept.append({"sessions": group, "reason": reason,
-                         "files": ([os.path.basename(k) for k in gone] or [m[:8] for m in lost + absent]
+                         "files": ([os.path.basename(k) for k in gone] or [m[:8] for m in sorted(set(lost) | set(absent))]
                                    or [os.path.basename(p) for p in bad])[:5]})
             continue
         unread = _unread_sources(store, group, rows, cache, keep)

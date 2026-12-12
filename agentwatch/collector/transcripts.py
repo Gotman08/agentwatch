@@ -631,6 +631,12 @@ def mark_for_reimport(home: str, session_ids: set[str], kept: set[str] = frozens
             sess.pop(name, None)
         sess["reimport"] = {"moved": False, "id": job_id, "group": group_of.get(sid, [sid]), "prev": prevs.get(sid, {}),
                             "sess": saved}
+    # * Session deja en cours de relecture dont le groupe s'agrandit (reprise nee depuis) : son travail note tout le
+    #   groupe, sinon la fin de sa relecture ne terminerait pas celle de la nouvelle (annoncee commencee pour toujours).
+    for sid in session_ids - fresh - lost:
+        job = (sessions.get(sid) or {}).get("reimport")
+        if isinstance(job, dict) and sid in group_of:
+            job["group"] = sorted({str(m) for m in (job.get("group") or [sid])} | set(group_of[sid]))
     for sid in kept:
         sessions.setdefault(sid, {})["reimport_kept"] = True
     save_index(home, index)
@@ -660,7 +666,7 @@ def settle_reimport(home: str, cfg: dict[str, Any], undo: list[list[str]] = ()) 
     changed = json.dumps(index, sort_keys=True) != before
     if changed and not _save_now(home, index, errors):
         errors.append("etat de l'import non enregistre")
-    return errors, changed
+    return list(dict.fromkeys(errors)), changed     # * annulation refusee vue par `_forget_missing` puis par le plan
 
 
 def _state_file(home: str, key: str) -> str:
@@ -1439,7 +1445,9 @@ def _set_aside(store: EventStore, index: dict[str, Any], session_id: str, out: d
         outcome, dest = RI.set_aside(store, CLIENT_CLAUDE_CODE, m, SEGMENT_SUFFIX,
                                      RI.job_dest(home, CLIENT_CLAUDE_CODE, m, sessions[m]["reimport"]["id"]), states)
         if outcome == "failed":
-            out["errors"].append(f"session {m} : anciens segments non deplaces ({dest}) ; relue au prochain passage")
+            msg = f"session {m} : anciens segments non deplaces ({dest}) ; relue au prochain passage"
+            if msg not in out["errors"]:
+                out["errors"].append(msg)     # * une fois, pas une par session du groupe
             return False
         dests[m] = dest
     now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
