@@ -198,6 +198,11 @@ et par session, et marqueurs d'inventaire du contexte. Etat de lecture : `<home>
 - Chaque observation a un identifiant derive de son contenu : reimporter un transcript qui
   a grandi n'ajoute que le nouveau. Les evenements importes ne changent pas les dates de
   debut et de fin de la session.
+- Transcript lu par une version precedente des regles de lecture (pas de `reader` dans son entree d'index) : ses
+  evenements restent ceux de l'ancienne lecture (reprise lue a l'envers, liens de sous-agents, champs de
+  signalement). `agentwatch reimport` relit ensemble tous les transcripts d'un groupe de reprises (meme projet et meme
+  premiere requete, ou copie declaree) ; un groupe dont un transcript a disparu est garde tel quel (relu seul, il
+  compterait autrement l'historique recopie). Voir la section des rollouts plus bas.
 - Rien d'autre que des nombres, des identifiants, des empreintes et des signatures MinHash n'est garde : ni
   prompt, ni reponse, ni resultat d'outil en clair.
 
@@ -261,13 +266,25 @@ le rapport des tokens somme les releves par reponse, toutes pages comprises.
 
 Store construit par une version anterieure : chaque page y etait une session a part (session fantome au nom de la
 page, avec ses appels et ses tokens, absents de la vraie session). Le passage suivant (`collect`, `import-rollouts`)
-reconnait l'etat d'une telle page (son fil y est la page) et la relit en entier sous son fil ; une fois la page lue
-jusqu'au bout, le dossier de segments de la session fantome est DEPLACE (jamais supprime) dans
-`<home>/import/retired-sessions/codex/`, et un diagnostic `rollout_page_session_retired` le dit. Un dossier qui
-contient autre chose que des segments d'import de rollout est laisse en place (diagnostic `outcome: kept`). Les
-autres corrections de lecture (echecs d'exec, ancien format, heure du total du fil) ne s'appliquent qu'aux lignes
-lues apres la mise a jour : un fichier deja lu n'est pas relu (ses evenements garderaient leurs identifiants) ; un
-import dans un `--home` neuf les applique a tout.
+reconnait l'etat d'une telle page (son fil y est la page) et la relit en entier sous son fil. Le dossier de segments
+de la session fantome est DEPLACE (jamais supprime) dans `<home>/import/retired-sessions/codex/` AVANT la relecture
+de la page, et un diagnostic `rollout_page_session_retired` le dit (ligne a part dans `doctor`, pas une perte) : un
+passage borne qui ne relit qu'une partie de la page ne compte jamais ses appels deux fois. Si le deplacement est
+refuse (dossier ouvert sous Windows), la page garde son ancien etat et attend : le deplacement est retente a chaque
+passage, meme sans rollout modifie. Une relecture interrompue apres le deplacement reprend a sa position enregistree
+(le dossier deplace reste a part : le restaurer recompterait les appels deja relus). Un dossier qui contient autre
+chose que des segments d'import de rollout est laisse en place (diagnostic `outcome: kept`).
+
+Version du lecteur : l'etat de chaque fichier (`import/codex-rollouts.json`, et l'index des transcripts Claude Code)
+porte `reader`, la version des regles de lecture qui l'ont lu depuis son debut (2 depuis les echecs d'exec, l'ancien
+format Codex, l'heure du total du fil, et pour Claude Code le sens des reprises, les liens de sous-agents et les
+champs de signalement). Un fichier sans cette version a ete lu par une version precedente : la lecture incrementale
+ne le relit pas (ses evenements gardent leurs identifiants et le premier evenement garde gagne), donc ses erreurs
+restent. `sessions` et `doctor` le disent en une ligne, avec la commande qui corrige : `agentwatch reimport` (voir
+[installation.md](installation.md#mise-a-jour-dun-store-reimport)). Elle met de cote (deplace) les seuls segments
+d'IMPORT de la session (`-rollout`, `-transcript`) sous `<home>/import/retired-sessions/reimport/<client>/`, remet a
+zero l'etat de ses fichiers et les relit depuis le debut ; les segments des hooks restent en place. Un import dans un
+`--home` neuf applique aussi tout.
 
 | Ligne du rollout | Evenement AgentWatch |
 |---|---|

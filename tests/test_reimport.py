@@ -1,0 +1,521 @@
+"""Store construit par une version anterieure des lecteurs : version du lecteur par fichier, relecture sure
+(`agentwatch reimport`), sessions fantomes des pages retirees avant leur relecture, rang de depart d'une page, lignes
+de `sessions` et `doctor`.
+
+# * Cas SYNTHETIQUES minimaux reproduisant les cas reels du 2026-12-12 (store de la version 1.0.0 mis a jour) : echecs
+#   d'exec Codex absents apres la mise a jour (019a0b05, 01a16dec), reprise Claude lue a l'envers (2cd0fb76 a 0 appel,
+#   17cbec2b compte pour les deux), page de fil Codex relue en partie pendant qu'elle restait une session a part
+#   (01a0e860), page vue vide puis numerotee depuis 0 (01a0e85f). L'ancienne lecture est simulee en desactivant la
+#   correction pendant le premier import, puis en retirant la version du lecteur de l'etat (comme l'ecrivait 1.0.0).
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import tempfile
+import time
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import timedelta
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+from agentwatch import cli
+from agentwatch.collector import reimport as RI
+from agentwatch.collector import rollouts as R
+from agentwatch.collector import transcripts as T
+from agentwatch.collector.store import EventStore, session_key
+from agentwatch.config import load_config, set_hint_home
+from agentwatch.core.schema import empty_event
+from agentwatch.core.session import load_session
+from tests.test_codex_rollout_fixes import PAGE, ROOT, page_builder
+from tests.test_collect_claude_lineage import BASE, SID2, _LineageBase, _lines, _own
+from tests.test_collect_claude_transcripts import SID, Tx, _usage
+from tests.test_console import Fixture as ConsoleFixture
+from tests.test_rollouts import RolloutBuilder
+
+CHILD = "01a0bbbb-0000-7000-8000-0000000000c1"
+
+
+def _forget_caches() -> None:
+    """Comme un nouveau processus : index des transcripts et comptes notes oublies."""
+    for cache in (T._INDEX_CACHE, T._SAVED_AT, T._DIRTY, T._HOOK_CACHE):
+        cache.clear()
+    RI._NOTED.clear()
+
+
+class _CodexHome(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.home, self.sessions = root / "home", root / "sessions"
+        self.day = self.sessions / "2026" / "09" / "19"
+        self.day.mkdir(parents=True)
+        self.home.mkdir()
+        (self.home / "config.json").write_text(json.dumps({
+            "health": {"codex_sessions_dir": str(self.sessions)}, "rollouts": {"background_priority": False,
+                                                                              "auto_import": False},
+            "transcripts": {"auto_import": False, "claude_projects_dir": str(root / "projets")}}), encoding="utf-8")
+        self.cfg = load_config(self.home)
+        self.store = EventStore(self.home, self.cfg)
+        _forget_caches()
+
+    def tearDown(self) -> None:
+        _forget_caches()
+        set_hint_home(None)
+        self.tmp.cleanup()
+
+    def write(self, b: RolloutBuilder, page: str | None = None, hour: int = 10) -> str:
+        p = self.day / (f"rollout-2026-09-19T{hour:02d}-00-00-{b.thread_id}" + (f"_{page}" if page else "") + ".jsonl")
+        p.write_text(b.text(), encoding="utf-8", newline="\n")
+        return str(p)
+
+    def main(self, *argv: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err), mock.patch.object(cli, "_client_version", return_value=(None, None)), \
+                mock.patch("pathlib.Path.home", return_value=Path(self.tmp.name) / "userhome"):
+            code = cli.main(["--home", str(self.home), *argv])
+        return code, out.getvalue(), err.getvalue()
+
+    def calls(self, sid: str = ROOT) -> dict[str, str]:
+        v = load_session(self.store, "codex", session_key(sid), self.cfg)
+        return {c.call_id: c.status for c in v.calls}
+
+    def events(self, sid: str = ROOT) -> list[dict[str, Any]]:
+        return self.store.read_session_events("codex", session_key(sid))[0]
+
+    def keys(self) -> list[str]:
+        return sorted(k for _c, k, _ in self.store.iter_sessions())
+
+    def strip_readers(self) -> None:
+        """Etat tel que l'ecrivait la version 1.0.0 : aucune version de lecteur."""
+        state = R.load_state(str(self.home))
+        for st in state["files"].values():
+            st.pop("reader", None)
+        R.save_state(str(self.home), state)
+        _forget_caches()
+
+    def retired(self, client: str = "codex") -> list[Path]:
+        root = Path(RI.retired_root(self.home, client))
+        return sorted(root.iterdir()) if root.is_dir() else []
+
+
+# ---------------------------------------------------------------------------------------------- Codex
+class CodexReimportTests(_CodexHome):
+    def old_store(self) -> list[str]:
+        b = RolloutBuilder(ROOT).meta().turn("turn-1", "Lancer.")
+        b.exec_("call_off", [], output="code-mode host is disabled for this thread")
+        b.exec_("call_ok", [b.cmd("exec-a", "dir", "liste")], output="Script completed\nok")
+        b.fn("call_fn", None, "view_image", {"path": "x.png"}, '{"error": "not found"}')
+        b.end_turn("turn-1")
+        child = RolloutBuilder(CHILD, parent=ROOT).meta().turn("turn-c", "Sous-tache.")
+        child.exec_("call_c", [], output="Script failed\nTypeError: x")
+        child.end_turn("turn-c")
+        paths = [self.write(b), self.write(child, hour=11)]
+        # * lecture de la version 1.0.0 : echecs d'exec absents, erreur de fonction lue comme un succes (meme identifiant
+        #   d'evenement que la lecture corrigee : le premier garde gagne, une relecture sur place ne change rien)
+        with mock.patch.object(R, "exec_failure", lambda text: None), \
+                mock.patch.object(R, "_function_error", lambda text, tool: (None, None)):
+            self.assertEqual(R.import_rollouts(self.store, self.cfg, paths)["errors"], [])
+        self.strip_readers()
+        # * evenement de hook de la meme session, compacte en segment : jamais deplace ni relu
+        ev = empty_event()
+        ev.update(client="codex", session_id=ROOT, event_id="hook-1", phase="start", call_id="hook-call",
+                  tool_name="Bash", received_time_ns=time.time_ns() - 10**12)
+        self.store.write_event(ev)
+        self.store.compact_session("codex", session_key(ROOT))
+        return paths
+
+    def fresh_calls(self, paths: list[str]) -> dict[str, str]:
+        home = Path(self.tmp.name) / "neuf"
+        home.mkdir()
+        store = EventStore(home, self.cfg)
+        R.import_rollouts(store, self.cfg, paths)
+        v = load_session(store, "codex", session_key(ROOT), self.cfg)
+        return {c.call_id: c.status for c in v.calls}
+
+    def test_incremental_pass_keeps_old_events_and_reimport_fixes_them(self) -> None:
+        paths = self.old_store()
+        # * le defaut : rien n'est relu, les echecs d'exec restent invisibles
+        self.assertEqual(R.import_changed_rollouts(self.store, self.cfg)["files_read"], 0)
+        self.assertNotIn("call_off", self.calls())
+        self.assertNotEqual(self.calls()["call_fn"], "error")
+        self.assertEqual(RI.codex_readers(R.load_state(str(self.home)))["stale"], {ROOT})
+        code, out, err = self.main("reimport")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("codex : 1 session(s) relue(s)", out)
+        self.assertIn("plus aucune session a relire", out)
+        calls = self.calls()
+        self.assertEqual((calls["call_off"], calls["call_c"], calls["call_fn"]), ("error", "error", "error"))
+        self.assertEqual({k: v for k, v in calls.items() if k != "hook-call"}, self.fresh_calls(paths))
+        ids = [e["event_id"] for e in self.events()]
+        self.assertEqual(len(ids), len(set(ids)), "aucun evenement en double")
+        self.assertIn("hook-1", ids)
+        seg = self.home / "segments" / "codex" / session_key(ROOT)
+        self.assertTrue(any(n.startswith("segment-") and not n.endswith("-rollout.jsonl") for n in os.listdir(seg)),
+                        "segment des hooks garde en place")
+        self.assertTrue((seg / RI.MARKER_NAME).is_file())
+        # * rien n'est supprime : les anciens segments d'import sont mis de cote, une seule fois
+        moved = self.retired()
+        self.assertEqual(len(moved), 1)
+        self.assertTrue(all(n.endswith("-rollout.jsonl") for n in os.listdir(moved[0])))
+        state = R.load_state(str(self.home))
+        self.assertEqual({st.get("reader") for st in state["files"].values()}, {R.READER_VERSION})
+        self.assertNotIn("reimport", state)
+        self.assertEqual(self.main("reimport")[1].splitlines()[-1], "aucune session a relire")
+
+    def test_interrupted_reimport_resumes_without_moving_new_segments(self) -> None:
+        paths = self.old_store()
+        plan = RI.plan_codex(self.home, self.cfg)
+        self.assertEqual(RI.mark_codex(self.home, plan), 2)
+        # * interruption apres le premier fichier : le second garde sa marque
+        R.import_rollouts(self.store, self.cfg, paths[:1], max_bytes=0)
+        state = R.load_state(str(self.home))
+        self.assertTrue(state["reimport"][ROOT]["moved"])
+        self.assertEqual(sum(1 for st in state["files"].values() if st.get("reimport")), 1)
+        self.assertEqual(RI.codex_readers(state)["pending"], {ROOT})
+        self.assertIn("pas terminee", RI.notice(RI.stored_counts(self.home)) or "")
+        # * un passage du collecteur termine la relecture, quelle que soit la fenetre des fichiers
+        old = time.time_ns() - 30 * 86400 * 10**9
+        for p in paths:
+            os.utime(p, ns=(old, old))
+        R.import_changed_rollouts(self.store, self.cfg, days=1)
+        self.assertEqual(self.calls()["call_c"], "error")
+        self.assertEqual(len(self.retired()), 1, "segments de la relecture jamais deplaces")
+        ids = [e["event_id"] for e in self.events()]
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertNotIn("reimport", R.load_state(str(self.home)))
+        self.assertIsNone(RI.notice(RI.stored_counts(self.home)))
+
+    def test_session_with_a_missing_file_is_kept_and_counted(self) -> None:
+        paths = self.old_store()
+        os.unlink(paths[1])
+        code, out, _ = self.main("reimport")
+        self.assertEqual(code, 0)
+        self.assertIn("garde(e)s telle(s) quelle(s) (fichier source absent)", out)
+        self.assertEqual(self.retired(), [])
+        self.assertNotIn("call_off", self.calls(), "anciennes donnees gardees")
+        state = R.load_state(str(self.home))
+        self.assertEqual(state["reimport_kept"], [ROOT])
+        self.assertIsNone(RI.notice(RI.stored_counts(self.home)), "plus annoncee")
+        self.assertIn("gardees telles quelles par reimport", self.main("doctor", "--no-codex-trust")[1])
+
+    def test_dry_run_changes_nothing(self) -> None:
+        self.old_store()
+        before = Path(R.state_path(str(self.home))).read_bytes()
+        code, out, _ = self.main("reimport", "--dry-run")
+        self.assertEqual(code, 0)
+        self.assertIn(ROOT, out)
+        self.assertIn("rien n'a ete change", out)
+        self.assertEqual(Path(R.state_path(str(self.home))).read_bytes(), before)
+        self.assertEqual(self.retired(), [])
+
+    def test_sessions_and_doctor_say_it_in_one_line_only_when_needed(self) -> None:
+        self.old_store()
+        code, out, err = self.main("sessions")
+        self.assertEqual(code, 0)
+        lines = [ln for ln in err.splitlines() if "reimport" in ln]
+        self.assertEqual(len(lines), 1, err)
+        self.assertIn("1 session(s) importee(s) par une version precedente d'AgentWatch (codex 1)", lines[0])
+        self.assertIn("Sessions a relire :", self.main("doctor", "--no-codex-trust")[1])
+        self.assertEqual(self.main("reimport")[0], 0)
+        _forget_caches()
+        self.assertNotIn("reimport", self.main("sessions")[2])
+        self.assertNotIn("Sessions a relire", self.main("doctor", "--no-codex-trust")[1])
+
+    def test_new_store_is_never_announced(self) -> None:
+        b = RolloutBuilder(ROOT).meta().turn("turn-1", "Lancer.")
+        b.end_turn("turn-1")
+        R.import_rollouts(self.store, self.cfg, [self.write(b)])
+        self.assertEqual(json.loads(Path(RI.readers_path(self.home)).read_text())["codex"],
+                         {"stale": 0, "pending": 0, "kept": 0})
+        self.assertNotIn("reimport", self.main("sessions")[2])
+
+
+# ---------------------------------------------------------------------------------------------- pages Codex
+def _old_ids(orig: Any) -> Any:
+    def old(path: str) -> tuple[str | None, str | None]:
+        t, p = orig(path)
+        return (p or t), None            # * ancienne lecture du nom : le DERNIER identifiant, pris pour le fil
+    return old
+
+
+class PhantomPageTests(_CodexHome):
+    def old_phantom(self, responses: int = 1) -> list[str]:
+        base = RolloutBuilder(ROOT).meta().turn("turn-1", "Debut.")
+        base.exec_("call_1", [base.cmd("exec-a", "dir", "liste")])
+        base.end_turn("turn-1")
+        page = page_builder(base, ROOT)
+        page.turn("turn-2", "Suite.")
+        for i in range(responses):
+            page.exec_(f"call_p{i}", [page.cmd(f"exec-p{i}", "dir", "liste " * 40)])
+        page.end_turn("turn-2")
+        paths = [self.write(base), self.write(page, PAGE, hour=11)]
+        with mock.patch.object(R, "rollout_ids", _old_ids(R.rollout_ids)):
+            R.import_rollouts(self.store, self.cfg, paths)
+        self.assertEqual(self.keys(), sorted([session_key(ROOT), session_key(PAGE)]))
+        return paths
+
+    def test_phantom_is_retired_before_a_bounded_reread(self) -> None:
+        paths = self.old_phantom(responses=12)
+        out = R.import_rollouts(self.store, self.cfg, paths, max_bytes=2000)
+        self.assertGreaterEqual(out["more"], 1, "page relue en partie")
+        # * pendant la relecture, les appels de la page ne sont comptes que dans son fil
+        self.assertEqual(self.keys(), [session_key(ROOT)])
+        self.assertEqual(out.get("retired_sessions"), [PAGE])
+        for _ in range(50):
+            if not R.import_rollouts(self.store, self.cfg, paths, max_bytes=2000)["more"]:
+                break
+        self.assertTrue({f"exec-p{i}" for i in range(12)} <= set(self.calls()))
+
+    def test_refused_retirement_waits_and_is_retried_without_rollout_change(self) -> None:
+        paths = self.old_phantom()
+        real = R.retire_phantom_session
+        with mock.patch.object(R, "retire_phantom_session", return_value=("failed", None)):
+            out = R.import_changed_rollouts(self.store, self.cfg)
+        self.assertEqual(out["deferred"], 1)
+        # * page non relue : ses appels restent dans la seule session fantome (jamais comptes deux fois)
+        self.assertIn("exec-p0", self.calls(PAGE))
+        self.assertNotIn("exec-p0", self.calls(ROOT))
+        with mock.patch.object(R, "retire_phantom_session", side_effect=real):
+            out = R.import_changed_rollouts(self.store, self.cfg)
+        self.assertEqual(out.get("retired_sessions"), [PAGE])
+        self.assertEqual(self.keys(), [session_key(ROOT)])
+        self.assertIn("exec-p0", self.calls(ROOT))
+        self.assertNotIn("phantom_pages", R.load_state(str(self.home)))
+        self.assertEqual(len(paths), 2)
+
+    def test_pending_retirement_of_a_page_already_reread_is_done_without_opening_a_rollout(self) -> None:
+        paths = self.old_phantom()
+        # * etat laisse par la version precedente de la correction : page relue, fantome encore en attente
+        with mock.patch.object(R, "_retire", return_value=True):
+            R.import_rollouts(self.store, self.cfg, paths)
+        state = R.load_state(str(self.home))
+        state["phantom_pages"] = {R.state_key(paths[1]): PAGE}
+        R.save_state(str(self.home), state)
+        boom = AssertionError("rollout ouvert")
+        with mock.patch.object(R.RIO, "open_at", side_effect=boom), mock.patch.object(R, "open_rollout", side_effect=boom):
+            out = R.import_changed_rollouts(self.store, self.cfg)
+            self.assertEqual((out["files_read"], out.get("retired_sessions")), (0, [PAGE]))
+            self.assertEqual(self.keys(), [session_key(ROOT)])
+            self.assertNotIn("phantom_pages", R.load_state(str(self.home)))
+            # * passage sans rien en attente ni de nouveau : l'etat n'est pas reecrit
+            stamp = os.stat(R.state_path(str(self.home))).st_mtime_ns
+            R.import_changed_rollouts(self.store, self.cfg)
+            self.assertEqual(os.stat(R.state_path(str(self.home))).st_mtime_ns, stamp)
+
+    def test_reimport_of_a_session_with_a_phantom_page(self) -> None:
+        self.old_phantom()
+        self.strip_readers()
+        code, out, err = self.main("reimport")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.keys(), [session_key(ROOT)])
+        self.assertTrue({"exec-a", "exec-p0"} <= set(self.calls()))
+        self.assertTrue((self.home / "import" / "retired-sessions" / "codex" / session_key(PAGE)).is_dir())
+        idx = sorted(e["usage"]["index"] for e in self.events() if (e.get("usage") or {}).get("scope") == "response")
+        self.assertEqual(idx, list(range(len(idx))))
+
+
+class PageSeedTests(_CodexHome):
+    def base_and_page(self) -> tuple[RolloutBuilder, RolloutBuilder]:
+        base = RolloutBuilder(ROOT).meta().turn("turn-1", "Debut.")
+        base.exec_("call_1", [base.cmd("exec-a", "dir", "liste")])
+        base.end_turn("turn-1")
+        page = page_builder(base, ROOT)
+        page.turn("turn-2", "Suite.")
+        page.exec_("call_p", [page.cmd("exec-p", "dir", "liste")])
+        page.add("compacted", {"message": "resume", "window_number": 1, "replacement_history": []})
+        page.end_turn("turn-2")
+        return base, page
+
+    def indexes(self) -> list[int]:
+        return sorted(e["usage"]["index"] for e in self.events() if (e.get("usage") or {}).get("scope") == "response")
+
+    def test_page_seen_empty_first_keeps_the_numbering_of_its_base(self) -> None:
+        base, page = self.base_and_page()
+        pb = self.write(base)
+        pp = self.day / f"rollout-2026-09-19T11-00-00-{ROOT}_{PAGE}.jsonl"
+        pp.write_bytes(b"")                       # * Codex vient de creer le fichier, session_meta pas encore ecrit
+        R.import_rollouts(self.store, self.cfg, [pb, str(pp)])
+        self.write(page, PAGE, hour=11)
+        old = time.time_ns() + 10**9
+        os.utime(pp, ns=(old, old))
+        R.import_rollouts(self.store, self.cfg, [pb, str(pp)])
+        st = R.load_state(str(self.home))["files"][R.state_key(str(pp))]
+        self.assertEqual(st["index_base"], base.responses)
+        self.assertEqual(self.indexes(), list(range(base.responses + page.responses - 100)))
+
+    def test_truncated_page_keeps_its_starting_rank(self) -> None:
+        base, page = self.base_and_page()
+        pb, pp = self.write(base), self.write(page, PAGE, hour=11)
+        R.import_rollouts(self.store, self.cfg, [pb, pp])
+        key = R.state_key(pp)
+        first = R.load_state(str(self.home))["files"][key]
+        lines = Path(pp).read_text(encoding="utf-8").splitlines(keepends=True)
+        Path(pp).write_text("".join(lines[:2]), encoding="utf-8")      # * fichier remplace par un plus court
+        R.import_rollouts(self.store, self.cfg, [pb, pp])
+        st = R.load_state(str(self.home))["files"][key]
+        self.assertEqual((st["index_base"], st["window_base"], st["reader"]),
+                         (first["index_base"], first["window_base"], first["reader"]))
+
+    def test_restart_state_keeps_only_the_seed_and_the_reader(self) -> None:
+        self.assertEqual(R._restart_state({"index_base": 7, "window": 4, "window_base": 2, "offset": 99, "responses": 3}),
+                         {"index_base": 7, "window_base": 2, "window": 2})
+        self.assertEqual(R._restart_state({"offset": 5, "reader": 2}), {"reader": 2})
+
+
+# ---------------------------------------------------------------------------------------------- Claude Code
+def _reversed(orig: Any) -> Any:
+    def wrong(a: dict[str, Any], b: dict[str, Any]) -> bool | None:
+        v = orig(a, b)
+        return None if v is None else not v      # * sens de la copie lu a l'envers (1.0.0, dates des fichiers)
+    return wrong
+
+
+class ClaudeReimportTests(_LineageBase):
+    def setUp(self) -> None:
+        super().setUp()
+        _forget_caches()
+        self.write_config({"auto_import": False}, health={"codex_sessions_dir": str(Path(self.tmp.name) / "codex")},
+                          rollouts={"auto_import": False})
+
+    def tearDown(self) -> None:
+        _forget_caches()
+        set_hint_home(None)
+        super().tearDown()
+
+    def resume(self) -> None:
+        parent = Tx(start=BASE)
+        parent.prompt("A", "p1")
+        parent.text("r1", "un", _usage(3, 100, 0, 10), stop="end_turn")
+        parent.prompt("B", "p2")
+        parent.text("r2", "deux", _usage(2, 50, 100, 20), stop="end_turn")
+        own = _own(BASE + timedelta(hours=1), 1000, "C", "r3", 5)
+        self.put_lines(SID, _lines(parent, SID))
+        self.put_lines(SID2, _lines(parent, SID2) + _lines(own, SID2))
+
+    def strip_readers(self) -> None:
+        index = T.load_index(str(self.home))
+        for e in index["files"].values():
+            e.pop("reader", None)
+        T.save_index(str(self.home), index)
+        _forget_caches()
+
+    def main(self, *argv: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err), mock.patch.object(cli, "_client_version", return_value=(None, None)), \
+                mock.patch("pathlib.Path.home", return_value=Path(self.tmp.name) / "userhome"):
+            code = cli.main(["--home", str(self.home), *argv])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_reversed_resume_is_fixed_by_reimport(self) -> None:
+        self.resume()
+        with mock.patch.object(T, "_copy_direction", _reversed(T._copy_direction)):
+            self.run_import()
+        self.strip_readers()
+        # * hook de la session d'origine (segment compacte) : garde en place
+        store = EventStore(self.home, self.cfg)
+        ev = empty_event()
+        ev.update(client="claude-code", session_id=SID, event_id="hook-1", phase="start", call_id="hook-call",
+                  tool_name="Bash", received_time_ns=time.time_ns() - 10**12)
+        store.write_event(ev)
+        store.compact_session("claude-code", session_key(SID))
+        self.assertEqual((self.counted(self.home, self.cfg, SID)[0], self.counted(self.home, self.cfg, SID2)[0]),
+                         ([], ["r1", "r2", "r3"]), "le defaut reproduit : l'origine a 0 requete")
+        self.run_import()                         # * passage incremental : rien n'est relu, rien ne change
+        self.assertEqual(self.counted(self.home, self.cfg, SID)[0], [])
+        self.assertEqual(RI.claude_readers(T.load_index(str(self.home)))["stale"], {SID, SID2})
+        code, out, err = self.main("reimport", "--client", "claude-code")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("claude-code : 2 session(s) a relire", out)
+        self.assertIn("dont 1 groupe(s) de reprises relu(s) ensemble", out)
+        self.assertEqual((self.counted(self.home, self.cfg, SID)[0], self.counted(self.home, self.cfg, SID2)[0]),
+                         (["r1", "r2"], ["r3"]))
+        evs = store.read_session_events("claude-code", SID)[0]
+        ids = [e["event_id"] for e in evs]
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertIn("hook-1", ids)
+        totals = [e for e in evs if e.get("phase") == "usage" and e["usage"]["scope"] == "session"]
+        self.assertEqual(len(totals), 1, "total de session reecrit une fois")
+        self.assertEqual(len(os.listdir(RI.retired_root(self.home, "claude-code"))), 2)
+        index = T.load_index(str(self.home))
+        self.assertEqual({e.get("reader") for e in index["files"].values()}, {T.READER_VERSION})
+        self.assertFalse(any("reimport" in (s or {}) for s in index["sessions"].values()))
+        self.assertIn("plus aucune session a relire", out)
+
+    def test_resume_group_with_a_deleted_member_is_kept(self) -> None:
+        self.resume()
+        self.run_import()                         # * sens juste ; seule la version du lecteur manque
+        self.strip_readers()
+        os.unlink(self.slug / f"{SID}.jsonl")     # * Claude Code a efface l'origine
+        self.run_import()
+        code, out, _ = self.main("reimport", "--client", "claude-code")
+        self.assertEqual(code, 0)
+        self.assertIn("(transcript disparu)", out)
+        # * la copie relue seule compterait l'historique recopie, deja compte dans l'origine : gardee telle quelle
+        self.assertEqual(self.counted(self.home, self.cfg, SID2)[0], ["r3"])
+        self.assertFalse(Path(RI.retired_root(self.home, "claude-code")).exists())
+        self.assertIsNone(RI.notice(RI.stored_counts(self.home)))
+
+    def test_import_session_of_a_new_session_is_not_announced(self) -> None:
+        self.resume()
+        store = EventStore(self.home, self.cfg)
+        ev = empty_event()
+        ev.update(client="claude-code", session_id=SID, event_id="hook-1", phase="session_start",
+                  received_time_ns=time.time_ns() - 10**12)
+        store.write_event(ev)
+        self.assertEqual(self.main("import-transcripts", "--session", SID)[0], 0)
+        self.run_import()
+        self.assertNotIn(SID, RI.claude_readers(T.load_index(str(self.home)))["stale"])
+
+
+# ---------------------------------------------------------------------------------------------- doctor
+class DoctorDiagnosticsTests(_CodexHome):
+    def test_retired_phantom_is_not_a_collection_loss(self) -> None:
+        self.store.write_diagnostic("rollout_page_session_retired", {"client": "codex", "session": PAGE})
+        out = self.main("doctor", "--no-codex-trust")[1]
+        self.assertIn("- Incidents de collecte : aucun", out)
+        self.assertIn("- Sessions fantomes retirees (pages de fil Codex relues sous leur fil", out)
+        self.assertIn(") : 1", out)
+        self.store.write_diagnostic("rollout_bad_line", {"client": "codex"})
+        out = self.main("doctor", "--no-codex-trust")[1]
+        self.assertIn("- Incidents de collecte (pertes comptees, 1 plus recents) : {'rollout_bad_line': 1}", out)
+
+
+# ---------------------------------------------------------------------------------------------- console
+class ConsoleReimportTests(ConsoleFixture):
+    def test_reimported_session_is_read_again_from_scratch(self) -> None:
+        self.put(call_id="spool-call", received_time_ns=self.ns + 5)
+        folder = self.home / "segments" / "codex" / session_key("session")
+        folder.mkdir(parents=True, exist_ok=True)
+        old = [self.event(event_id="x1", call_id="old"), self.event(event_id="x2", call_id="gone")]
+        (folder / "segment-00000000000000000001-1-rollout.jsonl").write_text(
+            "".join(json.dumps(e) + "\n" for e in old), encoding="utf-8")
+        while self.reader.step()["read"]:
+            pass
+        # * relecture : anciens segments deplaces, nouveau segment au meme identifiant, marqueur
+        (folder / "segment-00000000000000000001-1-rollout.jsonl").unlink()
+        (folder / "segment-00000000000000000002-1-rollout.jsonl").write_text(
+            json.dumps(self.event(event_id="x1", call_id="new")) + "\n", encoding="utf-8")
+        (folder / "_reimport.json").write_text('{"time_ns": 1}', encoding="utf-8")
+        self.reader.full_rescan_s = 0
+        for _ in range(5):
+            self.reader.step()
+        with self.db.connect() as conn:
+            rows = dict(conn.execute("SELECT event_id, call_id FROM events").fetchall())
+        self.assertEqual(rows.get("x1"), "new")
+        self.assertNotIn("x2", rows)
+        self.assertEqual(sum(1 for v in rows.values() if v == "spool-call"), 1, "spool de la session relu")
+        # * marqueur inchange : la session n'est plus reprise
+        with self.db.connect() as conn:
+            before = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        self.reader.step()
+        with self.db.connect() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM events").fetchone()[0], before)
+
+
+if __name__ == "__main__":
+    unittest.main()
