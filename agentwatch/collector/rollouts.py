@@ -2674,20 +2674,38 @@ def _marked(files: dict[str, Any], sid: str) -> list[str]:
     return [k for k, st in files.items() if isinstance(st, dict) and st.get("reimport") and str(st["reimport"]) == sid]
 
 
+def _unreadable_marked(files: dict[str, Any], sid: str) -> list[str]:
+    """Fichiers marques d'une session qui ne pourront pas etre relus ici : disparus, ou compresses par Codex (fil
+    inactif) sans decompresseur (Python 3.11 a 3.13 sans le paquet zstandard, collecteur lance par un autre
+    interpreteur). L'import les saute : la relecture attendrait pour toujours, leurs anciens evenements absents du
+    store actif. A n'appeler que si le dossier des rollouts existe."""
+    zst_ok = None
+    out = []
+    for k in _marked(files, sid):
+        path = RIO.existing(k)
+        if path is not None and RIO.is_compressed(path):
+            zst_ok = zstd_support()[0] if zst_ok is None else zst_ok
+            if zst_ok:
+                continue
+        elif path is not None:
+            continue
+        out.append(k)
+    return out
+
+
 def _set_aside_for(store: EventStore, state: dict[str, Any], sid: str, out: dict[str, Any], cfg: dict[str, Any]) -> bool:
     """Session marquee pour relecture (`reimport`) : ses segments d'import de rollout sont mis de cote (deplaces, jamais
     supprimes) UNE fois, avant la lecture du PREMIER fichier de la session (marque ou non : sous-agent ne depuis la
     marque, fil jamais lu, base d'une page), dans le dossier fixe du travail, et l'etat est enregistre aussitot : les
     segments ecrits ensuite sont ceux de la relecture, jamais deplaces a leur tour. Juste avant : chaque fichier marque
-    doit encore exister, sinon la relecture est annulee (`undo_reimport`). False : rien n'est relu (deplacement refuse
-    pour l'instant, ou relecture annulee)."""
+    doit encore exister et pouvoir etre lu ici (`_unreadable_marked`), sinon la relecture est annulee
+    (`undo_reimport`). False : rien n'est relu (deplacement refuse pour l'instant, ou relecture annulee)."""
     from agentwatch.collector import reimport as RI
     job = state.setdefault("reimport", {}).setdefault(sid, {})
     if job.get("moved"):
         return True
     if os.path.isdir(longpath(sessions_dir(cfg))):        # ! dossier absent (disque non monte) : rien n'a disparu
-        gone = [k for k in _marked(state.get("files") or {}, sid) if RIO.existing(k) is None]
-        if gone:
+        if _unreadable_marked(state.get("files") or {}, sid):
             undo_reimport(store, state, sid, out)       # * gardee telle quelle (comptee, `doctor`)
             return False
     if not job.get("id"):
@@ -2788,7 +2806,8 @@ def undo_reimport(store: EventStore, state: dict[str, Any], sid: str, out: dict[
 
 
 def _settle_reimports(store: EventStore, state: dict[str, Any], cfg: dict[str, Any], out: dict[str, Any]) -> bool:
-    """Relectures commencees dont un fichier a disparu depuis la marque : annulees (`undo_reimport`), meme si plus aucun
+    """Relectures commencees dont un fichier a disparu depuis la marque, ou dont un fichier encore marque ne peut plus
+    etre lu ici (`_unreadable_marked` : compresse sans decompresseur) : annulees (`undo_reimport`), meme si plus aucun
     fichier de la session n'est a lire (sinon le travail ne finirait jamais). Seulement s'il y a un travail en cours."""
     jobs = state.get("reimport") or {}
     if not jobs or not os.path.isdir(longpath(sessions_dir(cfg))):
@@ -2796,9 +2815,10 @@ def _settle_reimports(store: EventStore, state: dict[str, Any], cfg: dict[str, A
     files = state.get("files") or {}
     changed = False
     for sid in list(jobs):
-        keys = _marked(files, sid) + [k for k in ((jobs[sid] or {}).get("prev") or {}) if k in files]
+        done = [k for k in ((jobs[sid] or {}).get("prev") or {}) if k in files]
         # * annulation commencee (1re etape faite) : terminee meme si le fichier est revenu depuis
-        if (jobs[sid] or {}).get("undo") or any(RIO.existing(k) is None for k in keys):
+        if ((jobs[sid] or {}).get("undo") or any(RIO.existing(k) is None for k in done)
+                or _unreadable_marked(files, str(sid))):
             changed = undo_reimport(store, state, str(sid), out) or changed
     return changed
 

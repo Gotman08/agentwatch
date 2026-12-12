@@ -603,11 +603,18 @@ def mark_for_reimport(home: str, session_ids: set[str], kept: set[str] = frozens
     numero fixe du dossier des anciens segments (`id`), groupe de reprises relu avec elle (`group`, `groups`). Une
     session deja en cours de relecture n'est pas marquee a nouveau (ses fichiers deja relus le restent). `kept` :
     sessions gardees telles quelles (fichier source absent ou illisible), plus annoncees. Rend le nombre de fichiers
-    marques. Sous le verrou du collecteur."""
+    marques. Sous le verrou du collecteur.
+    ! Groupe dont une session a perdu un fichier (`forgotten`, `stale_lost` : oublie depuis le plan) : jamais marque,
+      garde tel quel. Relu sans ce fichier (absent du travail, la mise de cote ne le verrait pas manquer), ses
+      evenements ne seraient plus que dans les segments mis de cote."""
     index = load_index(home)
     files, sessions = index["files"], index["sessions"]
-    fresh = {sid for sid in session_ids if not isinstance((sessions.get(sid) or {}).get("reimport"), dict)}
     group_of = {m: sorted(g) for g in (groups or []) for m in g}
+    lost = {sid for sid in session_ids
+            if any((sessions.get(m) or {}).get("forgotten") or (sessions.get(m) or {}).get("stale_lost")
+                   for m in group_of.get(sid, [sid]))}
+    fresh = {sid for sid in session_ids - lost if not isinstance((sessions.get(sid) or {}).get("reimport"), dict)}
+    kept = set(kept) | {sid for sid in lost if not isinstance((sessions.get(sid) or {}).get("reimport"), dict)}
     job_id = time.time_ns()
     prevs: dict[str, dict[str, Any]] = {}
     marked = 0
@@ -620,7 +627,7 @@ def mark_for_reimport(home: str, session_ids: set[str], kept: set[str] = frozens
     for sid in fresh:
         sess = sessions.setdefault(sid, {})
         saved = {n: v for n, v in sess.items() if n != "reimport"}
-        for name in ("dedupe", "stale_lost", "reimport_kept"):
+        for name in ("dedupe", "reimport_kept"):
             sess.pop(name, None)
         sess["reimport"] = {"moved": False, "id": job_id, "group": group_of.get(sid, [sid]), "prev": prevs.get(sid, {}),
                             "sess": saved}
@@ -632,13 +639,13 @@ def mark_for_reimport(home: str, session_ids: set[str], kept: set[str] = frozens
     return marked
 
 
-def settle_reimport(home: str, cfg: dict[str, Any], undo: list[list[str]] = ()) -> list[str]:
+def settle_reimport(home: str, cfg: dict[str, Any], undo: list[list[str]] = ()) -> tuple[list[str], bool]:
     """Avant de marquer (`agentwatch reimport`) : relectures commencees dont un fichier a disparu depuis la marque
     annulees (`_forget_missing`, puis les groupes `undo` vus par le plan), groupes dont plus aucun fichier n'est
-    marque termines. Rend les erreurs. Sous le verrou du collecteur."""
+    marque termines. Rend (erreurs, index change : le plan, fait avant, est a refaire). Sous le verrou du collecteur."""
     index = load_index(home)
     if not any(isinstance((s or {}).get("reimport"), dict) for s in index["sessions"].values()):
-        return []
+        return [], False
     store = EventStore(home, cfg)
     errors: list[str] = []
     before = json.dumps(index, sort_keys=True)
@@ -650,9 +657,10 @@ def settle_reimport(home: str, cfg: dict[str, Any], undo: list[list[str]] = ()) 
             _undo_group(store, index, members, errors, (), root)
     for sid in list(index["sessions"]):
         _end_group(index, sid)
-    if json.dumps(index, sort_keys=True) != before and not _save_now(home, index, errors):
+    changed = json.dumps(index, sort_keys=True) != before
+    if changed and not _save_now(home, index, errors):
         errors.append("etat de l'import non enregistre")
-    return errors
+    return errors, changed
 
 
 def _state_file(home: str, key: str) -> str:

@@ -23,9 +23,14 @@
 #   est illisible n'est pas relue : ses anciennes donnees restent, elle est comptee (`kept`) et n'est plus annoncee.
 #   Avant la marque : fichier connu de l'etat absent, fichier oublie par l'index (`forgotten`, ou source d'un
 #   evenement des segments que plus aucun fichier ne porte : store d'une version qui n'en gardait pas trace).
-#   Apres la marque (relecture interrompue puis fichier efface) : la relecture est ANNULEE (`undo`) : segments de la
-#   relecture partielle mis de cote a leur tour (`<session>-<id>-relecture`), anciens segments et etats remis en place.
-#   Chaque etape est reprise telle quelle apres une interruption (dossier fixe, deplacements refaits sans doublon).
+#   Apres la marque (relecture interrompue puis fichier efface, ou rollout marque compresse sans decompresseur ici) :
+#   la relecture est ANNULEE (`undo`) : segments de la relecture partielle mis de cote a leur tour
+#   (`<session>-<id>-relecture`), anciens segments et etats remis en place. Chaque etape est reprise telle quelle
+#   apres une interruption (dossier fixe, deplacements refaits sans doublon). `mark_claude` refait le plan si le
+#   reglage d'avant la marque a change l'index (fichier efface pendant la phase Codex) ; un groupe dont une session a
+#   perdu un fichier n'est jamais marque.
+# ! Dossier source absent en entier (disque non monte, HOME errone, store d'une autre machine) : rien n'a disparu, rien
+#   n'est relu ni garde ; les sessions restent a relire (et annoncees) jusqu'au retour du dossier.
 # * `sessions` et `doctor` disent en une ligne combien de sessions restent a relire ; le compte est garde dans
 #   `<home>/import/readers.json`, reecrit par l'import seulement quand il change (`note`).
 """
@@ -325,9 +330,18 @@ def _readable(path: str) -> bool:
     return True
 
 
+def _folder_absent(what: str, path: str, waiting: list[str]) -> list[str]:
+    """Ligne du plan : dossier source absent, rien n'est relu, les sessions restent a relire (et annoncees)."""
+    if not waiting:
+        return []
+    return [f"dossier des {what} absent ({path}) : rien n'est relu, {len(waiting)} session(s) restent a relire "
+            "(disque non monte, HOME ou dossier configure errone ?)"]
+
+
 def plan_codex(home: Any, cfg: dict[str, Any], session: str | None = None) -> dict[str, Any]:
     """Sessions Codex a relire : {"units": [{sessions, paths, keys, pending}], "kept": [{sessions, reason, files,
-    undo}]}. `undo` : relecture commencee dont un fichier a disparu depuis la marque, a annuler (`mark_codex`)."""
+    undo}], "waiting", "notes"}. `undo` : relecture commencee dont un fichier a disparu ou est devenu illisible depuis
+    la marque, a annuler (`mark_codex`). `waiting` : sessions laissees a relire, dossier des rollouts absent."""
     from agentwatch.collector import rollout_io as RIO
     from agentwatch.collector import rollouts as R
     state = R.load_state(_home_s(home))
@@ -361,16 +375,29 @@ def plan_codex(home: Any, cfg: dict[str, Any], session: str | None = None) -> di
                 root = R._root_of(p, state)       # * fil jamais lu de la session : lu avec elle
                 if root in wanted:
                     extra.setdefault(str(root), []).append(p)
-    present = os.path.isdir(longpath(R.sessions_dir(cfg)))     # ! dossier absent (disque non monte) : rien n'a disparu
-    units, kept = [], []
+    # ! Dossier des rollouts absent (disque non monte, HOME ou CODEX_HOME errone, store venu d'une autre machine) : rien
+    #   n'a disparu. Aucune session n'est gardee pour de bon (elle ne serait plus annoncee une fois le dossier revenu) :
+    #   rien n'est relu, chacune reste a relire ; une annulation commencee est finie (elle ne lit aucun rollout).
+    present = os.path.isdir(longpath(R.sessions_dir(cfg)))
+    units, kept, waiting = [], [], []
     for sid in sorted(wanted):
         g = groups[sid]
-        missing = [k for k in g["keys"] if k not in by_key and (not g["pending"] or RIO.existing(k) is None)]
+        job = (state.get("reimport") or {}).get(sid) or {}
+        if not present and not (g["pending"] and job.get("undo")):
+            waiting.append(sid)
+            continue
+        missing = [k for k in g["keys"] if present and k not in by_key and (not g["pending"] or RIO.existing(k) is None)]
         paths = [by_key[k] for k in g["keys"] if k in by_key] + extra.get(sid, [])
         if g["pending"]:
-            if (missing and present) or ((state.get("reimport") or {}).get(sid) or {}).get("undo"):
-                kept.append({"sessions": [sid], "reason": "fichier source disparu pendant la relecture : relecture annulee",
-                             "files": [os.path.basename(x) for x in missing][:5], "undo": True})
+            # * fichier marque devenu illisible depuis la marque (Codex compresse un fil inactif, aucun decompresseur
+            #   ici) : jamais relu, il ferait attendre la relecture pour toujours, ses anciens segments mis de cote
+            bad = [by_key[k] for k in g["keys"] if (files.get(k) or {}).get("reimport") and k in by_key
+                   and not _readable(by_key[k])]
+            if missing or bad or job.get("undo"):
+                kept.append({"sessions": [sid], "reason": ("fichier source illisible pendant la relecture : relecture "
+                                                           "annulee" if bad and not missing else "fichier source disparu "
+                                                           "pendant la relecture : relecture annulee"),
+                             "files": [os.path.basename(x) for x in missing + bad][:5], "undo": True})
                 continue
             units.append({"sessions": [sid], "keys": list(g["keys"]), "paths": paths, "pending": True})
             continue
@@ -380,62 +407,160 @@ def plan_codex(home: Any, cfg: dict[str, Any], session: str | None = None) -> di
                          "files": [os.path.basename(x) for x in (missing or bad)][:5]})
             continue
         units.append({"sessions": [sid], "keys": list(g["keys"]), "paths": paths, "pending": False})
-    return {"units": units, "kept": kept, "state": state, "cfg": cfg}
+    return {"units": units, "kept": kept, "state": state, "cfg": cfg, "waiting": waiting,
+            "notes": _folder_absent("rollouts", R.sessions_dir(cfg), waiting)}
 
 
 # * Sources des evenements d'un segment d'import de transcript : `evidence.source.file` (nom du transcript), sinon
-#   l'agent (debut de session, totaux d'usage, debut de sous-agent n'ont pas de ligne source). Lecture par motif,
-#   6 fois plus rapide que json.loads (constate le 2026-12-12 : 77 Mo en 0,6 s au lieu de 3,3 s sur le Raspberry Pi) ;
-#   une ligne d'une autre forme est relue en JSON.
-_SOURCE_FILE_RE = re.compile(rb'"source":\{"file":"([^"\\]*)"')
-_AGENT_ID_RE = re.compile(rb'"agent_id":(?:null|"([^"\\]*)")')
+#   l'agent (debut de session, totaux d'usage, debut de sous-agent n'ont pas de ligne source).
+# * Cout (constate le 2026-12-12 sur le Raspberry Pi, 564 Mo de segments Claude, 136 sessions a relire) : lu ligne a
+#   ligne avec une expression reguliere, le plan prenait 15 s (39 s a froid) au lieu de 1,6 s. Chaque segment est donc
+#   lu par blocs, et la source de chaque ligne cherchee depuis sa fin, ou elle se trouve (590 Mo du store reel : 1,3 s
+#   au lieu de 4,5 s a chaud, memes sources pour chacun des 239 segments) ; une ligne d'une autre forme est relue en
+#   JSON. Puis les sources de chaque segment sont gardees (`import/reimport-sources.json`, simple cache recalculable)
+#   sous son nom, sa taille et sa date : un segment n'est jamais reecrit, un second plan (`--dry-run` puis `reimport`,
+#   plan refait par `mark_claude`) ne relit que les segments nouveaux ou changes.
+_SOURCE_MARK = b'"source":{'
+_FILE_KEY = b'"file":"'
+_MARK_LEN, _FILE_AT = len(_SOURCE_MARK), len(_SOURCE_MARK) + len(_FILE_KEY)
+_AGENT_ID_RE = re.compile(rb'"agent_id":(?:null|"([^"\\\n]*)")')
+_SCAN_BLOCK = 8 * 1024 * 1024
+SOURCES_NAME = "reimport-sources.json"
+SOURCES_VERSION = 1
 
 
-def _segment_sources(store: EventStore, session_id: str) -> tuple[set[str], set[str]]:
-    """(fichiers sources, agents sans fichier source) des evenements des segments d'import de transcript d'une session."""
+def sources_path(home: Any) -> str:
+    return os.path.join(_home_s(home), "import", SOURCES_NAME)
+
+
+def _load_sources(home: Any) -> dict[str, Any]:
+    try:
+        with open(longpath(sources_path(home)), "rb") as fh:
+            obj = json.loads(fh.read())
+    except (OSError, ValueError):
+        return {}
+    segs = obj.get("segments") if isinstance(obj, dict) and obj.get("v") == SOURCES_VERSION else None
+    return segs if isinstance(segs, dict) else {}
+
+
+def _save_sources(home: Any, old: dict[str, Any], new: dict[str, Any]) -> None:
+    if new == old:
+        return
+    try:
+        if new:
+            atomic_write_json(sources_path(home), {"v": SOURCES_VERSION, "segments": new}, fsync=False)
+        else:
+            os.unlink(longpath(sources_path(home)))
+    except OSError:
+        pass          # ? simple cache : les segments seront relus au prochain plan
+
+
+def _json_source(line: bytes, files: set[str], agents: set[str]) -> None:
+    """Ligne d'une autre forme, relue en JSON : son fichier source, sinon son agent."""
+    try:
+        ev = json.loads(line)
+    except ValueError:
+        return
+    if not isinstance(ev, dict):
+        return
+    src = (ev.get("evidence") or {}).get("source") if isinstance(ev.get("evidence"), dict) else None
+    if isinstance(src, dict) and isinstance(src.get("file"), str):
+        files.add(src["file"])
+    elif isinstance(ev.get("agent_id"), str):
+        agents.add(ev["agent_id"])
+
+
+def _scan_lines(data: bytes, files: set[str], agents: set[str]) -> None:
+    """Sources d'un bloc de lignes entieres, meme resultat qu'une lecture ligne a ligne. La source est la derniere cle
+    d'un evenement : cherchee depuis la fin de chaque ligne (quelques dizaines d'octets lus), sans expression
+    reguliere ; une ligne sans source donne son agent ; une source d'une autre forme est relue en JSON."""
+    find, rfind, size = data.find, data.rfind, len(data)
+    names: set[bytes] = set()
+    start = 0
+    while start < size:
+        end = find(b"\n", start)
+        if end == -1:
+            end = size
+        if end > start:
+            p = rfind(_SOURCE_MARK, start, end)
+            if p == -1:
+                a = _AGENT_ID_RE.search(data, start, end)
+                if a is None:
+                    _json_source(data[start:end], files, agents)
+                elif a.group(1):
+                    agents.add(a.group(1).decode("utf-8", "replace"))
+            else:
+                q = p + _FILE_AT
+                e = find(b'"', q, end) if data.startswith(_FILE_KEY, p + _MARK_LEN) else -1
+                if e != -1 and find(b"\\", q, e) == -1:
+                    names.add(data[q:e])
+                else:
+                    _json_source(data[start:end], files, agents)
+        start = end + 1
+    files.update(n.decode("utf-8", "replace") for n in names)
+
+
+def _scan_segment(path: str) -> tuple[set[str], set[str]]:
+    """(fichiers sources, agents sans fichier source) des evenements d'un segment, lu par blocs de lignes entieres."""
+    files: set[str] = set()
+    agents: set[str] = set()
+    rest = b""
+    with open(longpath(path), "rb") as fh:
+        while True:
+            block = fh.read(_SCAN_BLOCK)
+            data = rest + block if rest else block
+            if not block:
+                if data:
+                    _scan_lines(data, files, agents)      # * derniere ligne sans fin de ligne
+                return files, agents
+            cut = data.rfind(b"\n") + 1
+            if not cut:
+                rest = data               # * ligne plus longue qu'un bloc
+                continue
+            rest = data[cut:]
+            _scan_lines(data[:cut] if rest else data, files, agents)
+
+
+def _segment_sources(store: EventStore, session_id: str, cache: dict[str, Any] | None = None,
+                     keep: dict[str, Any] | None = None) -> tuple[set[str], set[str]]:
+    """(fichiers sources, agents sans fichier source) des evenements des segments d'import de transcript d'une session.
+    `cache` : sources deja lues par segment (`<session>/<segment>` : [taille, date ns, fichiers, agents]) ; `keep` :
+    recoit l'entree de chaque segment lu ou retrouve (cache a enregistrer)."""
     from agentwatch.collector import transcripts as T
-    seg = os.path.join(store.segments_s, CLIENT_CLAUDE_CODE, session_key(session_id))
+    skey = session_key(session_id)
+    seg = os.path.join(store.segments_s, CLIENT_CLAUDE_CODE, skey)
     files: set[str] = set()
     agents: set[str] = set()
     for name in T._transcript_segments(store, session_id):
+        path = os.path.join(seg, name)
         try:
-            fh = open(longpath(os.path.join(seg, name)), "rb")
+            st = os.stat(longpath(path))
         except OSError:
             continue
-        with fh:
-            for line in fh:
-                m = _SOURCE_FILE_RE.search(line)
-                if m is not None:
-                    files.add(m.group(1).decode("utf-8", "replace"))
-                    continue
-                if b'"source":{' not in line:
-                    a = _AGENT_ID_RE.search(line)
-                    if a is not None:
-                        if a.group(1):
-                            agents.add(a.group(1).decode("utf-8", "replace"))
-                        continue
-                try:
-                    ev = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(ev, dict):
-                    continue
-                src = (ev.get("evidence") or {}).get("source") if isinstance(ev.get("evidence"), dict) else None
-                if isinstance(src, dict) and isinstance(src.get("file"), str):
-                    files.add(src["file"])
-                elif isinstance(ev.get("agent_id"), str):
-                    agents.add(ev["agent_id"])
+        key = f"{skey}/{name}"
+        entry = (cache or {}).get(key)
+        if not (isinstance(entry, list) and len(entry) == 4 and entry[:2] == [st.st_size, st.st_mtime_ns]):
+            try:
+                found, seen = _scan_segment(path)
+            except OSError:
+                continue
+            entry = [st.st_size, st.st_mtime_ns, sorted(found), sorted(seen)]
+        files.update(entry[2])
+        agents.update(entry[3])
+        if keep is not None:
+            keep[key] = entry
     return files, agents
 
 
-def _unread_sources(store: EventStore, group: list[str], rows: dict[str, list[dict[str, Any]]]) -> list[str]:
+def _unread_sources(store: EventStore, group: list[str], rows: dict[str, list[dict[str, Any]]],
+                    cache: dict[str, Any] | None = None, keep: dict[str, Any] | None = None) -> list[str]:
     """Sources d'evenements deja importes d'un groupe qu'aucun transcript present ne relirait (fichier efface et oublie
     par une version qui n'en gardait pas trace) : la relecture les perdrait. Lit les segments (plan seulement)."""
     out: list[str] = []
     for m in group:
         names = {os.path.basename(r["path"]) for r in rows.get(m, [])}
         agents = {str(r["agent_id"]) for r in rows.get(m, []) if r.get("agent_id")}
-        files, seen_agents = _segment_sources(store, m)
+        files, seen_agents = _segment_sources(store, m, cache, keep)
         out += sorted((files - names) | {f"agent-{a}.jsonl" for a in seen_agents - agents})
     return out
 
@@ -445,13 +570,17 @@ def plan_claude(home: Any, cfg: dict[str, Any], session: str | None = None) -> d
     reason, files, undo}]}. Un groupe est garde tel quel si un de ses transcripts manque : connu de l'index et absent,
     oublie par l'index (`forgotten`, `stale_lost`), ou source d'un evenement de ses segments qu'aucun transcript
     present ne porte (store d'une version qui ne gardait pas trace des fichiers oublies). Relecture commencee dont un
-    transcript a disparu depuis : `undo` (annulee par `mark_claude`)."""
+    transcript a disparu depuis : `undo` (annulee par `mark_claude`). Dossier des projets absent : rien n'est relu ni
+    garde, les sessions restent a relire (`waiting`, `notes`)."""
     from agentwatch.collector import transcripts as T
     index = T.load_index(_home_s(home))
     files, sessions = index["files"], index["sessions"]
     found = T.discover_transcripts(cfg)
     store = EventStore(_home_s(home), cfg)
     projects = os.path.abspath(str(T.claude_projects_dir(cfg)))
+    present = os.path.isdir(longpath(projects))      # ! voir `plan_codex` : dossier absent, rien n'a disparu
+    cache = _load_sources(home)
+    keep: dict[str, Any] = {}
     rows: dict[str, list[dict[str, Any]]] = {}
     for r in found.values():
         rows.setdefault(str(r["session_id"]), []).append(r)
@@ -508,7 +637,7 @@ def plan_claude(home: Any, cfg: dict[str, Any], session: str | None = None) -> d
         members.setdefault(find(sid), set()).add(sid)
     wanted = {sid for sid in stale | pending if not session or sid.startswith(session)}
     done: set[str] = set()
-    units, kept = [], []
+    units, kept, waiting = [], [], []
     for sid in sorted(wanted):
         root = find(sid)
         if root in done:
@@ -516,13 +645,16 @@ def plan_claude(home: Any, cfg: dict[str, Any], session: str | None = None) -> d
         done.add(root)
         group = sorted(members[root])
         busy = any(m in pending for m in group)
+        undoing = any(((sessions.get(m) or {}).get("reimport") or {}).get("undo") for m in group)
+        if not present and not (busy and undoing):
+            waiting += [m for m in group if m in stale | pending]
+            continue
         lost = [m for m in group if (sessions.get(m) or {}).get("stale_lost") or (sessions.get(m) or {}).get("forgotten")]
         gone = [k for m in group for k in entries.get(m, []) if k not in found]
         absent = [m for m in group if m not in rows]
         paths = [r["path"] for m in group for r in rows.get(m, [])]
         if busy:
             vanished = T._missing_files(index, [m for m in group if m in pending], projects)     # * absence constatee
-            undoing = any(((sessions.get(m) or {}).get("reimport") or {}).get("undo") for m in group)
             if vanished or undoing:     # * annulation commencee : terminee meme si le fichier est revenu depuis
                 kept.append({"sessions": group, "reason": "transcript disparu pendant la relecture : relecture annulee",
                              "files": [os.path.basename(k) for k in vanished][:5], "undo": True})
@@ -536,19 +668,22 @@ def plan_claude(home: Any, cfg: dict[str, Any], session: str | None = None) -> d
                          "files": ([os.path.basename(k) for k in gone] or [m[:8] for m in lost + absent]
                                    or [os.path.basename(p) for p in bad])[:5]})
             continue
-        unread = _unread_sources(store, group, rows)
+        unread = _unread_sources(store, group, rows, cache, keep)
         if unread:
             kept.append({"sessions": group, "reason": "transcript disparu (evenements deja importes d'un fichier absent)",
                          "files": unread[:5]})
             continue
         units.append({"sessions": group, "paths": paths, "pending": False})
+    # * cache des sources : celles des segments lus par ce plan (plan d'une seule session : les autres gardees)
+    _save_sources(home, cache, {**cache, **keep} if session else keep)
     # * Session dont tous les transcripts ont disparu apres une lecture anterieure : rien a relire, comptee.
-    listed = {m for unit in units + kept for m in unit["sessions"]}
+    listed = {m for unit in units + kept for m in unit["sessions"]} | set(waiting)
     for sid, s in sessions.items():
         if (isinstance(s, dict) and s.get("stale_lost") and sid not in listed and sid not in entries and sid not in rows
                 and (not session or sid.startswith(session))):
             kept.append({"sessions": [sid], "reason": "transcripts disparus", "files": []})
-    return {"units": units, "kept": kept, "cfg": cfg}
+    return {"units": units, "kept": kept, "cfg": cfg, "session": session, "waiting": waiting,
+            "notes": _folder_absent("transcripts", projects, waiting)}
 
 
 # --------------------------------------------------------------------------- marque et relecture
@@ -606,12 +741,25 @@ def run_codex(store: EventStore, cfg: dict[str, Any], plan: dict[str, Any], sink
 
 def mark_claude(home: Any, plan: dict[str, Any]) -> int:
     """Annule d'abord les relectures commencees dont un transcript a disparu depuis la marque (`undo`), puis marque les
-    groupes a relire (chaque travail note son groupe) et compte les sessions gardees. Rend le nombre de fichiers
-    marques."""
+    groupes a relire (chaque travail note son groupe) et compte les sessions gardees. Le reglage a change l'index :
+    plan refait, `plan["units"]` mis a jour, groupes devenus a garder dans `plan["late_kept"]`. Rend le nombre de
+    fichiers marques."""
     from agentwatch.collector import transcripts as T
     undo = [unit["sessions"] for unit in plan["kept"] if unit.get("undo")]
-    errors = T.settle_reimport(_home_s(home), plan.get("cfg") or {}, undo)
+    errors, changed = T.settle_reimport(_home_s(home), plan.get("cfg") or {}, undo)
     plan.setdefault("errors", []).extend(errors)
+    plan["late_kept"] = []
+    if changed:
+        # ! Le plan precede le reglage (et toute la phase Codex de `reimport`) : un groupe annule par le reglage
+        #   (transcript efface depuis le plan) ou dont un fichier vient d'etre oublie serait marque de nouveau sans ce
+        #   fichier, puis relu sans lui : ses evenements ne seraient plus que dans les segments mis de cote. Plan refait
+        #   sur l'index d'apres ; seuls les groupes deja prevus sont marques, ceux devenus a garder sont comptes.
+        planned = {s for unit in plan["units"] for s in unit["sessions"]}
+        listed = {s for unit in plan["kept"] for s in unit["sessions"]}
+        again = plan_claude(home, plan.get("cfg") or {}, plan.get("session"))
+        plan["units"] = [u for u in again["units"] if set(u["sessions"]) & planned and not set(u["sessions"]) & listed]
+        plan["late_kept"] = [k for k in again["kept"] if set(k["sessions"]) & planned]
+        plan["kept"] = plan["kept"] + plan["late_kept"]
     wanted = {s for unit in plan["units"] for s in unit["sessions"]}
     kept = {s for unit in plan["kept"] for s in unit["sessions"] if not unit.get("undo")}
     return T.mark_for_reimport(_home_s(home), wanted, kept, [unit["sessions"] for unit in plan["units"]])

@@ -207,10 +207,12 @@ et par session, et marqueurs d'inventaire du contexte. Etat de lecture : `<home>
   la session, `forgotten`, avec la premiere requete d'un transcript principal, `forgotten_head`, qui garde la session
   dans son groupe), quelle que soit la version du lecteur qui l'avait lu ; store d'une version qui n'en gardait pas
   trace : fichier source (`evidence.source.file`) ou sous-agent d'un evenement des segments qu'aucun transcript
-  present ne porte (lecture des segments par le plan de `reimport` seulement, jamais par l'import ni `sessions`). Un
-  transcript efface APRES la marque (relecture interrompue) annule la relecture du groupe : chaque session redevient
-  ce qu'elle etait (voir [installation.md](installation.md#mise-a-jour-dun-store-reimport)). Voir la section des
-  rollouts plus bas.
+  present ne porte (lecture des segments par le plan de `reimport` seulement, jamais par l'import ni `sessions` ; ce
+  qu'il y trouve est garde par segment, `import/reimport-sources.json`). Un transcript efface APRES la marque
+  (relecture interrompue) annule la relecture du groupe : chaque session redevient ce qu'elle etait (voir
+  [installation.md](installation.md#mise-a-jour-dun-store-reimport)) ; un groupe dont une session a perdu un fichier
+  (`forgotten`, `stale_lost`) n'est jamais marque. Dossier des projets absent en entier : rien n'est relu ni garde,
+  les sessions restent a relire. Voir la section des rollouts plus bas.
 - Version du lecteur d'un transcript : dans son entree d'index et dans son etat de lecture
   (`import/claude-transcripts/<empreinte>.json`), ecrit juste apres les segments ; l'index n'est enregistre que toutes
   les 30 s pendant un rattrapage. Un arret entre les deux (coupure) laisse un etat sans entree : la version est celle
@@ -300,7 +302,9 @@ zero l'etat de ses fichiers et les relit depuis le debut ; les segments des hook
 lieu avant la lecture du PREMIER fichier de la session, marque ou non (sous-agent ne depuis la marque, base d'une
 page jamais lue) : des segments ecrits avant lui partiraient avec les anciens. Un fichier de la session efface apres
 la marque annule la relecture (Codex : fil archive ou efface ; l'etat d'avant la marque est garde dans la marque,
-`prev` ; la session fantome d'une page deja relue revient avec l'ancien etat de la page). Une annulation commencee
+`prev` ; la session fantome d'une page deja relue revient avec l'ancien etat de la page), de meme qu'un rollout encore
+marque devenu illisible ici (compresse en `.jsonl.zst` sans decompresseur) : saute a chaque passage, il ferait
+attendre la relecture pour toujours, ses anciens evenements hors du store actif. Une annulation commencee
 est terminee avant toute lecture, meme si le fichier revient. Un import dans un `--home` neuf applique aussi tout.
 
 | Ligne du rollout | Evenement AgentWatch |

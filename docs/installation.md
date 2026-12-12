@@ -212,13 +212,24 @@ agentwatch reimport --client codex --session 019a0b05   # une partie seulement
   Claude Code ou Codex apres sa lecture) compte comme absent, meme s'il avait ete lu par une version precedente
   d'AgentWatch qui n'en gardait pas trace (le plan lit alors les sources des segments). Les groupes de reprises Claude
   Code sont relus ensemble.
-- Fichier efface APRES la marque (relecture interrompue, puis nettoyage du client) : la relecture est ANNULEE. Les
-  segments deja relus vont sous `<session>-<numero>-relecture` (jamais supprimes), les anciens segments et etats
-  reviennent, la session redevient ce qu'elle etait et elle est comptee comme gardee. Le collecteur le fait aussi.
+- Dossier source absent en entier (disque non monte, HOME, CODEX_HOME ou dossier configure errone, store copie depuis
+  une autre machine) : rien n'est relu et rien n'est garde, `reimport` le dit (`dossier des rollouts absent`,
+  `dossier des transcripts absent`) et les sessions restent annoncees comme a relire. Une fois le dossier revenu,
+  relancer `reimport`.
+- Fichier efface APRES la marque (relecture interrompue, puis nettoyage du client), ou rollout encore a relire devenu
+  illisible ici (Codex l'a compresse en `.jsonl.zst` et ni `compression.zstd` ni le paquet zstandard ne sont
+  disponibles) : la relecture est ANNULEE. Les segments deja relus vont sous `<session>-<numero>-relecture` (jamais
+  supprimes), les anciens segments et etats reviennent, la session redevient ce qu'elle etait et elle est comptee
+  comme gardee. Le collecteur le fait aussi. `reimport` relit l'etat juste avant de marquer les transcripts Claude
+  Code (apres la phase Codex, qui peut durer) : un transcript efface entre le plan et la marque garde son groupe tel
+  quel, jamais relu sans lui.
 - Interruption (Ctrl+C, arret, coupure de courant) a n'importe quelle etape : relancer `reimport`, ou le collecteur,
   reprend la ou elle s'est arretee. Le deplacement est fait une fois par session, dans son dossier fixe, et
   enregistre aussitot : les segments de la relecture ne sont jamais deplaces a leur tour, et un deplacement coupe se
   termine dans le meme dossier. Une annulation coupee reprend a son etape.
+- Le plan (`--dry-run` compris) lit une fois les segments d'import Claude Code des sessions a relire (sources des
+  evenements, pour reperer un fichier oublie) et garde ce qu'il y a trouve par segment dans
+  `import/reimport-sources.json` (simple cache, supprimable) : `reimport` apres `--dry-run` ne les relit pas.
 - Duree : celle d'un premier import (environ 15 min pour 1 Go de store sur un Raspberry Pi). Espace : les anciens
   segments gardes doublent a peu pres la place des segments d'import, jusqu'a ce que vous supprimiez
   `import/retired-sessions` vous-meme.
@@ -257,6 +268,8 @@ bureau empaquetee (MSIX) y redirige ses ecritures (`doctor` le signale).
   import/claude-transcripts.json et import/claude-transcripts/<sha>.json
                                  etat de lecture des transcripts
   import/readers.json            sessions lues par une version precedente des lecteurs, par client (supprimable,
+                                 recalcule)
+  import/reimport-sources.json   sources des evenements des segments lus par le plan de `reimport` (supprimable,
                                  recalcule)
   import/retired-sessions/       segments mis de cote, jamais supprimes : codex/<session> (sessions fantomes des
                                  pages), reimport/<client>/<session>-<ns> (anciens segments d'import)
