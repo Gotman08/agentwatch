@@ -46,16 +46,18 @@ def project_matches(needle: str | None, project_dir: Any) -> bool:
 
 
 ROWS_CACHE = ("index", "session-rows.json")
-# * 2 : lignes liees au code et a la configuration (cle `env`, la meme que index/derived) ; celles de 1.0.0, calculees
-#   par un code d'analyse plus ancien (statut de sortie relu, entre autres), sont recalculees une fois.
-ROWS_VERSION = 2
+# * 2 : lignes liees au code et a la configuration (cle `env`) ; celles de 1.0.0, calculees par un code d'analyse plus
+#   ancien (statut de sortie relu, entre autres), sont recalculees une fois.
+# * 3 : signature d'une ligne = resume et fichiers de la session (`derived_cache.row_sig`) ; cle `env` restreinte aux
+#   reglages qu'une ligne lit (`derived_cache.rows_key`).
+ROWS_VERSION = 3
 
 
 def read_rows(home: str, env: str | None) -> dict[str, Any]:
     """{"<client>/<cle>": {"sig", "row"}} de `index/session-rows.json` s'il est de cette version d'AgentWatch, de ce
-    format et de l'environnement `env` (`derived_cache.rows_key(cfg)` : code source, configuration, emplacements
-    relus) ; sinon {}. Sans cette cle, une correction du code sans changement de version laissait `sessions` et le
-    filtre `--project` (trends, proposals, mcp, compare) sur des lignes calculees par l'ancien code."""
+    format et de l'environnement `env` (`derived_cache.rows_key(cfg)` : code source, reglages lus par une ligne,
+    emplacements relus) ; sinon {}. Sans cette cle, une correction du code sans changement de version laissait
+    `sessions` et le filtre `--project` (trends, proposals, mcp, compare) sur des lignes calculees par l'ancien code."""
     import json
     import os
 
@@ -86,16 +88,17 @@ def list_sessions(store: EventStore, cfg: dict[str, Any], client: str | None = N
     """Resume de chaque session, la plus recente d'abord ; `limit` : les N plus recentes seulement.
 
     # * Ordre et choix des N sessions d'apres l'heure du dernier evenement tenue par l'index des segments (aucune
-    #   session ouverte pour trier). Ligne d'une session gardee dans `<home>/index/session-rows.json` tant que son
-    #   resume (nombre d'evenements, premiere et derniere heure) ne change pas, ni le code ni la configuration
-    #   (`read_rows`) : sinon 333 sessions reelles = 24 s de reconstruction a chaque `agentwatch sessions`. Ligne d'une
-    #   lecture empechee (store.ReadFailure) jamais gardee. Simple cache, supprimable."""
+    #   session ouverte pour trier). Ligne d'une session gardee dans `<home>/index/session-rows.json` tant que sa
+    #   signature (`derived_cache.row_sig` : resume et fichiers de la session ; un `reimport` la change) est la meme, ni
+    #   le code ni les reglages qu'elle lit (`read_rows`) : sinon 333 sessions reelles = 24 s de reconstruction a chaque
+    #   `agentwatch sessions`. Ligne d'une lecture empechee (store.ReadFailure) ou d'une session modifiee pendant la
+    #   lecture jamais gardee. Simple cache, supprimable."""
     import os
 
     from agentwatch import __version__
     from agentwatch.collector import session_index as SI
-    from agentwatch.collector.store import atomic_write_json, longpath, read_failed
-    from agentwatch.reports.derived_cache import rows_key
+    from agentwatch.collector.store import atomic_write_json, longpath
+    from agentwatch.reports import derived_cache as DC
     home = store.home_s
     summaries = SI.store_summaries(home)
     # * Activite reelle d'abord (derniere heure d'evenement) ; une session sans autre date que celle d'un import
@@ -106,24 +109,27 @@ def list_sessions(store: EventStore, cfg: dict[str, Any], client: str | None = N
     if limit:
         keys = keys[:limit]
     path = os.path.join(home, *ROWS_CACHE)
-    env = rows_key(cfg)
+    env = DC.rows_key(cfg)
     cached = read_rows(home, env)
     rows: list[dict[str, Any]] = []
     changed = False
     for c, skey in keys:
         summ = summaries[(c, skey)]
-        sig = [summ.get("count"), summ.get("first_ns"), summ.get("last_ns"), summ.get("import_last_ns")]
         name = f"{c}/{skey}"
         hit = cached.get(name)
-        if isinstance(hit, dict) and hit.get("sig") == sig and isinstance(hit.get("row"), dict):
+        if (isinstance(hit, dict) and isinstance(hit.get("row"), dict) and hit.get("sig") is not None
+                and hit["sig"] == DC.current_row_sig(home, c, skey, summ)):
             rows.append(hit["row"])
             continue
-        view = load_session(store, c, skey, cfg)
+        view, files = DC.load_signed(store, cfg, c, skey)
         row = _row(c, skey, view)
         rows.append(row)
-        if summ.get("complete") and not read_failed(view.warnings):
+        sig = DC.row_sig(summ, files)
+        if summ.get("complete") and sig is not None:
             cached[name] = {"sig": sig, "row": row}
             changed = True
+        elif cached.pop(name, None) is not None:
+            changed = True      # * ligne perimee : retiree, comme celle d'une session disparue
         del view
     live = {f"{c}/{k}" for c, k in summaries}
     stale = [k for k in cached if k not in live]

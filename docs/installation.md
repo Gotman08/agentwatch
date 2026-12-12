@@ -229,8 +229,10 @@ bureau empaquetee (MSIX) y redirige ses ecritures (`doctor` le signale).
                                  evenements compactes ; segments d'import suffixes (-transcript, -rollout...) ;
                                  _index.json par dossier (heures d'evenement)
   index/sessions.json            cache des heures d'evenement par session (supprimable, reconstruit)
-  index/session-rows.json        cache des lignes de `agentwatch sessions` (supprimable, reconstruit ; recalcule
-                                 apres un changement du code ou de la configuration)
+  index/session-rows.json        cache des lignes de `agentwatch sessions` (supprimable, reconstruit ; ligne recalculee
+                                 si les fichiers de la session changent, `reimport` compris, et toutes apres un
+                                 changement du code ou d'un reglage qu'une ligne lit : case_insensitive_paths,
+                                 max_error_chars, dossiers des rollouts Codex et des transcripts Claude)
   index/derived/<client>/<session>.json
                                  resultats gardes par session pour proposals, mcp et trends (supprimable, reconstruit ;
                                  recalcules si la session, le code, la configuration, le dossier des rollouts Codex ou
