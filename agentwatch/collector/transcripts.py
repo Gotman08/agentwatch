@@ -646,7 +646,10 @@ def _sum_known(values: list[Any]) -> int | None:
 def merge_summaries(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
     """Resume du lecteur (`CR.TranscriptReader.summary`) de deux fichiers du meme fil : requetes ajoutees, champs sommes
     s'ils sont connus des deux cotes (un cote sans requete n'apporte rien), couverture recalculee. Le modele, les heures
-    et la copie d'historique restent ceux de `a`, completes par `b`."""
+    et la copie d'historique restent ceux de `a`, completes par `b`.
+    # ! Cles dans un ordre fixe (celles de `a`, puis celles de `b` seulement) : parcourues dans un ensemble, leur ordre
+    #   changeait d'un processus a l'autre (graine du hachage des chaines), et avec lui les octets du total de session
+    #   (C3) ecrit et des rapports JSON, a identifiant d'evenement egal."""
     na, nb = int(a.get("requests") or 0), int(b.get("requests") or 0)
     if not nb:
         return a
@@ -655,9 +658,13 @@ def merge_summaries(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
 
     def add(x: Any, y: Any) -> int | None:
         return x + y if isinstance(x, int) and isinstance(y, int) else None
+
+    def merged(x: Any, y: Any) -> dict[str, int | None]:
+        x, y = x or {}, y or {}
+        return {k: add(x.get(k), y.get(k)) for k in dict.fromkeys([*x, *y])}
     ca, cb = a.get("usage_coverage") or {}, b.get("usage_coverage") or {}
-    fields = {k: int((ca.get("field_requests") or {}).get(k) or 0) + int((cb.get("field_requests") or {}).get(k) or 0)
-              for k in set(ca.get("field_requests") or {}) | set(cb.get("field_requests") or {})}
+    fa, fb = ca.get("field_requests") or {}, cb.get("field_requests") or {}
+    fields = {k: int(fa.get(k) or 0) + int(fb.get(k) or 0) for k in dict.fromkeys([*fa, *fb])}
     complete = int(ca.get("complete_requests") or 0) + int(cb.get("complete_requests") or 0)
     observed = [v for v in (a.get("observed_tokens"), b.get("observed_tokens")) if isinstance(v, int)]
     n = na + nb
@@ -666,10 +673,8 @@ def merge_summaries(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
         "requests": n, "model": a.get("model") or b.get("model"),
         "first_ns": min((v for v in (a.get("first_ns"), b.get("first_ns")) if v), default=None),
         "last_ns": max((v for v in (a.get("last_ns"), b.get("last_ns")) if v), default=None),
-        "totals": {k: add((a.get("totals") or {}).get(k), (b.get("totals") or {}).get(k))
-                   for k in set(a.get("totals") or {}) | set(b.get("totals") or {})},
-        "raw": {k: add((a.get("raw") or {}).get(k), (b.get("raw") or {}).get(k))
-                for k in set(a.get("raw") or {}) | set(b.get("raw") or {})},
+        "totals": merged(a.get("totals"), b.get("totals")),
+        "raw": merged(a.get("raw"), b.get("raw")),
         "total_tokens": add(a.get("total_tokens"), b.get("total_tokens")),
         "observed_tokens": sum(observed) if observed else None,
         "usage_coverage": {"requests": n, "complete_requests": complete, "missing_requests": n - complete,

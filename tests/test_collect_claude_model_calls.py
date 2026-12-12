@@ -9,8 +9,12 @@ compaction comptes dans les totaux et les couts de la session, et designes comme
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 from agentwatch.collector import transcripts as T
@@ -157,6 +161,37 @@ class ModelCalls(_Base):
         self.assertEqual(m["usage_coverage"]["status"], "partial")
         empty = {"requests": 0, "totals": {}, "total_tokens": None, "observed_tokens": None, "model": None, "copied": None}
         self.assertEqual(T.merge_summaries(empty, b)["totals"], b["totals"], "un fil sans requete n'apporte rien")
+
+    def test_merge_of_summaries_has_the_same_bytes_in_every_process(self) -> None:
+        # ! Cles parcourues dans un ensemble : leur ordre suivait la graine du hachage des chaines du processus, et le
+        #   total de session (C3) de deux imports des memes fichiers differait en octets, a identifiant egal.
+        code = (
+            "import json\n"
+            "from agentwatch.collector import transcripts as T\n"
+            "keys = ['input_tokens', 'cached_input_tokens', 'cache_write_input_tokens', 'output_tokens', 'cache_write_5m',"
+            " 'cache_write_1h']\n"
+            "raw = ['input_tokens', 'cache_creation_tokens', 'cache_read_tokens', 'output_tokens']\n"
+            "fields = ['input', 'cache_write', 'cache_read', 'output']\n"
+            "def summ(n, order, extra):\n"
+            "    return {'requests': n, 'model': 'm', 'totals': {k: n for k in order + extra}, 'raw': {k: n for k in raw},\n"
+            "            'total_tokens': n, 'observed_tokens': n,\n"
+            "            'usage_coverage': {'requests': n, 'complete_requests': n, 'field_requests': {k: n for k in fields}}}\n"
+            "a = summ(2, keys, [])\n"
+            "b = summ(1, keys[::-1], ['reasoning_tokens'])\n"
+            "b['raw'] = dict(reversed(list(b['raw'].items())))\n"
+            "b['usage_coverage']['field_requests'] = dict(reversed(list(b['usage_coverage']['field_requests'].items())))\n"
+            "print(json.dumps(T.merge_summaries(a, b)))\n")
+        root = str(Path(__file__).resolve().parents[1])
+        outs = {subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True, check=True,
+                               env={**os.environ, "PYTHONHASHSEED": str(seed)}).stdout for seed in range(6)}
+        self.assertEqual(len(outs), 1, "memes octets quelle que soit la graine du hachage")
+        m = json.loads(outs.pop())
+        self.assertEqual(list(m["totals"]), ["input_tokens", "cached_input_tokens", "cache_write_input_tokens",
+                                             "output_tokens", "cache_write_5m", "cache_write_1h", "reasoning_tokens"],
+                         "ordre de `a`, puis les cles de `b` seulement")
+        self.assertEqual(list(m["raw"]), ["input_tokens", "cache_creation_tokens", "cache_read_tokens", "output_tokens"])
+        self.assertEqual(list(m["usage_coverage"]["field_requests"]), ["input", "cache_write", "cache_read", "output"])
+        self.assertEqual((m["totals"]["output_tokens"], m["totals"]["reasoning_tokens"]), (3, None))
 
 
 if __name__ == "__main__":
