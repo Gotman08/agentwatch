@@ -193,8 +193,9 @@ def _render_errors(st: dict[str, Any]) -> list[str]:
         out += [f"Natures, sur la totalite des {err['failed_calls']} appels en erreur (le tableau ci-dessous est borne aux "
                 f"{len(err.get('groups') or [])} premiers groupes) : {natures}.", ""]
     if err.get("recovered_from_source"):
-        out += [f"{err['recovered_from_source']} cause(s) ont ete retrouvees en relisant le debut de la sortie dans le rollout "
-                "source : le resume conserve la fin de la sortie, or l'echec peut s'y afficher avant des lignes normales. "
+        out += [f"{err['recovered_from_source']} cause(s) ont ete retrouvees en relisant le debut de la sortie dans la source "
+                "de l'appel (rollout Codex ou transcript Claude Code) : le resume conserve la fin de la sortie, or l'echec "
+                "peut s'y afficher avant des lignes normales. "
                 "Ces lignes portent la mention « relu dans la source ».", ""]
     out += [
            "| Fois | Outil (commande) | Statut de l'outil | Code de sortie de la commande | Ce que le script ecrit de son "
