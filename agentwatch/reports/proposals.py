@@ -344,7 +344,21 @@ def _command_label(c: Call, op_key: str) -> str:
     return f"{_short(shown or c.op or 'commande', 50)} #{_digest(op_key)}"
 
 
-def _commands(view: SessionView, st: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
+# * Methode d'une estimation rendue vide par un echec interne (savings._empty, ne leve jamais).
+_INTERNAL_FAILURE = "non chiffrable : erreur interne"
+
+
+def _composition(view: SessionView, items: list[tuple[Call, int | None]], basis: str, failures: list[str]) -> list[Any]:
+    """Gain de composition reduit a ses champs numeriques. Un echec interne (MemoryError...) est note dans `failures` :
+    `session_shapes` le dit dans `error`, et ces formes ne sont pas gardees (reports/derived_cache.py)."""
+    est = SV.estimate_composition(view, items, basis=basis)
+    method = str(est.get("method") or "")
+    if method.startswith(_INTERNAL_FAILURE):
+        failures.append(method.split(" : ", 1)[1])
+    return _pack(est)
+
+
+def _commands(view: SessionView, st: dict[str, Any], failures: list[str]) -> tuple[list[dict[str, Any]], int]:
     """Commandes shell normalisees assez longues pour valoir un script (hors simples lectures), par `op_key`. Le libelle
     ne reprend pas la commande (programmes appeles et empreinte seulement)."""
     groups: dict[str, list[Call]] = defaultdict(list)
@@ -359,10 +373,10 @@ def _commands(view: SessionView, st: dict[str, Any]) -> tuple[list[dict[str, Any
         bits = 0
         for c in calls:
             bits |= _STATUS_BITS.get(c.status, 4)
-        est = SV.estimate_composition(view, [(c, _text_tokens(len(c.target or ""), "command")) for c in calls],
-                                      basis="commande ecrite par le modele a chaque fois")
+        sv = _composition(view, [(c, _text_tokens(len(c.target or ""), "command")) for c in calls],
+                          "commande ecrite par le modele a chaque fois", failures)
         out.append({"h": _digest(op_key, 16), "op": calls[0].op, "label": _command_label(calls[0], op_key),
-                    "n": len(calls), "chars": round(median(len(c.target or "") for c in calls)), "st": bits, "sv": _pack(est)})
+                    "n": len(calls), "chars": round(median(len(c.target or "") for c in calls)), "st": bits, "sv": sv})
     return out, max(0, len(ranked) - int(st["max_commands"]))
 
 
@@ -376,7 +390,7 @@ def _prompt_fp(c: Call, instructions: dict[str, dict[str, Any]]) -> tuple[str | 
     return (str(fp)[:16] if fp else None), (chars if isinstance(chars, int) and not isinstance(chars, bool) else None)
 
 
-def _delegations(view: SessionView, st: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
+def _delegations(view: SessionView, st: dict[str, Any], failures: list[str]) -> tuple[list[dict[str, Any]], int]:
     instructions = {str(m.meta["message_id"]): m.meta for m in view.markers
                     if m.phase == S.PHASE_MESSAGE and m.meta.get("role") == "agent_instruction" and m.meta.get("message_id")}
     groups: dict[tuple[str, str | None], list[tuple[Call, int | None]]] = defaultdict(list)
@@ -391,10 +405,10 @@ def _delegations(view: SessionView, st: dict[str, Any]) -> tuple[list[dict[str, 
     out = []
     for (fp, agent_type), items in ranked[: int(st["max_delegations"])]:
         sizes = [ch for _c, ch in items if ch is not None]
-        est = SV.estimate_composition(view, [(c, _text_tokens(ch, "delegation")) for c, ch in items],
-                                      basis="consigne de delegation ecrite par le modele a chaque fois")
+        sv = _composition(view, [(c, _text_tokens(ch, "delegation")) for c, ch in items],
+                          "consigne de delegation ecrite par le modele a chaque fois", failures)
         out.append({"fp": fp, "type": agent_type, "tool": items[0][0].tool_name, "n": len(items),
-                    "chars": round(median(sizes)) if sizes else None, "sv": _pack(est)})
+                    "chars": round(median(sizes)) if sizes else None, "sv": sv})
     return out, max(0, len(ranked) - int(st["max_delegations"]))
 
 
@@ -466,7 +480,7 @@ def _unpack(vals: Any) -> dict[str, Any] | None:
 
 def session_shapes(view: SessionView, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     """Donnees compactes d'une session pour la recherche de motifs entre sessions (contrat A1). Ne leve jamais : une
-    partie qui echoue reste vide et `error` le dit."""
+    partie qui echoue reste vide et `error` le dit (gain de composition non chiffre par un echec interne compris)."""
     st = settings(cfg)
     gap = _gap_ms(cfg)
     out: dict[str, Any] = {
@@ -474,6 +488,7 @@ def session_shapes(view: SessionView, cfg: dict[str, Any] | None = None) -> dict
         "model": view.model, "first_ns": view.first_ns, "last_ns": view.last_ns, "first_time": view.first_time,
         "last_time": view.last_time, "calls": len(view.calls), "shapes": [], "tools": {}, "sequences": [], "chains": [],
         "commands": [], "paragraphs": [], "delegations": [], "dropped": {}, "error": None}
+    failures: list[str] = []
     try:
         facts = {c.key: _fact(c) for c in view.calls}
         out["shapes"], out["sequences"], out["dropped"]["sequences"] = _sequences(view, facts, st, gap, cfg)
@@ -481,12 +496,21 @@ def session_shapes(view: SessionView, cfg: dict[str, Any] | None = None) -> dict
         names = {f"{e['srv']}/{t}" for e in out["chains"] for t in e["g"]}
         names |= {label for label, family in map(_shape_label, out["shapes"]) if family == "mcp"}
         out["tools"] = _tools(view, names)
-        out["commands"], out["dropped"]["commands"] = _commands(view, st)
-        out["delegations"], out["dropped"]["delegations"] = _delegations(view, st)
+        out["commands"], out["dropped"]["commands"] = _commands(view, st, failures)
+        out["delegations"], out["dropped"]["delegations"] = _delegations(view, st, failures)
         out["paragraphs"], out["dropped"]["paragraphs"] = _paragraphs(view, st)
     except Exception as exc:  # ! une session illisible ne doit pas bloquer la recherche sur les autres
         out["error"] = f"erreur interne ({type(exc).__name__})"
+    if failures and not out["error"]:
+        out["error"] = failures[0]
     return out
+
+
+def stable_shapes(_name: str, shapes: Any) -> bool:
+    """Formes a garder sous `<home>/index/derived` : sans echec interne. Un echec (MemoryError d'une grosse session,
+    peut-etre passager) restait sinon fige : formes vides et session comptee en erreur jusqu'au prochain changement
+    de la session, du code ou de la configuration. Il est recalcule a l'appel suivant, comme avant le cache."""
+    return not (isinstance(shapes, dict) and shapes.get("error"))
 
 
 # ---------------------------------------------------------------------------------------------- recherche entre sessions
@@ -981,7 +1005,7 @@ def collect_shapes(store: Any, cfg: dict[str, Any], *, client: str | None = None
 
     rows = [values["shapes"] for _c, _k, _base, values in
             DC.collect(store, cfg, ("shapes",), build, client=client, project=project, since_ns=since_ns,
-                       skipped=skipped, cache=cache)]
+                       skipped=skipped, keep=stable_shapes, cache=cache)]
     return rows, skipped
 
 

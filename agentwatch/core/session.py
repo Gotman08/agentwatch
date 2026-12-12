@@ -88,13 +88,13 @@ def list_sessions(store: EventStore, cfg: dict[str, Any], client: str | None = N
     # * Ordre et choix des N sessions d'apres l'heure du dernier evenement tenue par l'index des segments (aucune
     #   session ouverte pour trier). Ligne d'une session gardee dans `<home>/index/session-rows.json` tant que son
     #   resume (nombre d'evenements, premiere et derniere heure) ne change pas, ni le code ni la configuration
-    #   (`read_rows`) : sinon 333 sessions reelles = 24 s de reconstruction a chaque `agentwatch sessions`. Simple cache,
-    #   supprimable."""
+    #   (`read_rows`) : sinon 333 sessions reelles = 24 s de reconstruction a chaque `agentwatch sessions`. Ligne d'une
+    #   lecture empechee (store.ReadFailure) jamais gardee. Simple cache, supprimable."""
     import os
 
     from agentwatch import __version__
     from agentwatch.collector import session_index as SI
-    from agentwatch.collector.store import atomic_write_json, longpath
+    from agentwatch.collector.store import atomic_write_json, longpath, read_failed
     from agentwatch.reports.derived_cache import rows_key
     home = store.home_s
     summaries = SI.store_summaries(home)
@@ -121,7 +121,7 @@ def list_sessions(store: EventStore, cfg: dict[str, Any], client: str | None = N
         view = load_session(store, c, skey, cfg)
         row = _row(c, skey, view)
         rows.append(row)
-        if summ.get("complete"):
+        if summ.get("complete") and not read_failed(view.warnings):
             cached[name] = {"sig": sig, "row": row}
             changed = True
         del view

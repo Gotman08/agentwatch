@@ -26,7 +26,7 @@ from agentwatch.core.schema import SOURCE_IMPORT, now_iso
 TYPE_CHECKING = False
 if TYPE_CHECKING:
     from pathlib import Path
-    from typing import Any, Iterator
+    from typing import Any, Iterable, Iterator
 
 SPOOL_DIRNAME = "spool"
 SEGMENTS_DIRNAME = "segments"
@@ -157,6 +157,19 @@ _MERGE_TMP_STALE_S = 3600
 
 class _UnreadableSegment(Exception):
     """Segment source illisible pendant une fusion : rien n'est fusionne."""
+
+
+class ReadFailure(str):
+    """Avertissement de `read_session_events` pour une lecture empechee (OSError : verrou d'un antivirus sous Windows,
+    droits, erreur d'entree-sortie) : meme texte qu'avant ; son type dit que la vue est incomplete pour une raison
+    peut-etre passagere, a ne pas garder (reports/derived_cache.py, index/session-rows.json). Une ligne JSON illisible
+    reste un avertissement ordinaire : elle le sera a chaque lecture."""
+    __slots__ = ()
+
+
+def read_failed(warnings: Iterable[Any]) -> bool:
+    """Une lecture de la session a-t-elle ete empechee (voir ReadFailure) ?"""
+    return any(isinstance(w, ReadFailure) for w in warnings)
 
 
 def _unlink_quiet(path_s: str) -> None:
@@ -521,7 +534,8 @@ class EventStore:
                     yield client_dir.name, sdir.name, sdir
 
     def read_session_events(self, client: str, skey: str) -> tuple[list[dict[str, Any]], list[str]]:
-        """Lit tous les evenements d'une session (segments puis spool). Retourne (events, warnings)."""
+        """Lit tous les evenements d'une session (segments puis spool). Retourne (events, warnings) ; une lecture
+        empechee (OSError) y est un avertissement `ReadFailure` (voir `read_failed`)."""
         events: list[dict[str, Any]] = []
         warnings: list[str] = []
         seg_dir = self.segments / client / skey
@@ -545,7 +559,7 @@ class EventStore:
                     failure = exc
                 _decode_lines(buf, seg.name, events, warnings)     # * lignes lues avant une erreur : gardees
                 if failure is not None:
-                    warnings.append(f"{seg.name}: lecture impossible ({failure})")
+                    warnings.append(ReadFailure(f"{seg.name}: lecture impossible ({failure})"))
         sdir = self.spool / client / skey
         if sdir.is_dir():
             for f in sorted(sdir.iterdir()):
@@ -553,7 +567,9 @@ class EventStore:
                     continue
                 try:
                     events.append(json.loads(f.read_text(encoding="utf-8")))
-                except (OSError, ValueError) as exc:
+                except OSError as exc:
+                    warnings.append(ReadFailure(f"{f.name}: evenement illisible ignore ({type(exc).__name__})"))
+                except ValueError as exc:
                     warnings.append(f"{f.name}: evenement illisible ignore ({type(exc).__name__})")
         return events, warnings
 

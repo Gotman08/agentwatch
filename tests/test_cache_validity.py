@@ -12,20 +12,25 @@ import contextlib
 import copy
 import io
 import json
+import os
+import pathlib
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from unittest import mock
 
 from agentwatch import cli
 from agentwatch.collector import rollout_io as RIO
 from agentwatch.collector import rollouts as R
-from agentwatch.collector.store import EventStore
+from agentwatch.collector.store import EventStore, ReadFailure, read_failed
 from agentwatch.config import load_config
 from agentwatch.core import session as CS
 from agentwatch.reports import derived_cache as DC
+from agentwatch.reports import proposals as PR
+from agentwatch.reports import savings as SV
 from agentwatch.reports import trends as TR
+from agentwatch.selftest import Synth
 from tests.test_derived_cache import _Store
 from tests.test_rollouts import ROOT, RolloutBuilder
 
@@ -88,6 +93,134 @@ class SourceLocationTests(unittest.TestCase):
         with mock.patch.object(RIO, "zstd_support", return_value=(False, "aucun lecteur")):
             self.assertNotEqual(DC.env_key(self.cfg), key)
         self.assertEqual(DC.rows_key(self.cfg), key)
+
+
+# ---------------------------------------------------------------------------------------------- lectures empechees
+class _Locked(_Store):
+    @contextlib.contextmanager
+    def locked(self, skey: str, kind: str) -> Iterator[None]:
+        """Fichier `kind` (segment, spool) de la session verrouille comme par un antivirus sous Windows : l'ouverture
+        echoue (PermissionError) alors que `os.access` le dit lisible."""
+        real_open, real_read = pathlib.Path.open, pathlib.Path.read_text
+
+        def hit(path: Path) -> bool:
+            return path.parent.name == skey and (path.name.startswith("segment-") if kind == "segment"
+                                                 else path.name.endswith(".json"))
+
+        def open_(path: Path, *a: Any, **kw: Any) -> Any:
+            if hit(path):
+                raise PermissionError(13, "The process cannot access the file because it is being used by another process")
+            return real_open(path, *a, **kw)
+
+        def read_text(path: Path, *a: Any, **kw: Any) -> str:
+            if hit(path):
+                raise PermissionError(13, "being used by another process")
+            return real_read(path, *a, **kw)
+        with mock.patch.object(pathlib.Path, "open", open_), mock.patch.object(pathlib.Path, "read_text", read_text):
+            yield
+
+
+class ReadFailureTests(_Locked):
+    def test_locked_segment_view_is_not_kept(self) -> None:
+        self.store().compact_session("claude-code", "p1s1")
+        with self.original():
+            ref = (self.mcp(), self.trends())
+        with self.locked("p1s1", "segment"):
+            partial = (self.mcp(), self.trends())
+        self.assertNotEqual(partial, ref)
+        self.assertNotIn("p1s1", [p.stem for p in self.entries()])
+        self.assertEqual(len(self.entries()), 4)
+        self.assertEqual((self.mcp(), self.trends()), ref)       # * avant : la vue tronquee, pour de bon
+        self.assertIn("p1s1", [p.stem for p in self.entries()])
+
+    def test_locked_spool_file_is_not_kept_but_bad_json_is(self) -> None:
+        with mock.patch.object(EventStore, "maybe_compact", return_value=0):
+            with self.original():
+                ref = self.mcp()
+            with self.locked("p2s1", "spool"):
+                self.mcp()
+            self.assertNotIn("p2s1", [p.stem for p in self.entries()])
+            self.assertEqual(self.mcp(), ref)
+            # * Ligne JSON illisible : la meme a chaque lecture, la vue reste gardee.
+            bad = self.home / "spool" / "claude-code" / "p1s2" / "00000000000000000001-1-abcdef.json"
+            bad.write_text("{pas du json", encoding="utf-8")
+            self.mcp()
+            self.assertIn("p1s2", [p.stem for p in self.entries()])
+
+    def test_warnings_keep_their_text(self) -> None:
+        self.store().compact_session("claude-code", "p1s1")
+        with self.locked("p1s1", "segment"):
+            events, warnings = self.store().read_session_events("claude-code", "p1s1")
+        self.assertEqual(events, [])
+        self.assertTrue(read_failed(warnings))
+        self.assertIsInstance(warnings[0], ReadFailure)
+        self.assertRegex(warnings[0], r"^segment-.*: lecture impossible \(\[Errno 13\]")
+        self.assertEqual(json.loads(json.dumps(warnings)), [str(w) for w in warnings])
+        self.assertFalse(read_failed(["x.json: evenement illisible ignore (JSONDecodeError)"]))
+
+    def test_session_row_of_a_locked_read_is_not_kept(self) -> None:
+        with mock.patch.object(EventStore, "maybe_compact", return_value=0):
+            ref = {r["session_key"]: r for r in CS.list_sessions(self.store(), self.cfg)}
+            (self.home / "index" / "session-rows.json").unlink()
+            with self.locked("p1s1", "spool"):
+                partial = {r["session_key"]: r for r in CS.list_sessions(self.store(), self.cfg)}
+            self.assertEqual(partial["p1s1"]["events"], 0)
+            rows = json.loads((self.home / "index" / "session-rows.json").read_text(encoding="utf-8"))["rows"]
+            self.assertNotIn("claude-code/p1s1", rows)
+            self.assertEqual({r["session_key"]: r for r in CS.list_sessions(self.store(), self.cfg)}, ref)
+
+
+# ---------------------------------------------------------------------------------------------- echecs internes
+class InternalFailureTests(_Store):
+    def once(self, target: Any, name: str, skey: str, error: Any) -> Any:
+        """Remplace `target.name` : leve (ou rend) `error` pour la session `skey`, l'appel reel sinon."""
+        real = getattr(target, name)
+
+        def fake(view: Any, *a: Any, **kw: Any) -> Any:
+            if view.session_id == skey:
+                if isinstance(error, BaseException):
+                    raise error
+                return error
+            return real(view, *a, **kw)
+        return mock.patch.object(target, name, fake)
+
+    def test_failed_shapes_are_not_kept(self) -> None:
+        with self.original():
+            ref = (self.proposals(), self.trends())
+        with self.once(PR, "_sequences", "p1s2", MemoryError()):
+            failed = self.proposals()
+            self.trends()
+        self.assertEqual(failed["sessions_with_errors"], 1)
+        self.assertEqual((self.proposals(), self.trends()), ref)  # * avant : formes vides et 1 session en erreur
+        self.assertEqual(self.proposals()["sessions_with_errors"], 0)
+
+    def test_failed_savings_are_not_kept(self) -> None:
+        with self.original():
+            ref = self.trends()
+        with self.once(SV, "plan_finding", "p1s1", MemoryError()):
+            failed = self.trends()
+        self.assertNotEqual(failed, ref)
+        self.assertEqual(self.trends(), ref)
+
+    def test_failed_composition_estimate_is_reported_and_not_kept(self) -> None:
+        s = Synth(self.home, session_id="long1", cwd=r"C:\proj1")
+        s.n = 700
+        s.session_start(); s.user_prompt()
+        for _ in range(2):
+            s.bash("python scripts/build_assets.py --target release --platform linux --verbose --output dist/assets", "ok")
+        s.stop()
+        with self.original():
+            ref = self.proposals()
+        # * estimate_composition ne leve jamais : un echec interne rend une estimation vide qui le dit.
+        broken = SV._empty("erreur interne (MemoryError)", SV.Plan())
+        with self.once(SV, "estimate_composition", "long1", broken):
+            failed = self.proposals()
+            shapes = PR.session_shapes(CS.load_session(self.store(), "claude-code", "long1", self.cfg), self.cfg)
+        self.assertEqual(shapes["error"], "erreur interne (MemoryError)")
+        self.assertTrue(shapes["commands"])                      # * le reste des formes est la
+        self.assertEqual(failed["sessions_with_errors"], 1)
+        self.assertEqual(self.proposals(), ref)
+        self.assertEqual(ref["sessions_with_errors"], 0)
 
 
 # ---------------------------------------------------------------------------------------------- lignes de sessions

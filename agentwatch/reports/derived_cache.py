@@ -17,6 +17,10 @@
 #   (fichier temporaire puis remplacement), sans fsync (simple cache). Entree illisible, abimee (somme de controle zlib)
 #   ou d'un autre environnement = absente. Dossier en lecture seule : rien n'est ecrit, la commande marche comme avant.
 #   Les fichiers des sessions disparues du store sont supprimes a la fin de chaque parcours complet.
+# * Rien n'est garde d'une lecture empechee (OSError sur un segment ou un fichier du spool : verrou d'un antivirus sous
+#   Windows, ou `os.access` ne voit rien, erreur d'entree-sortie) ni d'une partie qui porte un echec interne (formes en
+#   erreur, gain non chiffre par erreur interne : MemoryError...) : peut-etre passagers, ils sont recalcules a l'appel
+#   suivant. Une ligne JSON illisible l'est a chaque lecture : la vue reste gardee.
 # * Une partie n'est gardee que si elle se relit a l'identique : objets JSON simples (dict a cles texte, list, str, int,
 #   float, bool, None ; ni tuple, ni ensemble, ni sous-classe), verifies avant l'ecriture. La valeur relue est alors
 #   celle que le calcul vient de rendre ; sinon la partie est recalculee a chaque appel.
@@ -46,7 +50,7 @@ import zlib
 from typing import Any, Callable, Iterator
 
 from agentwatch import __version__
-from agentwatch.collector.store import SEGMENTS_DIRNAME, SPOOL_DIRNAME, atomic_write_bytes, longpath
+from agentwatch.collector.store import SEGMENTS_DIRNAME, SPOOL_DIRNAME, atomic_write_bytes, longpath, read_failed
 
 FORMAT = 1
 DIRNAME = ("index", "derived")
@@ -135,7 +139,9 @@ def rows_key(cfg: dict[str, Any]) -> str | None:
 # ---------------------------------------------------------------------------------------------- signature d'une session
 def _listing(path: str, match: Callable[[str], bool]) -> list[list[Any]] | None:
     """[[nom, taille, date ns]] des fichiers retenus d'un dossier ; [] s'il n'existe pas, None si le dossier ou l'un
-    de ces fichiers est illisible (lecture incomplete : rien n'est garde, comme les lignes de list_sessions)."""
+    de ces fichiers est illisible (lecture incomplete : rien n'est garde, comme les lignes de list_sessions).
+    `os.access` n'est qu'un pre-controle POSIX (sous Windows, il ne voit ni verrou ni droit refuse) : une lecture
+    empechee pendant le chargement est vue par `_load` (store.ReadFailure)."""
     out: list[list[Any]] = []
     try:
         with os.scandir(longpath(path)) as it:
@@ -270,11 +276,13 @@ class DerivedCache:
         return Entry(sig, raw["base"], raw["parts"])
 
     def save(self, client: str, skey: str, sig: list[Any] | None, base: dict[str, Any], values: dict[str, Any],
-             previous: Entry | None) -> None:
-        """Ecrit la base et les parties `values` (plus celles de `previous` si sa signature est la meme)."""
+             previous: Entry | None, drop: tuple[str, ...] = ()) -> None:
+        """Ecrit la base et les parties `values` (plus celles de `previous` si sa signature est la meme, sauf `drop`)."""
         if not self.writable or sig is None or not plain(base):
             return
         parts = dict(previous.parts) if previous is not None and previous.sig == sig else {}
+        for name in drop:
+            parts.pop(name, None)
         for name, value in values.items():
             text = _encode(value)
             if text is None:
@@ -380,6 +388,9 @@ def _skip_reason(base: dict[str, Any], project: str | None, since_ns: int | None
 def _load(store: Any, cfg: dict[str, Any], client: str, skey: str, dc: DerivedCache | None) -> tuple[Any, list[Any] | None]:
     """(vue, signature a garder ou None). Compaction d'abord (comme load_session) : la signature prise ensuite est celle
     des fichiers que la lecture verra ; gardee seulement si elle n'a pas change pendant la lecture."""
+    # * Lecture empechee (OSError, avertissement `ReadFailure`) : rien n'est garde. Sous Windows, `os.access` (voir
+    #   `_listing`) ne voit ni verrou ni droit refuse : un segment tenu par l'antivirus pendant la lecture donnait une
+    #   vue tronquee gardee pour de bon (session terminee : ses fichiers ne changent plus).
     from agentwatch.core.session import load_session
     if dc is None:
         return load_session(store, client, skey, cfg), None
@@ -392,17 +403,22 @@ def _load(store: Any, cfg: dict[str, Any], client: str, skey: str, dc: DerivedCa
     before = session_sig(dc.home, client, skey)
     view = load_session(store, client, skey, cfg)
     after = session_sig(dc.home, client, skey)
+    if read_failed(view.warnings):
+        return view, None
     return view, (before if before is not None and before == after else None)
 
 
 def collect(store: Any, cfg: dict[str, Any], parts: tuple[str, ...], build: Build, *, client: str | None = None,
             project: str | None = None, since_ns: int | None = None, only: tuple[str, str] | None = None,
             strict: bool = True, skipped: dict[str, int] | None = None, accept: Accept | None = None,
+            keep: Accept | None = None,
             cache: bool = True) -> Iterator[tuple[str, str, dict[str, Any], dict[str, Any]]]:
     """(client, cle, base, {partie: valeur}) de chaque session retenue, dans l'ordre de `store.iter_sessions()`.
 
     `build(vue, parties manquantes, client, cle)` calcule les parties qui manquent ; `accept(partie, valeur)` peut
-    refuser une partie relue (elle est alors recalculee). `strict` (trends, proposals) : une session vide est ecartee
+    refuser une partie relue (elle est alors recalculee) ; `keep(partie, valeur)` peut refuser de garder une partie
+    tout juste calculee (echec interne, peut-etre passager : rendue cette fois, recalculee a l'appel suivant).
+    `strict` (trends, proposals) : une session vide est ecartee
     et la fenetre exige un dernier evenement connu apres `since_ns` ; sinon (mcp) rien n'est ecarte pour vide et une
     session sans heure reste. `skipped` compte les ecarts par motif (client_filter, empty, out_of_window,
     project_filter). `cache=False` : aucune lecture ni ecriture de resultats gardes (le filtre `--project` par les
@@ -471,7 +487,8 @@ def collect(store: Any, cfg: dict[str, Any], parts: tuple[str, ...], build: Buil
         values.update(build(view, missing, c, skey))
         del view
         if dc is not None:
-            dc.save(c, skey, sig, base, {p: values[p] for p in missing}, entry)
+            refused = tuple(p for p in missing if keep is not None and not keep(p, values[p]))
+            dc.save(c, skey, sig, base, {p: values[p] for p in missing if p not in refused}, entry, refused)
         yield c, skey, base, values
     if dc is not None:
         dc.prune(set(sessions))
