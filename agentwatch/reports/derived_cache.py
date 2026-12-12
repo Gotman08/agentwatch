@@ -7,10 +7,12 @@
 #   que si une partie demandee manque ou n'est plus valable.
 # * Valable = meme environnement et meme signature de session. Environnement : version d'AgentWatch, empreinte du code
 #   source de tout le paquet (une correction d'un detecteur, des formes ou des lignes MCP recalcule tout, sans numero de
-#   version a tenir a jour), configuration (sauf les sections de la seule collecte : collector, console, health,
-#   retention_days) et dossier utilisateur (chemins ramenes a `~`). Signature : nom, taille et date de chaque segment et
-#   de chaque fichier du spool, les fichiers memes que lit `read_session_events`. Un evenement ajoute, une compaction,
-#   une fusion ou un `prune` la changent.
+#   version a tenir a jour), configuration (sauf collector, console, health et retention_days), dossier utilisateur
+#   (chemins ramenes a `~`), et ce que l'analyse relit hors du store (`_outside`) : dossier des rollouts Codex resolu
+#   (`health.codex_sessions_dir`), lecteur des rollouts compresses, version de Python ; celui des transcripts Claude
+#   tient a la section `transcripts` et a `~`.
+#   Signature : nom, taille et date de chaque segment et de chaque fichier du spool, les fichiers memes que lit
+#   `read_session_events`. Un evenement ajoute, une compaction, une fusion ou un `prune` la changent.
 # * Ecriture seulement si la signature est la meme avant et apres la lecture (aucun ecrivain entre les deux), atomique
 #   (fichier temporaire puis remplacement), sans fsync (simple cache). Entree illisible, abimee (somme de controle zlib)
 #   ou d'un autre environnement = absente. Dossier en lecture seule : rien n'est ecrit, la commande marche comme avant.
@@ -21,12 +23,14 @@
 # * Chaque entree garde aussi la base du tri des sessions (vide ?, derniere heure, dossier du projet) : une session
 #   ecartee par la fenetre ou par `--project` ne se recharge plus, avec le meme motif compte qu'apres chargement.
 # * Filtre `--project` avant tout chargement : dossier du projet lu dans la base ci-dessus, sinon dans la ligne de
-#   `index/session-rows.json` (`agentwatch sessions`) si son resume est celui du moment (meme regle que list_sessions),
+#   `index/session-rows.json` (`agentwatch sessions`) ecrite dans le meme environnement (`rows_key`) si son resume est
+#   celui du moment (meme regle que list_sessions),
 #   seulement quand le motif compte ne peut pas changer (voir `_row_excludes`). Sinon la session est chargee et jugee
 #   sur sa vue, comme avant.
-# ! Fige ce que la lecture d'une session va chercher hors du store (statut de sortie relu dans le rollout Codex,
-#   `core.intent.reinterpret_exit_status`) : comme la base de la console, le resultat reste celui du premier calcul tant
-#   que la session ne change pas. Supprimer `<home>/index/derived` force le recalcul.
+# ! Fige ce que la lecture d'une session va chercher hors du store (statut de sortie relu dans le rollout Codex ou le
+#   transcript Claude, `core.intent.reinterpret_exit_status`) : comme la base de la console, le resultat reste celui du
+#   premier calcul tant que la session, le code et ces emplacements ne changent pas (un rollout ajoute ou retire dans le
+#   meme dossier ne recalcule rien). Supprimer `<home>/index/derived` force le recalcul.
 """
 
 from __future__ import annotations
@@ -46,7 +50,9 @@ from agentwatch.collector.store import SEGMENTS_DIRNAME, SPOOL_DIRNAME, atomic_w
 
 FORMAT = 1
 DIRNAME = ("index", "derived")
-# * Sections lues seulement par la collecte, la console et la sante, jamais par l'analyse d'une session.
+# * Sections que l'analyse d'une session ne lit pas (collecte, console, retention), ou dont elle ne lit qu'un emplacement
+#   (sante : `codex_sessions_dir`, dans l'environnement une fois resolu par `_outside`) : les autres reglages de la sante
+#   (silence_minutes, codex_days...) ne recalculent rien.
 CFG_IGNORED = frozenset({"collector", "console", "health", "retention_days"})
 _TMP_MAX_AGE_NS = 600 * 1_000_000_000
 _SOURCE_MEMO: dict[str, str | None] = {}
@@ -86,18 +92,44 @@ def source_digest() -> str | None:
     return _SOURCE_MEMO[root]
 
 
-def env_key(cfg: dict[str, Any]) -> str | None:
-    """Empreinte de tout ce qui, hors de la session, entre dans les resultats gardes ; None : cache desactive."""
+def _outside(cfg: dict[str, Any]) -> str:
+    """Ce que l'analyse d'une session relit hors du store et que la configuration retenue ne dit pas : dossier des
+    rollouts Codex resolu (`health.codex_sessions_dir`, sinon `~/.codex/sessions` ; statut de sortie relu dans la source
+    d'un appel, `core.intent.reinterpret_exit_status`, `reports.stats`), lecteur des rollouts compresses (module et
+    version, ou aucun : `.jsonl.zst` illisibles) et version de Python.
+
+    # * Dossier des transcripts Claude : deja dans l'environnement (section `transcripts` et `~`). Le resoudre ici
+    #   importerait collector.transcripts (100 ms sur un Raspberry Pi, pour chaque commande servie par le cache)."""
+    from agentwatch.collector.health import codex_sessions_dir
+    from agentwatch.collector.rollout_io import zstd_support
+    return json.dumps([str(codex_sessions_dir(cfg)), zstd_support()[1], "%d.%d" % sys.version_info[:2]],
+                      ensure_ascii=True)
+
+
+def _env(cfg: dict[str, Any]) -> str | None:
     src = source_digest()
     if src is None:
         return None
     try:
         conf = json.dumps({k: v for k, v in cfg.items() if k not in CFG_IGNORED}, sort_keys=True, ensure_ascii=True,
                           separators=(",", ":"), default=repr)
-    except (TypeError, ValueError):
+        outside = _outside(cfg)
+    except (TypeError, ValueError, OSError, RuntimeError):
         return None
-    raw = "\n".join((str(FORMAT), __version__, src, conf, os.path.expanduser("~"), sys.platform))
+    raw = "\n".join((str(FORMAT), __version__, src, conf, os.path.expanduser("~"), sys.platform, outside))
     return hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()
+
+
+def env_key(cfg: dict[str, Any]) -> str | None:
+    """Empreinte de tout ce qui, hors de la session, entre dans les resultats gardes ; None : cache desactive."""
+    return _env(cfg)
+
+
+def rows_key(cfg: dict[str, Any]) -> str | None:
+    """Meme empreinte, pour les lignes de `index/session-rows.json` (core.session.list_sessions) : une correction du
+    code ou un changement de configuration les recalcule comme les resultats gardes. None (sources illisibles) : lignes
+    liees a la seule version, comme avant."""
+    return _env(cfg)
 
 
 # ---------------------------------------------------------------------------------------------- signature d'une session
@@ -293,20 +325,14 @@ class DerivedCache:
 
 
 # ---------------------------------------------------------------------------------------------- filtre --project
-def cached_rows(home: str, summaries: dict[tuple[str, str], dict[str, Any]]) -> dict[tuple[str, str], dict[str, Any]]:
-    """Lignes de `index/session-rows.json` encore valables : meme version, et resume de la session (nombre
-    d'evenements, premiere et derniere heure, heure d'import) egal a celui du moment, la regle de `list_sessions`."""
-    from agentwatch.core.session import ROWS_CACHE, ROWS_VERSION
-    try:
-        with open(longpath(os.path.join(home, *ROWS_CACHE)), "rb") as fh:
-            raw = json.loads(fh.read())
-    except (OSError, ValueError, RecursionError):
-        return {}
-    if not isinstance(raw, dict) or raw.get("v") != ROWS_VERSION or raw.get("agentwatch") != __version__:
-        return {}
-    rows = raw.get("rows")
+def cached_rows(home: str, summaries: dict[tuple[str, str], dict[str, Any]],
+                cfg: dict[str, Any]) -> dict[tuple[str, str], dict[str, Any]]:
+    """Lignes de `index/session-rows.json` encore valables, la regle de `list_sessions` : meme version, meme code et
+    meme configuration (`rows_key`), et resume de la session (nombre d'evenements, premiere et derniere heure, heure
+    d'import) egal a celui du moment."""
+    from agentwatch.core.session import read_rows
     out: dict[tuple[str, str], dict[str, Any]] = {}
-    for name, hit in (rows.items() if isinstance(rows, dict) else ()):
+    for name, hit in read_rows(home, rows_key(cfg)).items():
         client, sep, skey = str(name).partition("/")
         summ = summaries.get((client, skey))
         if not sep or not isinstance(hit, dict) or not isinstance(hit.get("row"), dict) or not isinstance(summ, dict):
@@ -395,7 +421,7 @@ def collect(store: Any, cfg: dict[str, Any], parts: tuple[str, ...], build: Buil
     rows: dict[tuple[str, str], dict[str, Any]] = {}
     if project:
         try:
-            rows = cached_rows(home, summaries or SI.store_summaries(home))
+            rows = cached_rows(home, summaries or SI.store_summaries(home), cfg)
         except Exception:  # noqa: BLE001 - simple acceleration : sans lignes, chaque session est chargee
             rows = {}
     dc = DerivedCache(home, cfg) if cache else None

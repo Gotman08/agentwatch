@@ -46,7 +46,31 @@ def project_matches(needle: str | None, project_dir: Any) -> bool:
 
 
 ROWS_CACHE = ("index", "session-rows.json")
-ROWS_VERSION = 1
+# * 2 : lignes liees au code et a la configuration (cle `env`, la meme que index/derived) ; celles de 1.0.0, calculees
+#   par un code d'analyse plus ancien (statut de sortie relu, entre autres), sont recalculees une fois.
+ROWS_VERSION = 2
+
+
+def read_rows(home: str, env: str | None) -> dict[str, Any]:
+    """{"<client>/<cle>": {"sig", "row"}} de `index/session-rows.json` s'il est de cette version d'AgentWatch, de ce
+    format et de l'environnement `env` (`derived_cache.rows_key(cfg)` : code source, configuration, emplacements
+    relus) ; sinon {}. Sans cette cle, une correction du code sans changement de version laissait `sessions` et le
+    filtre `--project` (trends, proposals, mcp, compare) sur des lignes calculees par l'ancien code."""
+    import json
+    import os
+
+    from agentwatch import __version__
+    from agentwatch.collector.store import longpath
+    try:
+        with open(longpath(os.path.join(home, *ROWS_CACHE)), "rb") as fh:
+            raw = json.loads(fh.read())
+    except (OSError, ValueError, RecursionError):
+        return {}
+    if (not isinstance(raw, dict) or raw.get("v") != ROWS_VERSION or raw.get("agentwatch") != __version__
+            or "env" not in raw or raw["env"] != env):
+        return {}
+    rows = raw.get("rows")
+    return rows if isinstance(rows, dict) else {}
 
 
 def _row(c: str, skey: str, view: SessionView) -> dict[str, Any]:
@@ -63,14 +87,15 @@ def list_sessions(store: EventStore, cfg: dict[str, Any], client: str | None = N
 
     # * Ordre et choix des N sessions d'apres l'heure du dernier evenement tenue par l'index des segments (aucune
     #   session ouverte pour trier). Ligne d'une session gardee dans `<home>/index/session-rows.json` tant que son
-    #   resume (nombre d'evenements, premiere et derniere heure) ne change pas : sinon 333 sessions reelles = 24 s
-    #   de reconstruction a chaque `agentwatch sessions`. Simple cache, supprimable."""
-    import json
+    #   resume (nombre d'evenements, premiere et derniere heure) ne change pas, ni le code ni la configuration
+    #   (`read_rows`) : sinon 333 sessions reelles = 24 s de reconstruction a chaque `agentwatch sessions`. Simple cache,
+    #   supprimable."""
     import os
 
     from agentwatch import __version__
     from agentwatch.collector import session_index as SI
     from agentwatch.collector.store import atomic_write_json, longpath
+    from agentwatch.reports.derived_cache import rows_key
     home = store.home_s
     summaries = SI.store_summaries(home)
     # * Activite reelle d'abord (derniere heure d'evenement) ; une session sans autre date que celle d'un import
@@ -81,13 +106,8 @@ def list_sessions(store: EventStore, cfg: dict[str, Any], client: str | None = N
     if limit:
         keys = keys[:limit]
     path = os.path.join(home, *ROWS_CACHE)
-    try:
-        with open(longpath(path), "rb") as fh:
-            raw = json.loads(fh.read())
-        cached = raw["rows"] if raw.get("v") == ROWS_VERSION and raw.get("agentwatch") == __version__ else {}
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        cached = {}
-    cached = cached if isinstance(cached, dict) else {}
+    env = rows_key(cfg)
+    cached = read_rows(home, env)
     rows: list[dict[str, Any]] = []
     changed = False
     for c, skey in keys:
@@ -98,11 +118,13 @@ def list_sessions(store: EventStore, cfg: dict[str, Any], client: str | None = N
         if isinstance(hit, dict) and hit.get("sig") == sig and isinstance(hit.get("row"), dict):
             rows.append(hit["row"])
             continue
-        row = _row(c, skey, load_session(store, c, skey, cfg))
+        view = load_session(store, c, skey, cfg)
+        row = _row(c, skey, view)
         rows.append(row)
         if summ.get("complete"):
             cached[name] = {"sig": sig, "row": row}
             changed = True
+        del view
     live = {f"{c}/{k}" for c, k in summaries}
     stale = [k for k in cached if k not in live]
     for k in stale:
@@ -110,7 +132,8 @@ def list_sessions(store: EventStore, cfg: dict[str, Any], client: str | None = N
     if changed or stale:
         try:
             os.makedirs(longpath(os.path.dirname(path)), exist_ok=True)
-            atomic_write_json(path, {"v": ROWS_VERSION, "agentwatch": __version__, "rows": cached}, fsync=False)
+            atomic_write_json(path, {"v": ROWS_VERSION, "agentwatch": __version__, "env": env, "rows": cached},
+                              fsync=False)
         except OSError:
             pass    # ? dossier en lecture seule : lignes recalculees a chaque appel
     order = {f"{c}/{k}": i for i, (c, k) in enumerate(keys)}

@@ -277,7 +277,7 @@ class ProjectPrefilterTests(_Store):
 
     def test_cached_rows_follow_list_sessions(self) -> None:
         self.rows()
-        rows = DC.cached_rows(str(self.home), SI.store_summaries(str(self.home)))
+        rows = DC.cached_rows(str(self.home), SI.store_summaries(str(self.home)), self.cfg)
         self.assertEqual(len(rows), 5)
         self.assertEqual(rows[("claude-code", "p2s1")]["project_dir"], r"C:\proj2")
 
