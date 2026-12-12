@@ -4,13 +4,14 @@ from __future__ import annotations
 import contextlib
 import importlib
 import json
+import sqlite3
 import threading
 import time
 import unittest
 from unittest.mock import patch
 
 from agentwatch.console import worker as W
-from agentwatch.console.storage import request_reanalysis as storage_request, unpack
+from agentwatch.console.storage import drop_sessions, request_reanalysis as storage_request, unpack
 from agentwatch.reports.feedback import set_feedback
 from tests.test_console import Fixture
 
@@ -294,7 +295,16 @@ class FailureTests(WorkerFixture):
     def test_run_loop_survives_errors_and_stops(self):
         stop = threading.Event()
         calls = []
-        with patch.object(self.worker, "step", side_effect=[RuntimeError("x"), 1, 0, 0, 0, 0, 0, 0, 0, 0]):
+        errors = []
+        steps = iter([RuntimeError("x"), 1, 0, 0, 0, 0, 0, 0, 0, 0])
+
+        def step(max_size=None):
+            errors.append(self.worker.snapshot()["last_error"])
+            item = next(steps, 0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+        with patch.object(self.worker, "step", side_effect=step):
             thread = threading.Thread(target=self.worker.run, args=(stop, lambda: calls.append(1)))
             thread.start()
             time.sleep(0.8)
@@ -302,7 +312,54 @@ class FailureTests(WorkerFixture):
             thread.join(5)
         self.assertFalse(thread.is_alive())
         self.assertTrue(calls)
-        self.assertIn("RuntimeError", self.worker.snapshot()["last_error"])
+        self.assertEqual(errors[:2], [None, "RuntimeError: x"])
+
+    def test_loop_error_is_past_after_the_next_successful_step(self):
+        # * Cas reel (store complet, rattrapage) : « database is locked » restait la derniere erreur de l'analyse
+        #   (`failed` a 0) bien apres la reprise, comme une panne en cours.
+        stop = threading.Event()
+        snapshots = []
+        steps = iter([sqlite3.OperationalError("database is locked"), 0, 1])
+
+        def step(max_size=None):
+            snapshots.append(self.worker.snapshot())
+            item = next(steps, None)
+            if item is None:
+                stop.set()
+                return 0
+            if isinstance(item, Exception):
+                raise item
+            return item
+        with patch.object(self.worker, "step", side_effect=step):
+            self.worker.run(stop)
+        during, after = snapshots[1], snapshots[2]
+        self.assertEqual(during["last_error"], "OperationalError: database is locked")
+        self.assertIsNotNone(during["last_error_ns"])
+        self.assertEqual((after["last_error"], after["last_error_ns"], after["failed"]), (None, None, 0))
+        self.assertEqual(after["past_error"]["error"], "OperationalError: database is locked")
+        self.assertEqual(after["past_error"]["at_ns"], during["last_error_ns"])
+
+    def test_session_error_stays_until_that_session_is_analysed_or_gone(self):
+        self.put(session_id="other")
+        while self.reader.step()["read"]:
+            pass
+        other = next(r["id"] for r in self.rows("SELECT id FROM sessions") if r["id"] != self.sid)
+        self.fail()
+        self.assertEqual(self.worker.snapshot()["last_error"], f"{self.sid} : RuntimeError: boom")
+        # * Une autre session analysee ne resout pas l'echec de celle-ci, toujours en attente.
+        self.assertTrue(self.worker.analyse(other))
+        self.worker.due()
+        self.assertEqual(self.worker.snapshot()["last_error"], f"{self.sid} : RuntimeError: boom")
+        self.assertTrue(self.worker.analyse(self.sid))
+        status = self.worker.snapshot()
+        self.assertEqual((status["last_error"], status["failed"]), (None, 1))
+        self.assertEqual(status["past_error"]["error"], f"{self.sid} : RuntimeError: boom")
+        # * Session en echec retiree du store (prune) : son erreur n'est plus en cours.
+        self.fail()
+        with self.db.connect() as conn:
+            drop_sessions(conn, [self.sid])
+        self.worker.due()
+        self.assertIsNone(self.worker.snapshot()["last_error"])
 
 
 class SmallLaneTests(WorkerFixture):

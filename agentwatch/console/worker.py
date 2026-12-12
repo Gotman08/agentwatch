@@ -652,9 +652,31 @@ class AnalysisWorker:
         # * Par boucle (max_size) : date ou la prochaine session en attente sera due (plan).
         self.upcoming: dict[int | None, int | None] = {}
         self.feedback_cache: tuple[int, dict[str, Any]] = (-1, {})
+        # * Erreurs en cours par origine : une session en echec (son id) ou une boucle d'analyse ("boucle", max_size).
+        self.errors: dict[Any, tuple[int, str]] = {}
         self.status: dict[str, Any] = {"analysed": 0, "failed": 0, "last_session": None, "last_ms": None,
-                                       "last_error": None, "pending": 0, "requeued": self.requeue_if_outdated(),
+                                       "last_error": None, "last_error_ns": None, "past_error": None, "pending": 0,
+                                       "requeued": self.requeue_if_outdated(),
                                        "settings_warnings": list(self.settings["warnings"])}
+
+    def _error(self, source: Any, message: str | None = None) -> None:
+        """Erreur en cours d'une origine (`message`), ou resolue (None) : `last_error` montre la plus recente des
+        erreurs encore en cours, rien sinon. Une erreur resolue reste lisible dans `past_error` (message, heure de
+        l'erreur et de sa resolution), jamais comme une erreur en cours.
+
+        # ! Constate sur le store complet : un « database is locked » de la boucle pendant le rattrapage restait affiche
+        #   dans la sante (`failed` a 0) bien apres la reprise de l'analyse, comme une panne en cours.
+        """
+        with self.lock:
+            if message is not None:
+                self.errors[source] = (time.time_ns(), message)
+            else:
+                gone = self.errors.pop(source, None)
+                if gone is None:
+                    return
+                self.status["past_error"] = {"error": gone[1], "at_ns": gone[0], "cleared_ns": time.time_ns()}
+            current = max(self.errors.values(), default=None)
+            self.status.update(last_error=current[1] if current else None, last_error_ns=current[0] if current else None)
 
     def requeue_if_outdated(self) -> int:
         """Nouvelle version d'AgentWatch ou API d'analyse apparue : les resultats deja publies sont recalcules en
@@ -708,6 +730,7 @@ class AnalysisWorker:
             busy = set(self.busy)
         live_window = int(float(self.settings["live_window_s"]) * 1e9)
         settle = int(float(self.settings["settle_s"]) * 1e9)
+        read_ns = time.time_ns()
         with self.db.connect() as conn:
             rows = conn.execute("SELECT id,last_ns,changed_ns,analysed_ns,retry_ns,calls,event_count FROM sessions "
                                 "WHERE revision!=analysed_revision").fetchall()
@@ -734,6 +757,13 @@ class AnalysisWorker:
         with self.lock:
             self.status["pending"] = len(rows)
             self.upcoming[max_size] = upcoming
+            pending = {r["id"] for r in rows}
+            # * Session en echec qui n'attend plus d'analyse (retiree du store) : son erreur n'est plus en cours. Une
+            #   erreur posee pendant la lecture de la file (autre boucle) attend la lecture suivante.
+            resolved = [k for k, (at, _) in self.errors.items()
+                        if isinstance(k, str) and k not in pending and at < read_ns]
+        for sid in resolved:
+            self._error(sid)
         return [sid for *_, sid in sorted(ready)], upcoming
 
     def wait_s(self, max_size: int | None = None) -> float:
@@ -768,6 +798,7 @@ class AnalysisWorker:
             return False
         with self.lock:
             self.status.update(analysed=self.status["analysed"] + 1, last_session=sid, last_ms=summary["analysis_ms"])
+        self._error(sid)
         return True
 
     def _failed(self, sid: str, revision: int, attempts: int, exc: Exception) -> None:
@@ -782,7 +813,8 @@ class AnalysisWorker:
             conn.execute("UPDATE sessions SET error=?,attempts=attempts+1,retry_ns=? WHERE id=? AND revision=?",
                          (message, now + int(delay * 1e9), sid, revision))
         with self.lock:
-            self.status.update(failed=self.status["failed"] + 1, last_error=f"{sid} : {message}")
+            self.status["failed"] += 1
+        self._error(sid, f"{sid} : {message}")
 
     def step(self, max_size: int | None = None) -> int:
         """Analyse la session la plus prioritaire (de moins de `max_size` appels si donne), s'il y en a une et
@@ -810,6 +842,7 @@ class AnalysisWorker:
         de nouvelles observations sont lues, ou par un recalcul demande) interrompt l'attente au lieu d'attendre le
         prochain tour : sans travail, la boucle dort jusqu'a la prochaine session due (debounce, nouvel essai),
         IDLE_WAIT_S au plus (wait_s). `max_size` : boucle des petites sessions seulement."""
+        loop = ("boucle", max_size)
         while not stop.is_set():
             worked = 0
             try:
@@ -817,8 +850,9 @@ class AnalysisWorker:
                 if worked and after_step:
                     after_step()
             except Exception as exc:  # noqa: BLE001 - la boucle d'analyse ne s'arrete jamais sur une erreur
-                with self.lock:
-                    self.status["last_error"] = f"{type(exc).__name__}: {exc}"[:500]
+                self._error(loop, f"{type(exc).__name__}: {exc}"[:500])
+            else:
+                self._error(loop)       # * tour sans erreur : l'erreur precedente de cette boucle est passee
             if worked:
                 stop.wait(0.02)
             elif wake is None:
