@@ -23,17 +23,50 @@ import uuid
 import zlib
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 NO_PROJECT = "sans-projet"
 NO_PROJECT_NAME = "Sans projet"
 FAILED_STATUSES = ("error", "timeout", "denied", "failure")
 # * Phases des evenements d'appel (correlate) ; toute autre phase est un marqueur de session.
 CALL_PHASES = ("start", "end", "failure", "observation")
 
-# * Migrations ordonnees : (version, script). Une base plus recente que ce code est refusee, jamais reecrite.
-MIGRATIONS: tuple[tuple[int, str], ...] = ((1, """
+
+def _redate_sessions(conn: sqlite3.Connection) -> None:
+    """Schema 4 : premiere et derniere heure de chaque session recalculees depuis ses evenements, avec la regle du
+    lecteur (`ingest.dates_session`) : les reglages de fil appliques apres coup et les totaux de fil Codex ne datent
+    plus la session (tri, filtre de periode, session « en direct »).
+
+    # * Cout borne : les evenements sont lus depuis chaque bout de la session (index par heure) jusqu'au premier qui
+    #   date une activite ; quelques decodages par session, sauf pour une session faite d'imports dates du moment de
+    #   l'import (lue en entier une fois, sans aucune heure).
+    # * Debut deplace : la session est remise en file (le debut d'une analyse bornee vient de la base).
+    """
+    from .ingest import dates_session       # * import tardif : ingest depend de ce module
+
+    def bound(sid: str, order: str) -> int | None:
+        for at_ns, blob in conn.execute(f"SELECT at_ns,data FROM events WHERE session=? AND at_ns>0 "
+                                        f"ORDER BY at_ns {order},id {order}", (sid,)):
+            try:
+                ev = json.loads(zlib.decompress(blob))
+            except (zlib.error, ValueError):
+                continue
+            if isinstance(ev, dict) and dates_session(ev):
+                return at_ns
+        return None
+
+    for sid, old_first, old_last in conn.execute("SELECT id,first_ns,last_ns FROM sessions").fetchall():
+        first = bound(sid, "ASC")
+        last = bound(sid, "DESC") if first is not None else None
+        if (first, last) != (old_first, old_last):
+            requeue = ",analysed_revision=-1" if first != old_first else ""
+            conn.execute(f"UPDATE sessions SET first_ns=?,last_ns=?{requeue} WHERE id=?", (first, last, sid))
+
+
+# * Migrations ordonnees : (version, script SQL ou fonction appelee dans la transaction de migration). Une base plus
+#   recente que ce code est refusee, jamais reecrite.
+MIGRATIONS: tuple[tuple[int, str | Callable[[sqlite3.Connection], None]], ...] = ((1, """
     CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
     CREATE TABLE IF NOT EXISTS dirs(path TEXT PRIMARY KEY, mtime_ns INTEGER);
     CREATE TABLE IF NOT EXISTS sources(
@@ -122,7 +155,7 @@ MIGRATIONS: tuple[tuple[int, str], ...] = ((1, """
     -- * Demandes de reanalyse (Recalculer, avis sur un signalement) : compteur par session. Une analyse publiee
     --   pendant qu'une demande arrive laisse la session en attente au lieu d'effacer la demande.
     CREATE TABLE IF NOT EXISTS reanalysis(session TEXT PRIMARY KEY, seq INTEGER NOT NULL DEFAULT 0);
-"""),)
+"""), (4, _redate_sessions))
 
 
 def encode(value: Any) -> str:
@@ -464,8 +497,14 @@ class ConsoleDB:
             for version, script in MIGRATIONS:
                 if version > current:
                     # * Schema et numero de version dans la meme transaction : une migration interrompue est rejouee.
-                    conn.executescript(f"BEGIN;{script}INSERT OR REPLACE INTO meta VALUES('schema_version','{version}');"
-                                       "COMMIT;")
+                    if callable(script):
+                        conn.execute("BEGIN IMMEDIATE")
+                        script(conn)
+                        conn.execute("INSERT OR REPLACE INTO meta VALUES('schema_version',?)", (str(version),))
+                        conn.commit()
+                    else:
+                        conn.executescript(f"BEGIN;{script}INSERT OR REPLACE INTO meta VALUES('schema_version',"
+                                           f"'{version}');COMMIT;")
                     current = version
         return current
 

@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from agentwatch.collector.store import ORIGIN_IMPORT, event_origin
-from agentwatch.core.schema import PHASE_SESSION_START, validate_event
+from agentwatch.core.schema import PHASE_SESSION_START, dates_activity, validate_event
 
 from .storage import ConsoleDB, NO_PROJECT, compress_event, drop_sessions, normalize_project, session_key
 
@@ -69,6 +69,19 @@ def project_basis(ev: dict[str, Any]) -> tuple[int, Any]:
     return -1, None
 
 
+def dates_session(ev: dict[str, Any]) -> bool:
+    """L'evenement date-t-il la session (premiere et derniere heure : tri, filtre de periode, session « en direct ») ?
+    Meme regle que session_index.add_event, donc que `sessions` : ni un import date du moment de l'import
+    (`import-usage`), ni un marqueur sans activite (`schema.dates_activity` : reglages de fil appliques apres coup,
+    total d'un fil Codex). L'evenement reste compte et analyse.
+
+    # ! Constate le 2026-12-12 : 01a19b14 finissait le 2026-11-26 a 08:57 dans la console (une ligne de reglages ajoutee
+    #   au rollout trois semaines apres), en tete de liste et « en direct » 10 min, contre 2026-11-02 07:16 dans
+    #   `sessions`.
+    """
+    return event_origin(ev) != ORIGIN_IMPORT and dates_activity(ev.get("phase"), ev.get("session_meta"), ev.get("usage"))
+
+
 class SessionDelta:
     """Ce qu'un lot de lecture ajoute a une session (fusionne ensuite en une seule mise a jour SQL)."""
 
@@ -85,9 +98,10 @@ class SessionDelta:
         self.count += 1
         if self.native is None and isinstance(ev.get("session_id"), str):
             self.native = ev["session_id"]
-        # * Comme session_index : un import date au moment de l'import (`import-usage`) ne prouve aucune activite ; il
-        #   ne date pas la session (sinon classee en tete et dite « en direct »).
-        if ns > 0 and event_origin(ev) != ORIGIN_IMPORT:
+        # * Comme session_index : un import date au moment de l'import (`import-usage`) ou des reglages de fil appliques
+        #   apres coup ne prouvent aucune activite ; ils ne datent pas la session (sinon classee en tete et dite
+        #   « en direct »).
+        if ns > 0 and dates_session(ev):
             self.first = ns if self.first is None else min(self.first, ns)
             self.last = ns if self.last is None else max(self.last, ns)
         rank, path = project_basis(ev)

@@ -10,7 +10,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from agentwatch.collector.store import session_key as store_key
+from agentwatch.console.api import sessions_page
 from agentwatch.console.ingest import Reader
+from agentwatch.console.storage import ConsoleDB
 from tests.test_console import Fixture
 
 OLD = 10_000_000_000
@@ -400,6 +402,63 @@ class ReaderTests(Fixture):
             counts = self.reader.step()
         self.assertEqual((counts['read'], counts['inserted'], self.count()), (3, 0, 0))
         self.assertEqual(self.drain()['inserted'], 3)
+
+    # ------------------------------------------------------------------ dates de session
+    ROLLOUT = {'source': 'import', 'evidence': {'import_source': 'codex:rollout'}}
+    MARKER = dict(call_id=None, tool_name=None, tool_category=None, mcp_server=None, mcp_tool=None, params=None)
+
+    def late_settings(self, at_ns):
+        """Fin d'un rollout ancien reecrite par Codex Desktop : reglages de fil appliques et total du fil, sans activite."""
+        self.put(phase='activity', session_meta={'kind': 'settings'}, received_time_ns=at_ns, **self.MARKER,
+                 **self.ROLLOUT)
+        self.put(phase='usage', usage={'scope': 'thread', 'source': 'codex:rollout', 'requests': 2},
+                 received_time_ns=at_ns, **self.MARKER, **self.ROLLOUT)
+
+    def test_late_settings_and_thread_total_do_not_date_the_session(self):
+        # * Cas reel (01a19b14) : une ligne de reglages ajoutee au rollout trois semaines apres sa derniere activite
+        #   faisait finir la session le 2026-11-26 dans la console (en tete de liste, « en direct » 10 min) contre le
+        #   2026-11-02 dans `sessions`.
+        start = time.time_ns() - 21 * 86_400_000_000_000
+        self.put(received_time_ns=start, **self.ROLLOUT)
+        self.put(phase='end', status='success', received_time_ns=start + 1_000_000_000, **self.ROLLOUT)
+        late = time.time_ns()
+        self.late_settings(late)
+        self.drain()
+        row = self.session()
+        self.assertEqual((row['first_ns'], row['last_ns'], row['event_count']), (start, start + 1_000_000_000, 4))
+        for query in ({'live': '1'}, {'period': '7d'}):
+            self.assertEqual(sessions_page(self.db, query)['items'], [], query)
+        # * Une activite reelle ensuite date la session comme avant.
+        self.put(call_id='later', received_time_ns=late + 1, **self.ROLLOUT)
+        self.drain()
+        self.assertEqual(self.session()['last_ns'], late + 1)
+        for query in ({'live': '1'}, {'period': '7d'}):
+            self.assertEqual(len(sessions_page(self.db, query)['items']), 1, query)
+
+    def test_schema_4_redates_sessions_read_by_an_older_console(self):
+        # * Base existante : bornes ecrites par l'ancien lecteur (reglages tardifs comptes) recalculees une fois a
+        #   l'ouverture, depuis les evenements deja copies.
+        self.put(**self.ROLLOUT)
+        self.put(phase='end', status='success', received_time_ns=self.ns + 1_000_000_000, **self.ROLLOUT)
+        late = time.time_ns()
+        self.late_settings(late)
+        self.put(session_id='early', **self.ROLLOUT)
+        self.late_settings(self.ns - 5_000_000_000)     # * reglages avant le premier appel : le debut se deplace
+        self.put(session_id='imports', source='import', evidence={}, received_time_ns=late)
+        self.drain()
+        with self.db.connect() as conn:
+            conn.execute("UPDATE sessions SET last_ns=?,analysed_revision=revision WHERE skey=?",
+                         (late, store_key('session')))
+            conn.execute("UPDATE sessions SET first_ns=?,analysed_revision=revision WHERE skey=?",
+                         (self.ns - 5_000_000_000, store_key('early')))
+            conn.execute("UPDATE sessions SET first_ns=?,last_ns=? WHERE skey=?", (late, late, store_key('imports')))
+            conn.execute("UPDATE meta SET value='3' WHERE key='schema_version'")
+        self.assertEqual(ConsoleDB(self.home / 'console').meta('schema_version'), '4')
+        row, early, imports = self.session(), self.session('early'), self.session('imports')
+        self.assertEqual((row['first_ns'], row['last_ns']), (self.ns, self.ns + 1_000_000_000))
+        self.assertEqual(row['analysed_revision'], row['revision'])     # * debut inchange : pas de nouvelle analyse
+        self.assertEqual((early['first_ns'], early['last_ns'], early['analysed_revision']), (self.ns, self.ns, -1))
+        self.assertEqual((imports['first_ns'], imports['last_ns']), (None, None))
 
 
 if __name__ == '__main__':
