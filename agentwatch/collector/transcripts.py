@@ -904,11 +904,28 @@ def _profile(path: str) -> dict[str, Any] | None:
 _LINES_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
 
 
+def _turn(o: dict[str, Any]) -> str | None:
+    """Place d'une ligne dans la conversation (`_line_profile`) : requete d'une reponse du modele, "" pour une autre
+    ligne de conversation, None pour une ligne hors conversation."""
+    kind = o.get("type")
+    if kind == "user":
+        return ""
+    if kind != "assistant":
+        return None
+    msg = o.get("message") if isinstance(o.get("message"), dict) else None
+    if msg is None or msg.get("model") == "<synthetic>":
+        return ""
+    return CR._str(o.get("requestId")) or CR._str(msg.get("id")) or ""
+
+
 def _line_profile(path: str) -> dict[str, Any] | None:
     """Lignes d'un transcript qui portent un uuid, dans l'ordre du fichier : {"rids" (leurs uuid), "set", "ts" (heure
-    de chacune), "last_ns"}, meme forme que `_profile` ; None s'il est illisible. En cache tant qu'il ne change pas.
-    # * Lu seulement quand les requetes ne tranchent pas (`_by_lines`) : deux transcripts encore jamais lus dont l'un
-    #   contient toutes les requetes de l'autre."""
+    de chacune), "last_ns"}, meme forme que `_profile`, et "turn" : pour chacune, la requete d'une reponse du modele
+    (ligne assistant non synthetique), "" pour une autre ligne de conversation (invite, resultat d'outil, notification,
+    reponse synthetique), None pour le reste (systeme, piece jointe) ; None s'il est illisible. En cache tant qu'il ne
+    change pas.
+    # * Lu seulement quand les requetes ne tranchent pas (`_by_lines`, `_origin_by_lines`) : deux transcripts encore
+    #   jamais lus dont l'un contient toutes les requetes de l'autre."""
     try:
         st = os.stat(longpath(path))
     except OSError:
@@ -919,6 +936,7 @@ def _line_profile(path: str) -> dict[str, Any] | None:
         return hit
     uuids: list[str] = []
     times: list[int | None] = []
+    turns: list[str | None] = []
     try:
         with open(longpath(path), "rb") as fh:
             for line in iter(lambda: fh.readline(CR.MAX_LINE_BYTES + 1), b""):
@@ -932,10 +950,11 @@ def _line_profile(path: str) -> dict[str, Any] | None:
                 if uid:
                     uuids.append(uid)
                     times.append(iso_to_ns(o.get("timestamp")))
+                    turns.append(_turn(o))
     except OSError:
         return None
     known = [t for t in times if t is not None]
-    out = {"rids": uuids, "set": set(uuids), "ts": times, "last_ns": max(known) if known else None}
+    out = {"rids": uuids, "set": set(uuids), "ts": times, "last_ns": max(known) if known else None, "turn": turns}
     if len(_LINES_CACHE) >= 8:
         _LINES_CACHE.clear()
     _LINES_CACHE[sig] = out
@@ -953,8 +972,8 @@ def _first_extra(p: dict[str, Any], other: dict[str, Any]) -> Any:
 
 
 def _by_lines(a: dict[str, Any], b: dict[str, Any]) -> bool | None:
-    """Sens de la copie d'apres les lignes (uuid) des deux transcripts, quand leurs requetes ne le donnent pas : True si
-    `b` recopie `a`, False si `a` recopie `b`, None si les lignes ne tranchent pas (memes lignes, heures absentes).
+    """Sens de la copie d'apres les lignes (uuid) de deux transcripts aux memes requetes : True si `b` recopie `a`,
+    False si `a` recopie `b`, None si les lignes ne tranchent pas (memes lignes, heures absentes).
 
     # * Chacun a des lignes propres (invite de la reprise, lignes de l'origine non recopiees : resume de fin de tour,
     #   branche abandonnee) : l'origine est celui dont la premiere ligne propre est la plus ancienne, la reprise n'ecrit
@@ -962,7 +981,9 @@ def _by_lines(a: dict[str, Any], b: dict[str, Any]) -> bool | None:
     # * L'un contient toutes les lignes de l'autre : si le plus grand a une ligne propre anterieure a la derniere du plus
     #   petit, c'est l'origine (branche sautee, puis lignes recopiees). Sinon rien ne tranche (None) : le plus grand a
     #   continue le plus petit, ou le plus petit est une reprise encore sans ligne propre qui a laisse la fin de son
-    #   origine."""
+    #   origine.
+    # ! Seulement sans requete propre de part et d'autre : quand l'un en a, ses lignes seules decident
+    #   (`_origin_by_lines`)."""
     la, lb = _line_profile(a["path"]), _line_profile(b["path"])
     if la is None or lb is None:
         return None
@@ -978,24 +999,56 @@ def _by_lines(a: dict[str, Any], b: dict[str, Any]) -> bool | None:
     return None
 
 
+def _origin_by_lines(big: dict[str, Any], small: dict[str, Any]) -> bool:
+    """`big`, qui a toutes les requetes de `small` et d'autres, est l'origine d'apres ses propres lignes (absentes de
+    `small`) : True si la premiere est anterieure a la derniere ligne commune, ou si sa premiere ligne propre de
+    conversation est la reponse du modele a une requete propre ; False sinon (rien ne tranche, illisible).
+
+    # * Une reprise n'ecrit ses lignes qu'apres la copie, donc apres toutes les lignes communes ; et elle commence par
+    #   le message qui la lance (invite, notification) ou une reponse synthetique, jamais par une reponse du modele a
+    #   l'historique recopie. Constate le 2026-12-12 sur 748cfe7b -> 41c442be : la bifurcation recopie l'invite encore
+    #   sans reponse, y repond `<synthetic>` ("No response requested."), l'origine y repond (sa 1re requete propre).
+    # ! Les lignes propres de `small` ne comptent pas : sans requete, elles peuvent etre ecrites dans l'origine apres
+    #   la copie (commande locale, invite interrompue, ligne systeme), et la premiere ligne propre la plus ancienne
+    #   faisait alors de la reprise l'origine."""
+    lb, ls = _line_profile(big["path"]), _line_profile(small["path"])
+    if lb is None or ls is None:
+        return False
+    theirs = ls["set"]
+    mine = [(t, turn) for uid, t, turn in zip(lb["rids"], lb["ts"], lb["turn"]) if uid not in theirs]
+    if not mine:
+        return False
+    shared = [t for uid, t in zip(ls["rids"], ls["ts"]) if t is not None and uid in lb["set"]]
+    first = mine[0][0]
+    if first is not None and shared and first < max(shared):
+        return True
+    turn = next((turn for _t, turn in mine if turn is not None), None)
+    return bool(turn) and turn in big["set"] and turn not in small["set"]
+
+
 def _larger_is_origin(big: dict[str, Any], small: dict[str, Any], extra: int | None) -> bool | None:
     """`big` a toutes les requetes de `small` et d'autres (la premiere datee `extra`) : True si `big` est l'origine
     (`small` le recopie), False si `big` a continue `small`, None si rien ne tranche.
 
-    # * Requete propre de `big` au milieu de l'historique commun (anterieure a la derniere de `small`) : `big` est
-    #   l'origine, dont `small` a saute une branche (89af983b).
-    # * Sinon les requetes ne tranchent pas, les lignes oui (`_by_lines`) : une reprise lue avant sa premiere reponse
-    #   n'a encore que des requetes recopiees, et son origine peut en avoir apres la derniere recopiee. Constate le
-    #   2026-12-12 : la 70e requete de 75db8032 n'est pas dans sa reprise 36e019a5 ; lue avant sa premiere reponse, la
-    #   reprise passait pour l'origine et comptait tout l'historique, pour toujours (sa part n'est plus revue une fois
-    #   une requete lue).
-    # ! Sans ligne qui tranche, le plus grand a continue le plus petit, jamais un repli sur les dates des fichiers : sur
-    #   un dossier recopie elles sont celles de la copie (2cd0fb76 et 17cbec2b lus a l'envers)."""
+    # * Le plus grand a continue le plus petit, sauf si son contenu montre qu'il est l'origine :
+    #   - requete propre au milieu de l'historique commun (anterieure a la derniere de `small`) : `small` a saute une
+    #     branche (89af983b) ;
+    #   - ses lignes (`_origin_by_lines`) : une reprise lue avant sa premiere reponse n'a que des requetes recopiees, et
+    #     son origine peut en avoir apres la derniere recopiee. Constate le 2026-12-12 : la 70e requete de 75db8032
+    #     n'est pas dans sa reprise 36e019a5 (branche abandonnee, puis lignes recopiees) ; lue avant sa premiere
+    #     reponse, la reprise passait pour l'origine et comptait tout l'historique, pour toujours (sa part n'est plus
+    #     revue une fois une requete lue).
+    # ! Les lignes propres du plus petit ne renversent jamais la regle : une ligne sans requete ecrite dans l'origine
+    #   apres le debut de la reprise (revue du 2026-12-12) faisait de la reprise l'origine de tout l'historique. Une
+    #   reprise lue avant sa premiere reponse, dont l'origine finit par une invite et sa reponse non recopiees sans
+    #   ligne recopiee apres, a la meme forme vue de l'autre cote (des requetes propres d'un cote, puis une ligne sans
+    #   requete de l'autre) : elle suit la regle des requetes, sauf si l'origine repond a une invite recopiee.
+    # ! Sans rien qui tranche, jamais un repli sur les dates des fichiers : sur un dossier recopie elles sont celles de
+    #   la copie (2cd0fb76 et 17cbec2b lus a l'envers)."""
     if extra is not None and small["last_ns"] is not None and extra < small["last_ns"]:
         return True
-    v = _by_lines(big, small)
-    if v is not None:
-        return v
+    if _origin_by_lines(big, small):
+        return True
     if extra is None or small["last_ns"] is None:
         return None
     return False
@@ -1009,7 +1062,7 @@ def _copy_direction(a: dict[str, Any], b: dict[str, Any]) -> bool | None:
     #   n'est dans aucune de ses deux reprises) puis ajoute les siennes, toutes posterieures au moment de la copie.
     #   - Chacun a des requetes propres : l'origine est celui dont la premiere requete propre est la plus ancienne (la
     #     copie n'ajoute les siennes qu'apres le moment de la copie).
-    #   - L'un contient toutes les requetes de l'autre : `_larger_is_origin` (requetes, puis lignes).
+    #   - L'un contient toutes les requetes de l'autre : `_larger_is_origin` (requetes, puis lignes du plus grand).
     #   - Memes requetes (reprise lue avant sa premiere reponse, origine sans requete apres la derniere recopiee) : les
     #     lignes (`_by_lines`) ; si elles ne tranchent pas, la date de creation des fichiers departage (`_lineage`).
     # * Meme regle dans les deux sens : `_copy_direction(b, a)` est l'inverse, le resultat ne depend pas de l'ordre de
