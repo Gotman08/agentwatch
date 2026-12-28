@@ -254,6 +254,13 @@ class ContextTests(Fixture):
         ctx = chat.prepare_context(self.pa, {'sections': ['plan'], 'budget_chars': 24000})
         self.assertNotIn('supersecret123', encode(ctx)); self.assertIn('<secret:', encode(ctx))
 
+    def test_quoted_json_secret_with_an_escaped_quote_is_fully_masked(self):
+        text = chat._redact(r'{"password": "debut\"finvisible", "user": "bob"}', b'k' * 32)
+        self.assertNotIn('debut', text); self.assertNotIn('finvisible', text)
+        self.assertRegex(text, r'^\{"password": "<secret:[0-9a-f]{10}>", "user": "bob"\}$')
+        # Value cut right after a backslash: still masked.
+        self.assertNotIn('coupe', chat._redact('"password": "coupe\\"', b'k' * 32))
+
     def test_cli_adapters_do_not_load_working_project_or_enable_writes(self):
         with patch('agentwatch.console.chat.shutil.which', return_value='provider.exe'):
             c = chat.command('codex', self.root, 'chosen'); a = chat.command('claude', self.root, None)

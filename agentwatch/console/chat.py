@@ -64,7 +64,8 @@ def _redact(value: Any, key: bytes) -> Any:
     if isinstance(value, str):
         text = mask_secrets(value, key)
         # Also recognize quoted JSON keys in CLI output and plans containing JSON examples.
-        pattern = r'("(?:password|api[_-]?key|access[_-]?token|refresh[_-]?token|secret|authorization)"\s*:\s*")([^"\r\n]*)(")'
+        # An escaped quote (\") belongs to the value: stopping there would leave the end of the secret readable.
+        pattern = r'("(?:password|api[_-]?key|access[_-]?token|refresh[_-]?token|secret|authorization)"\s*:\s*")((?:\\"|[^"\r\n])*)(")'
         return re.sub(pattern, lambda m: m[1] + "<secret:" + hashlib.sha256(key + m[2].encode()).hexdigest()[:10] + ">" + m[3], text, flags=re.I)
     if isinstance(value, list):
         return [_redact(v, key) for v in value]
